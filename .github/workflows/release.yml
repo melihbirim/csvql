@@ -181,7 +181,9 @@ jobs:
 
   publish-npm:
     name: Publish npm package
-    needs: build-node-addons
+    # release runs the version check and builds the binaries; npm must not
+    # publish a version the rest of the release failed to produce.
+    needs: [build-node-addons, release]
     runs-on: ubuntu-latest
     environment: npm
 
