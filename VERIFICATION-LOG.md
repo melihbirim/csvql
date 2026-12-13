@@ -193,3 +193,4 @@ Earlier rows are left blank under the same policy as `Distinct` above.
 | 2026-12-10 | 1135327939 | 50000 | 46309 | 19541 | 0 | 3.2.0 | 1.5.5 | `./bench/query_fuzz.sh --seed 1135327939 --count 50000` |  |
 | 2026-12-11 | 853525120 | 50000 | 46206 | 19681 | 0 | 3.2.0 | 1.5.5 | `./bench/query_fuzz.sh --seed 853525120 --count 50000` |  |
 | 2026-12-12 | 1629021417 | 50000 | 46441 | 19580 | 0 | 3.2.0 | 1.5.5 | `./bench/query_fuzz.sh --seed 1629021417 --count 50000` |  |
+| 2026-12-13 | 109856369 | 50000 | 46415 | 19765 | 0 | 3.2.0 | 1.5.5 | `./bench/query_fuzz.sh --seed 109856369 --count 50000` |  |
