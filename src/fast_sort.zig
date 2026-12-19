@@ -342,6 +342,114 @@ pub fn radixSortU64(allocator: Allocator, items: []SortKey, descending: bool) !v
 }
 
 // ============================================================================
+// Compact entries — full numeric sorts on large files
+// ============================================================================
+
+/// A row in a full numeric sort: the radix key and where its line is in the
+/// file, 16 bytes in all. A SortKey is 48 bytes and the radix sort adds a
+/// 16-byte index and a 48-byte gather copy per row, about 12 GB at 100M rows
+/// against 3.2 GB for these and their scratch array.
+pub const CompactEntry = extern struct {
+    /// f64ToSortableU64 of the sort value.
+    key: u64,
+    /// Line offset in the file (high 40 bits) and length (low 24 bits).
+    loc: u64,
+
+    pub const max_offset: u64 = 1 << 40;
+    pub const max_len: u64 = 1 << 24;
+
+    /// Caller checks offset < max_offset and len < max_len.
+    pub fn init(numeric_key: f64, offset: usize, len: usize) CompactEntry {
+        return .{ .key = f64ToSortableU64(numeric_key), .loc = (@as(u64, offset) << 24) | @as(u64, len) };
+    }
+
+    pub fn line(self: CompactEntry, data: []const u8) []const u8 {
+        const offset: usize = @intCast(self.loc >> 24);
+        const len: usize = @intCast(self.loc & (max_len - 1));
+        return data[offset..][0..len];
+    }
+};
+
+/// Stable LSD radix sort of compact entries by key, in place, with one
+/// scratch array of the same size. Rows with equal keys keep their order,
+/// which is file order, as with radixSortU64.
+pub fn radixSortCompact(allocator: Allocator, items: []CompactEntry, descending: bool) !void {
+    if (items.len <= 1) return;
+    const xor_mask: u64 = if (descending) 0xFFFFFFFFFFFFFFFF else 0;
+
+    // Skip byte positions where every key has the same byte.
+    var byte_varies = [_]bool{false} ** 8;
+    const first = items[0].key ^ xor_mask;
+    for (items[1..]) |e| {
+        const diff = (e.key ^ xor_mask) ^ first;
+        for (0..8) |b| {
+            if ((diff >> @intCast(b * 8)) & 0xFF != 0) byte_varies[b] = true;
+        }
+    }
+
+    const temp = try allocator.alloc(CompactEntry, items.len);
+    defer allocator.free(temp);
+    var src = items;
+    var dst = temp;
+    for (0..8) |b| {
+        if (!byte_varies[b]) continue;
+        const shift: u6 = @intCast(b * 8);
+        var counts = [_]usize{0} ** 256;
+        for (src) |e| counts[@as(u8, @truncate((e.key ^ xor_mask) >> shift))] += 1;
+        var total: usize = 0;
+        for (&counts) |*c| {
+            const n = c.*;
+            c.* = total;
+            total += n;
+        }
+        for (src) |e| {
+            const byte: u8 = @truncate((e.key ^ xor_mask) >> shift);
+            dst[counts[byte]] = e;
+            counts[byte] += 1;
+        }
+        const t = src;
+        src = dst;
+        dst = t;
+    }
+    if (src.ptr != items.ptr) @memcpy(items, src);
+}
+
+test "radixSortCompact: same order as radixSortU64, ties stable, both directions" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(42);
+    const r = prng.random();
+    const n = 50_000;
+    const vals = try allocator.alloc(f64, n);
+    defer allocator.free(vals);
+    for (vals) |*v| v.* = @as(f64, @floatFromInt(r.intRangeAtMost(i32, -500, 500))) / 4.0;
+
+    for ([_]bool{ false, true }) |desc| {
+        const compact = try allocator.alloc(CompactEntry, n);
+        defer allocator.free(compact);
+        const keys = try allocator.alloc(SortKey, n);
+        defer allocator.free(keys);
+        for (vals, 0..) |v, i| {
+            compact[i] = CompactEntry.init(v, i, 1);
+            keys[i] = makeSortKey(v, "", "");
+            keys[i].line.len = i; // carries the row number through the sort
+        }
+        try radixSortCompact(allocator, compact, desc);
+        try radixSortU64(allocator, keys, desc);
+        for (compact, keys) |c, k| {
+            try std.testing.expectEqual(k.radix_key, c.key);
+            try std.testing.expectEqual(@as(u64, k.line.len), c.loc >> 24);
+        }
+    }
+}
+
+test "CompactEntry packs offset and length" {
+    const data = "abcdefghij";
+    const e = CompactEntry.init(1.5, 3, 4);
+    try std.testing.expectEqualStrings("defg", e.line(data));
+    try std.testing.expectEqual(@as(f64, 1.5), sortableU64ToF64(e.key));
+}
+
+// ============================================================================
 // Unified Sort Interface — used by all engines
 // ============================================================================
 
