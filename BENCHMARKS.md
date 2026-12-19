@@ -256,19 +256,19 @@ vastgrid reports that DuckDB [returns the first sorted rows of a 100-million-row
 
 **100M rows, 7.0 GB CSV, vastgrid's own generator** (8 columns, quoted fields, multi-line notes), **4-core Linux x86_64, 15 GB RAM**, csvql 3.2.0, DuckDB 1.5.5 with default settings, best-of-3 via [`bench/bench_vastgrid.sh`](bench/bench_vastgrid.sh). This is not an M2 Pro, so compare rows within the table, not with vastgrid's figure.
 
-Conversion with DuckDB `COPY ... TO parquet`: **17.19s** with ZSTD (1.3 GB, as vastgrid's files) and **16.08s** with DuckDB's default Snappy (2.3 GB).
+Conversion with DuckDB `COPY ... TO parquet`: **17.05s** with ZSTD (1.3 GB, as vastgrid's files) and **15.44s** with DuckDB's default Snappy (2.3 GB).
 
 | `ORDER BY price DESC` | top 1,000 (`LIMIT 1000`) | full sort (`SELECT id`, every row) |
 | --- | --- | --- |
-| csvql, CSV | **1.94s** | 16.40s |
-| DuckDB, CSV | 7.86s | **9.90s** |
-| DuckDB, Parquet ZSTD, query only | 1.47s | 4.77s |
-| DuckDB, Parquet ZSTD, conversion + first query | 18.65s | 21.95s |
-| DuckDB, Parquet Snappy, query only | 1.23s | 4.80s |
-| DuckDB, Parquet Snappy, conversion + first query | 17.31s | 20.88s |
+| csvql, CSV | **1.66s** | **8.17s** |
+| DuckDB, CSV | 7.68s | 9.62s |
+| DuckDB, Parquet ZSTD, query only | 1.44s | 4.62s |
+| DuckDB, Parquet ZSTD, conversion + first query | 18.49s | 21.67s |
+| DuckDB, Parquet Snappy, query only | 1.21s | 4.56s |
+| DuckDB, Parquet Snappy, conversion + first query | 16.65s | 20.00s |
 
-- **Top 1,000:** csvql is 4.1x faster than DuckDB on the same CSV. Converting to Parquet pays off only from the 23rd query (Snappy) or 37th (ZSTD) on the same file.
-- **Full sort: still behind DuckDB on the CSV**, which is 1.7x faster. csvql now beats converting to Parquet and sorting on the first query; Parquet pulls ahead from the second query on the same file. Most of csvql's time is output: each sorted row is re-read from its place in the file and re-parsed, on all cores. The same query took 65.3s before parallel output ([#317](https://github.com/melihbirim/csvql/pull/317)), 29.4s after it, about 23s with 16-byte sort entries ([#320](https://github.com/melihbirim/csvql/pull/320), peak memory 12.2 GB to 3.1 GB), and 16.4s with each worker sorting its own rows. Repeat runs on this machine vary by about 2s.
+- **Top 1,000:** csvql is 4.6x faster than DuckDB on the same CSV. Converting to Parquet pays off only from the 35th query (Snappy) or 79th (ZSTD) on the same file. It was 1.94s before the row scan was made one pass and float parsing got a fast path ([#322](https://github.com/melihbirim/csvql/pull/322), [#323](https://github.com/melihbirim/csvql/pull/323)).
+- **Full sort:** csvql is 1.2x faster than DuckDB on the same CSV, and beats converting to Parquet and sorting until the 5th query on the same file. Most of csvql's time is still output: each sorted row is re-read from its place in the file. The same query took 65.3s before parallel output ([#317](https://github.com/melihbirim/csvql/pull/317)), 29.4s after it, about 23s with 16-byte sort entries ([#320](https://github.com/melihbirim/csvql/pull/320), peak memory 12.2 GB to 3.1 GB), 16.4s with each worker sorting its own rows ([#321](https://github.com/melihbirim/csvql/pull/321)), and 8.2s once output split only the columns it writes and prefetched rows ([#324](https://github.com/melihbirim/csvql/pull/324)). Repeat runs on this machine vary by about 1-2s.
 - **Ties:** `price` has 1,000,000 distinct values, about 100 rows each. csvql and DuckDB may order tied rows differently, which SQL allows. vastgrid breaks ties by row ID (`ORDER BY price DESC, id`); csvql gives the same rows for that, but multi-column `ORDER BY` runs on a single-threaded path on large files (the fix for [#223](https://github.com/melihbirim/csvql/issues/223)). Here the top 1,000 took 4m57s with `SELECT id, price`, and `SELECT *` ran out of memory.
 
 ## How is csvql so fast?
