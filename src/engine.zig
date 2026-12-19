@@ -11536,3 +11536,52 @@ test "column names with spaces: quoted identifiers, deny list and SELECT * (#280
     defer allocator.free(star);
     try std.testing.expectEqualStrings("First Name,city\nAnn,New York\nBob,Boston\n", star);
 }
+
+test "ORDER BY on the 1-thread mmap path writes the same bytes as the parallel path" {
+    // Over 10 MiB, so threads = 1 takes mmap_engine and threads = 4 takes
+    // parallel_mmap. mmap_engine used to join fields with a bare "," and
+    // never quote them, so a field with a comma or quote broke the row.
+    const allocator = std.testing.allocator;
+    const n_rows: usize = 300_000;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for ([_]u8{ ',', '\t' }) |d| {
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [64 * 1024]u8 = undefined;
+            var w = f.writer(&buf);
+            try w.interface.print("id{c}name{c}score\n", .{ d, d });
+            for (0..n_rows) |i| {
+                const score = (i * 7919) % n_rows;
+                if (i % 5 == 0) {
+                    try w.interface.print("{d}{c}\"item \"\"q\"\", {d}\"{c}{d}\n", .{ i, d, i, d, score });
+                } else if (i % 7 == 0) {
+                    try w.interface.print("{d}{c}\"two\nlines {d}\"{c}{d}\n", .{ i, d, i, d, score });
+                } else {
+                    try w.interface.print("{d}{c}item-{d}-padding-to-make-the-file-big-enough{c}{d}\n", .{ i, d, i, d, score });
+                }
+            }
+            try w.interface.flush();
+        }
+
+        var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+        const sql = try std.fmt.allocPrint(allocator, "SELECT score, name, id FROM '{s}' ORDER BY score DESC", .{in_path});
+        defer allocator.free(sql);
+
+        var outs: [2][]u8 = undefined;
+        for ([_]usize{ 1, 4 }, 0..) |threads, k| {
+            var query = try parser.parse(allocator, sql);
+            defer query.deinit();
+            const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+            defer out_file.close();
+            try execute(allocator, query, out_file, .{ .threads = threads, .delimiter = d });
+            try out_file.seekTo(0);
+            outs[k] = try out_file.readToEndAlloc(allocator, 64 * 1024 * 1024);
+        }
+        defer for (outs) |o| allocator.free(o);
+        try std.testing.expectEqualStrings(outs[1], outs[0]);
+    }
+}

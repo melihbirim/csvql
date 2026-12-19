@@ -39,6 +39,7 @@ fn appendSortEntry(
     entries: *std.ArrayList(PendingSortEntry),
     allocator: Allocator,
     format: options_mod.OutputFormat,
+    delimiter: u8,
     output_row: []const []const u8,
     output_header: []const []const u8,
     sort_val: []const u8,
@@ -51,9 +52,25 @@ fn appendSortEntry(
     const line_buf_start = a.pos;
     switch (format) {
         .csv => {
+            // The same bytes CsvWriter.writeRecord writes, so ORDER BY output
+            // does not depend on the thread count. This used to join fields
+            // with a bare "," and never quote, which broke any row with a
+            // comma, quote or newline in a field.
             for (output_row, 0..) |field, i| {
-                if (i > 0) _ = try a.append(",");
-                _ = try a.append(field);
+                if (i > 0) _ = try a.append(&[_]u8{delimiter});
+                if (std.mem.indexOfAny(u8, field, ",\"\r\n") != null) {
+                    _ = try a.append("\"");
+                    var rest = field;
+                    while (std.mem.indexOfScalar(u8, rest, '"')) |q| {
+                        _ = try a.append(rest[0 .. q + 1]);
+                        _ = try a.append("\"");
+                        rest = rest[q + 1 ..];
+                    }
+                    _ = try a.append(rest);
+                    _ = try a.append("\"");
+                } else {
+                    _ = try a.append(field);
+                }
             }
         },
         .json, .jsonl => {
@@ -405,7 +422,7 @@ pub fn executeMapped(
                     const ri = order_by_raw_idx.?;
                     break :blk if (ri < fields.len) fields[ri] else "";
                 };
-                try appendSortEntry(&(arena.?), entries, allocator, opts.format, output_row, output_header.items, sort_val);
+                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output_header.items, sort_val);
                 rows_written += 1;
             } else {
                 if (query.limit == 0) break; // stop before the first write (#111)
@@ -554,10 +571,10 @@ test "appendSortEntry offsets survive arena realloc from a later row" {
     const header = &[_][]const u8{ "id", "val" };
 
     var row1 = [_][]const u8{ "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
-    try appendSortEntry(&a, &entries, allocator, .csv, &row1, header, row1[1]);
+    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row1, header, row1[1]);
 
     var row2 = [_][]const u8{ "2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
-    try appendSortEntry(&a, &entries, allocator, .csv, &row2, header, row2[1]);
+    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row2, header, row2[1]);
 
     // Materialize only after all rows are appended, per the documented
     // ArenaBuffer offset pattern.
