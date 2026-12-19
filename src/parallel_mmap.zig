@@ -79,6 +79,8 @@ const SortWorkerContext = struct {
     compact_mode: bool = false,
     compact: std.ArrayList(fast_sort.CompactEntry) = .{},
     compact_failed: *std.atomic.Value(bool),
+    /// Sort direction, for sorting `compact` at the end of the scan.
+    descending: bool = false,
     allocator: Allocator,
     delimiter: u8,
     strict: bool,
@@ -275,7 +277,7 @@ pub fn executeParallelMapped(
         // A full sort into CSV, the case writeSortedParallel serves, first
         // tries 16-byte entries; any worker that cannot use them stops every
         // worker, and the scan runs again with SortLine entries.
-        var compact_mode = query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1;
+        var compact_mode = query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256; // mergeSortedRuns takes up to 256 runs
         var compact_failed = std.atomic.Value(bool).init(false);
 
         while (true) {
@@ -293,6 +295,7 @@ pub fn executeParallelMapped(
                     .strict = opts.strict,
                     .compact_mode = compact_mode,
                     .compact_failed = &compact_failed,
+                    .descending = order_by.order == .desc,
                     .topk = if (topk_k) |k|
                         try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
                     else
@@ -321,19 +324,20 @@ pub fn executeParallelMapped(
                 continue;
             }
 
-            // Concatenate in worker order, which is file order, so the stable
-            // radix sort keeps tied rows in file order as before.
+            // Each worker sorted its own chunk. Merging the runs in worker
+            // order, which is file order, gives the stable sort of the whole
+            // file, so tied rows keep their order as before.
             var total: usize = 0;
             for (sort_contexts) |ctx| total += ctx.compact.items.len;
             const entries = try allocator.alloc(fast_sort.CompactEntry, total);
             defer allocator.free(entries);
-            var at: usize = 0;
-            for (sort_contexts) |*ctx| {
-                @memcpy(entries[at..][0..ctx.compact.items.len], ctx.compact.items);
-                at += ctx.compact.items.len;
-                ctx.compact.deinit(allocator);
+            {
+                const runs = try allocator.alloc([]const fast_sort.CompactEntry, num_threads);
+                defer allocator.free(runs);
+                for (sort_contexts, 0..) |ctx, i| runs[i] = ctx.compact.items;
+                defer for (sort_contexts) |*ctx| ctx.compact.deinit(allocator);
+                try fast_sort.mergeSortedRuns(allocator, runs, entries, order_by.order == .desc, num_threads);
             }
-            try fast_sort.radixSortCompact(allocator, entries, order_by.order == .desc);
             try writer.flush(); // the header goes out before any row
             try writeSortedParallel(allocator, .{ .compact = .{ .entries = entries, .data = data } }, output_indices.items, num_threads, opts.delimiter, output_file);
             return;
@@ -705,7 +709,15 @@ fn writeSortedParallel(
 fn sortWorkerThread(ctx: *SortWorkerContext) void {
     processSortChunk(ctx) catch |err| {
         ctx.err = err;
+        return;
     };
+    // Each worker sorts its own entries, so the sort runs on every core and
+    // the caller only merges.
+    if (ctx.compact_mode and !ctx.compact_failed.load(.monotonic)) {
+        fast_sort.radixSortCompact(ctx.allocator, ctx.compact.items, ctx.descending) catch |err| {
+            ctx.err = err;
+        };
+    }
 }
 
 /// ORDER BY worker: collects {sort_key, raw_line} with zero per-row allocations
