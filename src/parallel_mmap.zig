@@ -812,6 +812,18 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             };
             const field_count = fields.len;
 
+            // Top-K: once the heap is full, most rows cannot beat its worst
+            // entry. A plain decimal key is bounded by its whole-number part,
+            // so such a row is dropped here, before the WHERE check, the
+            // full number parse and the heap. Dropping a row WHERE would
+            // also drop changes nothing.
+            if (ctx.topk) |*heap| {
+                if (order_col < field_count and heap.rejectsDecimal(fields[order_col])) {
+                    line_start += line_end + 1;
+                    continue;
+                }
+            }
+
             // Transient unescaped copies for WHERE-filter comparisons only
             // (issue #107) — field_buf itself stays raw so the sort-key
             // extraction below can unescape independently into a persistent
