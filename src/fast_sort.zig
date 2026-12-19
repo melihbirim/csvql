@@ -165,6 +165,41 @@ pub const TopKHeap = struct {
         }
     }
 
+    /// True when the heap is full and the plain decimal `raw` cannot beat its
+    /// worst entry, so the row can be dropped without parsing the number.
+    /// Only `-?digits` or `-?digits.digits` with at most 15 whole-number
+    /// digits qualifies; anything else returns false and takes the full path.
+    /// Such a value lies in [I, I+1] (or [-(I+1), -I]) for whole-number part
+    /// I, even after rounding, so comparing that bound with the worst entry
+    /// gives the same answer insert() would.
+    pub fn rejectsDecimal(self: *const TopKHeap, raw: []const u8) bool {
+        if (self.capacity == 0 or self.len < self.capacity) return false;
+        const worst = self.items[0].numeric_key;
+        if (std.math.isNan(worst)) return false; // worst entry sorts as a string
+        const neg = raw.len > 0 and raw[0] == '-';
+        var i: usize = @intFromBool(neg);
+        const int_start = i;
+        var int_part: u64 = 0;
+        while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {
+            if (i - int_start == 15) return false; // a 16th digit: past the exact range
+            int_part = int_part * 10 + (raw[i] - '0');
+        }
+        if (i == int_start) return false;
+        if (i < raw.len) {
+            if (raw[i] != '.' or i + 1 == raw.len) return false;
+            i += 1;
+            while (i < raw.len) : (i += 1) {
+                if (raw[i] < '0' or raw[i] > '9') return false;
+            }
+        }
+        const mag_lo: f64 = @floatFromInt(int_part);
+        const mag_hi = mag_lo + 1;
+        const lo = if (neg) -mag_hi else mag_lo;
+        const hi = if (neg) -mag_lo else mag_hi;
+        // insert() keeps an entry only if strictly better than the worst.
+        return if (self.descending) hi <= worst else lo >= worst;
+    }
+
     /// Is `a` "better" than `b` for our top-K?
     /// For ASC (we want smallest K): a is better if a < b
     /// For DESC (we want largest K): a is better if a > b
@@ -822,4 +857,46 @@ test "sortEntries with limit" {
     try std.testing.expectEqual(@as(usize, 2), result.len);
     try std.testing.expectEqual(@as(f64, 10), sortableU64ToF64(result[0].radix_key));
     try std.testing.expectEqual(@as(f64, 30), sortableU64ToF64(result[1].radix_key));
+}
+
+test "TopKHeap.rejectsDecimal only drops values insert would drop" {
+    const simd = @import("simd.zig");
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    var bufs: [4000][24]u8 = undefined;
+    const genRaw = struct {
+        fn f(r: std.Random, buf: *[24]u8) []const u8 {
+            return switch (r.uintLessThan(u8, 10)) {
+                0 => std.fmt.bufPrint(buf, "{d}", .{r.intRangeAtMost(i64, -30, 30)}) catch unreachable,
+                1 => std.fmt.bufPrint(buf, "-0.{d}", .{r.uintLessThan(u32, 100)}) catch unreachable,
+                2 => std.fmt.bufPrint(buf, "abc{d}", .{r.uintLessThan(u32, 100)}) catch unreachable,
+                3 => std.fmt.bufPrint(buf, "{d}.", .{r.uintLessThan(u32, 100)}) catch unreachable,
+                4 => std.fmt.bufPrint(buf, "0.99999999999999999{d}", .{r.uintLessThan(u32, 10)}) catch unreachable,
+                5 => std.fmt.bufPrint(buf, "1{d}", .{r.int(u64)}) catch unreachable,
+                else => std.fmt.bufPrint(buf, "{d}.{d:0>2}", .{ r.intRangeAtMost(i32, -30, 30), r.uintLessThan(u32, 100) }) catch unreachable,
+            };
+        }
+    }.f;
+    for ([_]bool{ false, true }) |desc| {
+        for ([_]usize{ 1, 7, 100 }) |k| {
+            var heap = try TopKHeap.init(std.testing.allocator, k, desc);
+            defer heap.deinit();
+            var rejected: usize = 0;
+            for (&bufs) |*b| {
+                const raw = genRaw(rnd, b);
+                const key = makeSortKey(simd.parseFloatFast(raw) catch std.math.nan(f64), raw, raw);
+                if (heap.rejectsDecimal(raw)) {
+                    rejected += 1;
+                    try std.testing.expect(!heap.isBetter(key, heap.items[0]));
+                }
+                heap.insert(key);
+            }
+            try std.testing.expect(rejected > 0);
+        }
+    }
+    // Not full yet: nothing is rejected.
+    var heap = try TopKHeap.init(std.testing.allocator, 3, true);
+    defer heap.deinit();
+    heap.insert(makeSortKey(5, "5", ""));
+    try std.testing.expect(!heap.rejectsDecimal("1"));
 }
