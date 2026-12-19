@@ -11653,3 +11653,69 @@ test "ORDER BY full sort on the parallel path: complete, ordered and quoted like
         try std.testing.expectEqualStrings(expected.written(), out);
     }
 }
+
+test "ORDER BY full sort: tied keys keep file order, and a non-numeric key falls back to the same result" {
+    // Over 10 MiB so threads = 4 takes parallel_mmap. score repeats every
+    // 1,000 rows, so each value has 600 tied rows; a stable sort keeps them in
+    // file order. The second file blanks every 50,000th score, which is not a
+    // number, so the numeric fast path cannot be used and the query must come
+    // out the way the general sort orders it.
+    const allocator = std.testing.allocator;
+    const n_rows: usize = 600_000;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for ([_]bool{ false, true }) |with_blanks| {
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [64 * 1024]u8 = undefined;
+            var w = f.writer(&buf);
+            try w.interface.writeAll("id,note,score\n");
+            for (0..n_rows) |i| {
+                if (with_blanks and i % 50_000 == 7) {
+                    try w.interface.print("{d},padding-padding-padding-padding,\n", .{i});
+                } else {
+                    try w.interface.print("{d},padding-padding-padding-padding,{d}\n", .{ i, i % 1000 });
+                }
+            }
+            try w.interface.flush();
+        }
+
+        // Expected: scores high to low, ties in file order. The general sort
+        // compares numbers with numbers and puts a blank (not a number) by
+        // its text, which sorts below every digit, so blanks come last in
+        // DESC, in file order.
+        var expected: std.Io.Writer.Allocating = .init(allocator);
+        defer expected.deinit();
+        try expected.writer.writeAll("id,score\n");
+        var s: usize = 1000;
+        while (s > 0) {
+            s -= 1;
+            var i: usize = s;
+            while (i < n_rows) : (i += 1000) {
+                if (with_blanks and i % 50_000 == 7) continue;
+                try expected.writer.print("{d},{d}\n", .{ i, s });
+            }
+        }
+        if (with_blanks) {
+            var i: usize = 7;
+            while (i < n_rows) : (i += 50_000) try expected.writer.print("{d},\n", .{i});
+        }
+
+        var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+        const sql = try std.fmt.allocPrint(allocator, "SELECT id, score FROM '{s}' ORDER BY score DESC", .{in_path});
+        defer allocator.free(sql);
+
+        var query = try parser.parse(allocator, sql);
+        defer query.deinit();
+        const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+        defer out_file.close();
+        try execute(allocator, query, out_file, .{ .threads = 4 });
+        try out_file.seekTo(0);
+        const out = try out_file.readToEndAlloc(allocator, 64 * 1024 * 1024);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(expected.written(), out);
+    }
+}

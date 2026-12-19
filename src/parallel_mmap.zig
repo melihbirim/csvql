@@ -72,6 +72,13 @@ const SortWorkerContext = struct {
     /// but 10 away (#224). The heap keeps K per worker instead, so the
     /// merge sorts threads*K entries rather than the whole file.
     topk: ?fast_sort.TopKHeap = null,
+    /// Full numeric sort: 16-byte entries instead of SortLine (see
+    /// fast_sort.CompactEntry). A worker that meets a sort value it cannot
+    /// store this way sets `compact_failed`, and every worker stops; the
+    /// query then runs again on SortLine entries.
+    compact_mode: bool = false,
+    compact: std.ArrayList(fast_sort.CompactEntry) = .{},
+    compact_failed: *std.atomic.Value(bool),
     allocator: Allocator,
     delimiter: u8,
     strict: bool,
@@ -265,34 +272,71 @@ pub fn executeParallelMapped(
         else
             null;
 
-        for (0..num_threads) |i| {
-            sort_contexts[i] = SortWorkerContext{
-                .data = data,
-                .chunk = chunks[i],
-                .query = query,
-                .lower_header = lower_header,
-                .where_column_idx = where_column_idx,
-                .order_by_col_idx = order_by_raw_idx.?,
-                .result = std.ArrayList(SortLine){},
-                .allocator = allocator,
-                .delimiter = opts.delimiter,
-                .strict = opts.strict,
-                .topk = if (topk_k) |k|
-                    try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
-                else
-                    null,
-            };
-            threads[i] = try std.Thread.spawn(.{}, sortWorkerThread, .{&sort_contexts[i]});
-        }
+        // A full sort into CSV, the case writeSortedParallel serves, first
+        // tries 16-byte entries; any worker that cannot use them stops every
+        // worker, and the scan runs again with SortLine entries.
+        var compact_mode = query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1;
+        var compact_failed = std.atomic.Value(bool).init(false);
 
-        for (threads) |thread| thread.join();
+        while (true) {
+            for (0..num_threads) |i| {
+                sort_contexts[i] = SortWorkerContext{
+                    .data = data,
+                    .chunk = chunks[i],
+                    .query = query,
+                    .lower_header = lower_header,
+                    .where_column_idx = where_column_idx,
+                    .order_by_col_idx = order_by_raw_idx.?,
+                    .result = std.ArrayList(SortLine){},
+                    .allocator = allocator,
+                    .delimiter = opts.delimiter,
+                    .strict = opts.strict,
+                    .compact_mode = compact_mode,
+                    .compact_failed = &compact_failed,
+                    .topk = if (topk_k) |k|
+                        try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
+                    else
+                        null,
+                };
+                threads[i] = try std.Thread.spawn(.{}, sortWorkerThread, .{&sort_contexts[i]});
+            }
 
-        // A worker thread error (including --strict's non-numeric WHERE
-        // value) was previously only printed to stderr and dropped — the
-        // query would return exit 0 with a partial/wrong result. Propagate
-        // the first one found instead.
-        for (sort_contexts) |ctx| {
-            if (ctx.err) |e| return e;
+            for (threads) |thread| thread.join();
+
+            // A worker thread error (including --strict's non-numeric WHERE
+            // value) was previously only printed to stderr and dropped — the
+            // query would return exit 0 with a partial/wrong result. Propagate
+            // the first one found instead.
+            for (sort_contexts) |*ctx| {
+                if (ctx.err) |e| {
+                    for (sort_contexts) |*c| c.compact.deinit(allocator);
+                    return e;
+                }
+            }
+
+            if (!compact_mode) break;
+            if (compact_failed.load(.monotonic)) {
+                for (sort_contexts) |*ctx| ctx.compact.deinit(allocator);
+                compact_mode = false;
+                continue;
+            }
+
+            // Concatenate in worker order, which is file order, so the stable
+            // radix sort keeps tied rows in file order as before.
+            var total: usize = 0;
+            for (sort_contexts) |ctx| total += ctx.compact.items.len;
+            const entries = try allocator.alloc(fast_sort.CompactEntry, total);
+            defer allocator.free(entries);
+            var at: usize = 0;
+            for (sort_contexts) |*ctx| {
+                @memcpy(entries[at..][0..ctx.compact.items.len], ctx.compact.items);
+                at += ctx.compact.items.len;
+                ctx.compact.deinit(allocator);
+            }
+            try fast_sort.radixSortCompact(allocator, entries, order_by.order == .desc);
+            try writer.flush(); // the header goes out before any row
+            try writeSortedParallel(allocator, .{ .compact = .{ .entries = entries, .data = data } }, output_indices.items, num_threads, opts.delimiter, output_file);
+            return;
         }
 
         // Merge all sort entries and convert to fast_sort.SortKey
@@ -344,7 +388,7 @@ pub fn executeParallelMapped(
             num_threads > 1 and sorted.len >= parallel_output_min_rows)
         {
             try writer.flush(); // the header goes out before any row
-            try writeSortedParallel(allocator, sorted, output_indices.items, num_threads, opts.delimiter, output_file);
+            try writeSortedParallel(allocator, .{ .keys = sorted }, output_indices.items, num_threads, opts.delimiter, output_file);
             return;
         }
 
@@ -548,8 +592,36 @@ const parallel_output_min_rows: usize = 100_000;
 /// output buffers to about threads * batch_rows rows, however large the sort.
 const output_batch_rows: usize = 256 * 1024;
 
+/// Sorted rows for writeSortedParallel: SortKeys, or compact entries that
+/// locate their lines in `data`.
+const SortedRows = union(enum) {
+    keys: []const fast_sort.SortKey,
+    compact: struct { entries: []const fast_sort.CompactEntry, data: []const u8 },
+
+    fn len(self: SortedRows) usize {
+        return switch (self) {
+            .keys => |k| k.len,
+            .compact => |c| c.entries.len,
+        };
+    }
+
+    fn slice(self: SortedRows, lo: usize, hi: usize) SortedRows {
+        return switch (self) {
+            .keys => |k| .{ .keys = k[lo..hi] },
+            .compact => |c| .{ .compact = .{ .entries = c.entries[lo..hi], .data = c.data } },
+        };
+    }
+
+    fn line(self: SortedRows, i: usize) []const u8 {
+        return switch (self) {
+            .keys => |k| k[i].line,
+            .compact => |c| c.entries[i].line(c.data),
+        };
+    }
+};
+
 const OutputWorker = struct {
-    entries: []const fast_sort.SortKey,
+    rows: SortedRows,
     output_indices: []const usize,
     delimiter: u8,
     allocator: Allocator,
@@ -571,9 +643,9 @@ const OutputWorker = struct {
         var unescape_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer unescape_arena.deinit();
 
-        for (self.entries) |entry| {
+        for (0..self.rows.len()) |r| {
             var field_buf: [256][]const u8 = undefined;
-            const field_count = simd.parseCSVFieldsStatic(entry.line, &field_buf, self.delimiter) catch continue;
+            const field_count = simd.parseCSVFieldsStatic(self.rows.line(r), &field_buf, self.delimiter) catch continue;
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
                 if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
@@ -593,7 +665,7 @@ const OutputWorker = struct {
 /// bytes the serial loop writes.
 fn writeSortedParallel(
     allocator: Allocator,
-    sorted: []const fast_sort.SortKey,
+    sorted: SortedRows,
     output_indices: []const usize,
     num_threads: usize,
     delimiter: u8,
@@ -601,22 +673,22 @@ fn writeSortedParallel(
 ) !void {
     const workers = try allocator.alloc(OutputWorker, num_threads);
     defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .entries = &.{}, .output_indices = output_indices, .delimiter = delimiter, .allocator = allocator };
+    for (workers) |*w| w.* = .{ .rows = sorted.slice(0, 0), .output_indices = output_indices, .delimiter = delimiter, .allocator = allocator };
     defer for (workers) |*w| w.buf.deinit(allocator);
     const threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
 
     const batch = num_threads * output_batch_rows;
     var start: usize = 0;
-    while (start < sorted.len) : (start += batch) {
-        const end = @min(start + batch, sorted.len);
+    while (start < sorted.len()) : (start += batch) {
+        const end = @min(start + batch, sorted.len());
         const per = (end - start + num_threads - 1) / num_threads;
         var spawned: usize = 0;
         defer for (threads[0..spawned]) |t| t.join();
         for (workers, 0..) |*w, i| {
             const lo = @min(start + i * per, end);
             const hi = @min(lo + per, end);
-            w.entries = sorted[lo..hi];
+            w.rows = sorted.slice(lo, hi);
             w.buf.clearRetainingCapacity();
             threads[i] = try std.Thread.spawn(.{}, OutputWorker.run, .{w});
             spawned += 1;
@@ -743,6 +815,29 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                     }
                 }
             }
+            if (ctx.compact_mode) {
+                // A number never holds a doubled quote, so a raw value with
+                // one, a value that is not a number, NaN, or a line that does
+                // not fit the packed location sends the query back to the
+                // general path, whose sort handles all of them.
+                const raw = if (order_col < field_count) field_buf[order_col] else "";
+                const offset = @intFromPtr(line.ptr) - @intFromPtr(ctx.data.ptr);
+                const value: ?f64 = if (std.mem.indexOf(u8, raw, "\"\"") != null)
+                    null
+                else
+                    std.fmt.parseFloat(f64, raw) catch null;
+                if (value == null or std.math.isNan(value.?) or
+                    offset >= fast_sort.CompactEntry.max_offset or line.len >= fast_sort.CompactEntry.max_len)
+                {
+                    ctx.compact_failed.store(true, .monotonic);
+                    return;
+                }
+                try ctx.compact.append(ctx.allocator, fast_sort.CompactEntry.init(value.?, offset, line.len));
+                if (ctx.compact.items.len % 65536 == 0 and ctx.compact_failed.load(.monotonic)) return;
+                line_start += line_end + 1;
+                continue;
+            }
+
             // Extract sort key and pre-parse numeric value — zero per-row allocation
             // in the common case. Unescape via ctx.allocator (not the per-row
             // unescape_arena above) when needed, since this value is stored in
