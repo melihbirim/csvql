@@ -420,6 +420,54 @@ pub const CsvWriter = struct {
     }
 };
 
+/// Appends one CSV record to `out`, byte-for-byte as CsvWriter.writeRecord
+/// writes it, so threads can format rows in parallel and concatenate the
+/// buffers in order. Keep the two in step.
+pub fn appendCsvRecord(out: *std.ArrayList(u8), allocator: Allocator, fields: []const []const u8, delimiter: u8) !void {
+    for (fields, 0..) |field, i| {
+        if (i > 0) try out.append(allocator, delimiter);
+        if (std.mem.indexOfAny(u8, field, ",\"\r\n") != null) {
+            try out.append(allocator, '"');
+            for (field) |c| {
+                if (c == '"') try out.append(allocator, '"');
+                try out.append(allocator, c);
+            }
+            try out.append(allocator, '"');
+        } else {
+            try out.appendSlice(allocator, field);
+        }
+    }
+    try out.append(allocator, '\n');
+}
+
+test "appendCsvRecord writes the same bytes as CsvWriter.writeRecord" {
+    const allocator = std.testing.allocator;
+    const rows = [_][]const []const u8{
+        &.{ "plain", "a,b", "say \"hi\"", "line\nbreak", "cr\rx", "" },
+        &.{"tab\tonly"},
+        &.{ "", "" },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u8{ ',', '\t', ';' }) |delim| {
+        const f = try tmp.dir.createFile("w.csv", .{ .read = true });
+        defer f.close();
+        var w = CsvWriter.init(f);
+        w.delimiter = delim;
+        var list = std.ArrayList(u8){};
+        defer list.deinit(allocator);
+        for (rows) |r| {
+            try w.writeRecord(r);
+            try appendCsvRecord(&list, allocator, r, delim);
+        }
+        try w.flush();
+        try f.seekTo(0);
+        const written = try f.readToEndAlloc(allocator, 1 << 20);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings(written, list.items);
+    }
+}
+
 /// Returns true if `s` is a valid JSON number literal (integer or float).
 /// Used to write numeric CSV values unquoted in JSON output, matching DuckDB behaviour.
 pub fn isJsonNumber(s: []const u8) bool {

@@ -11585,3 +11585,71 @@ test "ORDER BY on the 1-thread mmap path writes the same bytes as the parallel p
         try std.testing.expectEqualStrings(outs[1], outs[0]);
     }
 }
+
+test "ORDER BY full sort on the parallel path: complete, ordered and quoted like the serial writer" {
+    // Over 10 MiB so it takes parallel_mmap, no LIMIT so every row is written,
+    // with more rows than one output batch so batch boundaries are crossed.
+    const allocator = std.testing.allocator;
+    const n_rows: usize = 600_000;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // score is a permutation of 0..n_rows (7919 is prime and coprime to
+    // n_rows), so there are no ties and the order is fully defined.
+    const scoreOf = struct {
+        fn f(i: usize) usize {
+            return (i * 7919) % n_rows;
+        }
+    }.f;
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var w = f.writer(&buf);
+        try w.interface.writeAll("id,name,score\n");
+        for (0..n_rows) |i| {
+            if (i % 5 == 0) {
+                try w.interface.print("{d},\"item \"\"q\"\", {d}\",{d}\n", .{ i, i, scoreOf(i) });
+            } else {
+                try w.interface.print("{d},item-{d}-padding-to-make-the-file-big,{d}\n", .{ i, i, scoreOf(i) });
+            }
+        }
+        try w.interface.flush();
+    }
+
+    // Independent expectation: invert the permutation, walk scores high to low.
+    const by_score = try allocator.alloc(usize, n_rows);
+    defer allocator.free(by_score);
+    for (0..n_rows) |i| by_score[scoreOf(i)] = i;
+    var expected: std.Io.Writer.Allocating = .init(allocator);
+    defer expected.deinit();
+    try expected.writer.writeAll("score,name,id\n");
+    var s: usize = n_rows;
+    while (s > 0) {
+        s -= 1;
+        const i = by_score[s];
+        if (i % 5 == 0) {
+            try expected.writer.print("{d},\"item \"\"q\"\", {d}\",{d}\n", .{ s, i, i });
+        } else {
+            try expected.writer.print("{d},item-{d}-padding-to-make-the-file-big,{d}\n", .{ s, i, i });
+        }
+    }
+
+    var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+    const sql = try std.fmt.allocPrint(allocator, "SELECT score, name, id FROM '{s}' ORDER BY score DESC", .{in_path});
+    defer allocator.free(sql);
+
+    // threads = 1 takes mmap_engine; the others take parallel_mmap.
+    for ([_]usize{ 1, 2, 4 }) |threads| {
+        var query = try parser.parse(allocator, sql);
+        defer query.deinit();
+        const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+        defer out_file.close();
+        try execute(allocator, query, out_file, .{ .threads = threads });
+        try out_file.seekTo(0);
+        const out = try out_file.readToEndAlloc(allocator, 64 * 1024 * 1024);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(expected.written(), out);
+    }
+}
