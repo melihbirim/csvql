@@ -42,3 +42,4 @@ bench/.venv-polars/
 # MCP bundle build artifact
 csvql.mcpb
 bench/.compare-data/
+bench/.vastgrid-data/
