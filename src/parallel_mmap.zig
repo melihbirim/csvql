@@ -335,6 +335,19 @@ pub fn executeParallelMapped(
             limit,
         );
 
+        // A full sort writes every row. Re-parsing each sorted line on one
+        // thread was most of the run time on large files: the lines sit in
+        // sort order, so each one is a random read into the file. Format
+        // them on all workers instead and write the buffers in order. LIMIT,
+        // DISTINCT and JSON keep the serial loop below.
+        if (query.limit < 0 and !query.distinct and opts.format == .csv and
+            num_threads > 1 and sorted.len >= parallel_output_min_rows)
+        {
+            try writer.flush(); // the header goes out before any row
+            try writeSortedParallel(allocator, sorted, output_indices.items, num_threads, opts.delimiter, output_file);
+            return;
+        }
+
         // Write top K rows — re-parse only these lines to extract output columns
         var output_row = try allocator.alloc([]const u8, output_indices.items.len);
         defer allocator.free(output_row);
@@ -525,6 +538,96 @@ pub fn executeParallelMapped(
 
     try writer.finish();
     try writer.flush();
+}
+
+/// Below this many sorted rows the serial loop is fast enough; threads and
+/// buffers would cost more than they save.
+const parallel_output_min_rows: usize = 100_000;
+
+/// Rows each worker formats per batch. Batches bound the memory held in
+/// output buffers to about threads * batch_rows rows, however large the sort.
+const output_batch_rows: usize = 256 * 1024;
+
+const OutputWorker = struct {
+    entries: []const fast_sort.SortKey,
+    output_indices: []const usize,
+    delimiter: u8,
+    allocator: Allocator,
+    buf: std.ArrayList(u8) = .{},
+    err: ?anyerror = null,
+
+    fn run(self: *OutputWorker) void {
+        self.format() catch |e| {
+            self.err = e;
+        };
+    }
+
+    /// Same per-row work as the serial ORDER BY loop: parse the raw line,
+    /// unescape "" pairs (issue #89), project, and skip a line that fails
+    /// to parse.
+    fn format(self: *OutputWorker) !void {
+        const output_row = try self.allocator.alloc([]const u8, self.output_indices.len);
+        defer self.allocator.free(output_row);
+        var unescape_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer unescape_arena.deinit();
+
+        for (self.entries) |entry| {
+            var field_buf: [256][]const u8 = undefined;
+            const field_count = simd.parseCSVFieldsStatic(entry.line, &field_buf, self.delimiter) catch continue;
+            _ = unescape_arena.reset(.retain_capacity);
+            for (field_buf[0..field_count]) |*f| {
+                if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+                    f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
+                }
+            }
+            for (self.output_indices, 0..) |idx, j| {
+                output_row[j] = if (idx < field_count) field_buf[idx] else "";
+            }
+            try csv.appendCsvRecord(&self.buf, self.allocator, output_row, self.delimiter);
+        }
+    }
+};
+
+/// Writes sorted rows as CSV, formatting each batch on `num_threads` threads
+/// and writing the per-thread buffers in order, so the output is the same
+/// bytes the serial loop writes.
+fn writeSortedParallel(
+    allocator: Allocator,
+    sorted: []const fast_sort.SortKey,
+    output_indices: []const usize,
+    num_threads: usize,
+    delimiter: u8,
+    output_file: std.fs.File,
+) !void {
+    const workers = try allocator.alloc(OutputWorker, num_threads);
+    defer allocator.free(workers);
+    for (workers) |*w| w.* = .{ .entries = &.{}, .output_indices = output_indices, .delimiter = delimiter, .allocator = allocator };
+    defer for (workers) |*w| w.buf.deinit(allocator);
+    const threads = try allocator.alloc(std.Thread, num_threads);
+    defer allocator.free(threads);
+
+    const batch = num_threads * output_batch_rows;
+    var start: usize = 0;
+    while (start < sorted.len) : (start += batch) {
+        const end = @min(start + batch, sorted.len);
+        const per = (end - start + num_threads - 1) / num_threads;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |t| t.join();
+        for (workers, 0..) |*w, i| {
+            const lo = @min(start + i * per, end);
+            const hi = @min(lo + per, end);
+            w.entries = sorted[lo..hi];
+            w.buf.clearRetainingCapacity();
+            threads[i] = try std.Thread.spawn(.{}, OutputWorker.run, .{w});
+            spawned += 1;
+        }
+        for (threads[0..spawned]) |t| t.join();
+        spawned = 0;
+        for (workers) |*w| {
+            if (w.err) |e| return e;
+            try output_file.writeAll(w.buf.items);
+        }
+    }
 }
 
 fn sortWorkerThread(ctx: *SortWorkerContext) void {
