@@ -186,8 +186,8 @@ const MultiKeyCtx = struct {
         for (ctx.keys, 0..) |k, ki| {
             const a_val = csvFieldAtPos(a.sort_key, ctx.delimiter, ki);
             const b_val = csvFieldAtPos(b.sort_key, ctx.delimiter, ki);
-            const a_num = std.fmt.parseFloat(f64, a_val) catch std.math.nan(f64);
-            const b_num = std.fmt.parseFloat(f64, b_val) catch std.math.nan(f64);
+            const a_num = simd.parseFloatFast(a_val) catch std.math.nan(f64);
+            const b_num = simd.parseFloatFast(b_val) catch std.math.nan(f64);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
                 if (a_num < b_num) return k.order != .desc;
                 if (a_num > b_num) return k.order == .desc;
@@ -212,8 +212,8 @@ const RowSortCtx = struct {
         for (ctx.keys) |k| {
             const a_val = if (k.col_idx < a.len) a[k.col_idx] else "";
             const b_val = if (k.col_idx < b.len) b[k.col_idx] else "";
-            const a_num = std.fmt.parseFloat(f64, a_val) catch std.math.nan(f64);
-            const b_num = std.fmt.parseFloat(f64, b_val) catch std.math.nan(f64);
+            const a_num = simd.parseFloatFast(a_val) catch std.math.nan(f64);
+            const b_num = simd.parseFloatFast(b_val) catch std.math.nan(f64);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
                 if (a_num < b_num) return k.order != .desc;
                 if (a_num > b_num) return k.order == .desc;
@@ -1037,7 +1037,7 @@ fn executeSequential(
 
                         if (comp.numeric_value) |threshold| {
                             // Numeric comparison
-                            const val = std.fmt.parseFloat(f64, field_value) catch {
+                            const val = simd.parseFloatFast(field_value) catch {
                                 if (opts.strict) return error.StrictModeNonNumericValue;
                                 continue; // Skip invalid rows
                             };
@@ -1108,7 +1108,7 @@ fn executeSequential(
             // Then store offsets into the arena — NOT slices — because arena can
             // reallocate and invalidate pointers during later rows.
             const sort_val = order_keys.items[0].value(output_row, record);
-            const numeric_key = std.fmt.parseFloat(f64, sort_val) catch std.math.nan(f64);
+            const numeric_key = simd.parseFloatFast(sort_val) catch std.math.nan(f64);
             const a = &(arena.?);
             const sort_key_start = a.pos;
             if (order_keys.items.len > 1) {
@@ -1286,7 +1286,7 @@ fn scalarProcessRecord(ctx: *ScalarWorkerCtx, row_arena: *std.heap.ArenaAllocato
             if (ctx.where_column_idx) |ci| {
                 const fv = if (ci < fields.len) fields[ci] else "";
                 if (comp.numeric_value) |threshold| {
-                    const val = std.fmt.parseFloat(f64, fv) catch return;
+                    const val = simd.parseFloatFast(fv) catch return;
                     const ok = switch (comp.operator) {
                         .equal => val == threshold,
                         .not_equal => val != threshold,
@@ -1428,7 +1428,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
         const n_fields = simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter) catch break :flush;
         const fields = field_buf[0..n_fields];
         for (fields) |*f| {
-            if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+            if (simd.hasDoubledQuote(f.*)) {
                 f.* = simd.unescapeQuotes(row_arena.allocator(), f.*) catch f.*;
             }
         }
@@ -1739,7 +1739,7 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 const wi = ctx.where_merged_idx orelse return; // col not resolved → skip
                 const fv = merged[wi];
                 const ok = if (comp.numeric_value) |thr| blk: {
-                    const v = std.fmt.parseFloat(f64, fv) catch return;
+                    const v = simd.parseFloatFast(fv) catch return;
                     break :blk switch (comp.operator) {
                         .equal => v == thr,
                         .not_equal => v != thr,
@@ -1883,7 +1883,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         const rec = splitLine(line, &field_buf, w.delimiter);
         _ = unescape_arena.reset(.retain_capacity);
         for (field_buf[0..rec.len]) |*f| {
-            if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+            if (simd.hasDoubledQuote(f.*)) {
                 f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
             }
         }
@@ -2642,7 +2642,7 @@ fn executeFromStdin(
 
                         if (comp.numeric_value) |threshold| {
                             // Numeric comparison
-                            const val = std.fmt.parseFloat(f64, field_value) catch {
+                            const val = simd.parseFloatFast(field_value) catch {
                                 if (opts.strict) return error.StrictModeNonNumericValue;
                                 continue; // Skip invalid rows
                             };
@@ -2812,7 +2812,7 @@ fn parseRoundGroupRaw(allocator: Allocator, raw: []const u8, column_map: std.Str
 /// Round a numeric field value to form a group key. Writes into `buf` (64 bytes).
 /// Non-numeric input falls through as-is so it still groups deterministically.
 fn applyRoundKey(spec: RoundGroupSpec, s: []const u8, buf: *[64]u8) []const u8 {
-    const val = std.fmt.parseFloat(f64, std.mem.trim(u8, s, &std.ascii.whitespace)) catch return s;
+    const val = simd.parseFloatFast(std.mem.trim(u8, s, &std.ascii.whitespace)) catch return s;
     const d = spec.digits orelse 0;
     if (d == 0) {
         return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(@round(val)))}) catch s;
@@ -3309,7 +3309,7 @@ test "describeError covers lookup errors and leaves unknown ones alone" {
 inline fn unquoteField(arena: Allocator, f: []const u8) []const u8 {
     var v = f;
     if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
-    if (std.mem.indexOf(u8, v, "\"\"") == null) return v;
+    if (!simd.hasDoubledQuote(v)) return v;
     return simd.unescapeQuotes(arena, v) catch v;
 }
 
@@ -3317,7 +3317,7 @@ inline fn parseNumericFast(s: []const u8) !f64 {
     if (simd.parseIntFast(s)) |iv| {
         return @as(f64, @floatFromInt(iv));
     } else |_| {}
-    return std.fmt.parseFloat(f64, s);
+    return simd.parseFloatFast(s);
 }
 
 /// Split a CSV line into fields using a pre-allocated stack buffer.
@@ -3577,7 +3577,7 @@ fn parseCaseAggCall(
     };
 
     // THEN/ELSE: numeric constant or column reference.
-    const then_val: CaseWhenValue = if (std.fmt.parseFloat(f64, then_str)) |v|
+    const then_val: CaseWhenValue = if (simd.parseFloatFast(then_str)) |v|
         .{ .constant = v }
     else |_| blk: {
         const lower_then = try allocator.alloc(u8, then_str.len);
@@ -3586,7 +3586,7 @@ fn parseCaseAggCall(
         const idx = column_map.get(lower_then) orelse return error.ColumnNotFound;
         break :blk .{ .col_idx = idx };
     };
-    const else_val: CaseWhenValue = if (std.fmt.parseFloat(f64, else_str)) |v|
+    const else_val: CaseWhenValue = if (simd.parseFloatFast(else_str)) |v|
         .{ .constant = v }
     else |_| blk: {
         const lower_else = try allocator.alloc(u8, else_str.len);
@@ -4374,7 +4374,7 @@ fn executeDistinct(
                 const ri = order_by_raw_idx.?;
                 break :blk if (ri < record.len) record[ri] else "";
             };
-            const numeric_key = std.fmt.parseFloat(f64, sort_val) catch std.math.nan(f64);
+            const numeric_key = simd.parseFloatFast(sort_val) catch std.math.nan(f64);
             const sort_key_start = a.pos;
             _ = try a.append(sort_val);
             const sort_key_len = a.pos - sort_key_start;
@@ -5105,7 +5105,7 @@ fn gbProcessRecord(
     // Reset every row — `aa` lives for the whole chunk, this doesn't.
     _ = unescape_arena.reset(.retain_capacity);
     for (field_stk[0..record.len]) |*f| {
-        if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+        if (simd.hasDoubledQuote(f.*)) {
             f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
         }
     }
@@ -6025,7 +6025,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             if (fused.had_quote) {
                 _ = unescape_arena.reset(.retain_capacity);
                 for (field_stk[0..record.len]) |*f| {
-                    if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+                    if (simd.hasDoubledQuote(f.*)) {
                         f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
                     }
                 }
@@ -6181,7 +6181,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             const record = splitLine(line, &field_stk, ctx.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             for (field_stk[0..record.len]) |*f| {
-                if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+                if (simd.hasDoubledQuote(f.*)) {
                     f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
                 }
             }

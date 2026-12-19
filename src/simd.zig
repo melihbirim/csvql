@@ -224,6 +224,112 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
 /// Collapse `""` escape pairs to `"` within an already quote-stripped field.
 /// Always allocates; the caller picks the allocator by how long the value
 /// must live (per-row arena, or a persistent one for stored sort keys, #107).
+/// Whether `s` contains a doubled quote `""`: the same answer as
+/// `std.mem.indexOf(u8, s, "\"\"") != null`. That call builds a 256-entry
+/// skip table on every call, which on a per-field check cost about a tenth
+/// of a scan; most fields have no quote at all, so look for one byte first.
+pub inline fn hasDoubledQuote(s: []const u8) bool {
+    const q = std.mem.indexOfScalar(u8, s, '"') orelse return false;
+    var i = q;
+    while (i + 1 < s.len) : (i += 1) {
+        if (s[i] == '"' and s[i + 1] == '"') return true;
+    }
+    return false;
+}
+
+/// Same result as `std.fmt.parseFloat(f64, s)`, bit for bit, faster for the
+/// plain decimals CSV numbers usually are: an optional '-', up to 15 digits
+/// in all, and an optional '.' with digits after it. The digits form an
+/// integer below 2^53 and the divisor is a power of ten up to 10^15, both
+/// exact in f64, so one IEEE division rounds correctly, as std does
+/// (Clinger's fast path). Anything else goes to std.fmt.parseFloat.
+pub fn parseFloatFast(s: []const u8) std.fmt.ParseFloatError!f64 {
+    const pow10 = [_]f64{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15 };
+    var i: usize = 0;
+    const neg = s.len > 0 and s[0] == '-';
+    if (neg) i = 1;
+    var mantissa: u64 = 0;
+    var digits: usize = 0;
+    var frac_digits: usize = 0;
+    var int_digits: usize = 0;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        int_digits += 1;
+        if (int_digits > 15) return std.fmt.parseFloat(f64, s); // before the u64 can overflow
+        mantissa = mantissa * 10 + (s[i] - '0');
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+            frac_digits += 1;
+            if (int_digits + frac_digits > 15) return std.fmt.parseFloat(f64, s);
+            mantissa = mantissa * 10 + (s[i] - '0');
+        }
+        if (frac_digits == 0) return std.fmt.parseFloat(f64, s);
+    }
+    digits = int_digits + frac_digits;
+    if (i != s.len or int_digits == 0 or digits > 15) return std.fmt.parseFloat(f64, s);
+    const v = @as(f64, @floatFromInt(mantissa)) / pow10[frac_digits];
+    return if (neg) -v else v;
+}
+
+test "hasDoubledQuote agrees with indexOf" {
+    const cases = [_][]const u8{ "", "\"", "\"\"", "a\"b", "a\"\"b", "\"a\"", "abc", "x\"y\"\"", "\"\"\"" };
+    for (cases) |c| try std.testing.expectEqual(std.mem.indexOf(u8, c, "\"\"") != null, hasDoubledQuote(c));
+}
+
+test "parseFloatFast matches std.fmt.parseFloat bit for bit" {
+    const fixed = [_][]const u8{
+        "0",        "-0",              "0.0",              "-0.0",              "1",                "-1",                             "1234.56", "9999.99", "0.1",
+        "0.3",      "123456789012345", "1234567890123456", "0.000000000000001", "99999999999999.9", "1.",                             ".5",      "-.5",     "+1",
+        "1e5",      "1E-3",            "nan",              "inf",               "-inf",             "",                               "-",       " 1",      "1 ",
+        "00012.50", "1.2.3",           "12a",              "0x10",              "9007199254740993", "123456789012345678901234567890", "-9.995",  "2.675",   "1_000",
+        "١",
+    };
+    for (fixed) |c| try expectSameParse(c);
+
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    var buf: [24]u8 = undefined;
+    for (0..200_000) |_| {
+        var n: usize = 0;
+        if (r.boolean()) {
+            buf[n] = '-';
+            n += 1;
+        }
+        const int_len = r.intRangeAtMost(usize, 1, 10);
+        for (0..int_len) |_| {
+            buf[n] = '0' + r.intRangeAtMost(u8, 0, 9);
+            n += 1;
+        }
+        if (r.boolean()) {
+            buf[n] = '.';
+            n += 1;
+            for (0..r.intRangeAtMost(usize, 1, 9)) |_| {
+                buf[n] = '0' + r.intRangeAtMost(u8, 0, 9);
+                n += 1;
+            }
+        }
+        try expectSameParse(buf[0..n]);
+    }
+}
+
+fn expectSameParse(s: []const u8) !void {
+    const want = std.fmt.parseFloat(f64, s);
+    const got = parseFloatFast(s);
+    if (want) |w| {
+        const g = got catch |e| {
+            std.debug.print("{s}: std {d}, fast error {}\n", .{ s, w, e });
+            return error.TestExpectedEqual;
+        };
+        if (@as(u64, @bitCast(w)) != @as(u64, @bitCast(g)) and !(std.math.isNan(w) and std.math.isNan(g))) {
+            std.debug.print("{s}: std {d}, fast {d}\n", .{ s, w, g });
+            return error.TestExpectedEqual;
+        }
+    } else |we| {
+        try std.testing.expectError(we, got);
+    }
+}
+
 pub fn unescapeQuotes(alloc: std.mem.Allocator, field: []const u8) ![]const u8 {
     const out = try alloc.alloc(u8, field.len);
     var w: usize = 0;

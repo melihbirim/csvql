@@ -47,7 +47,7 @@ fn appendSortEntry(
     const sort_key_start = a.pos;
     _ = try a.append(sort_val);
     const sort_key_end = a.pos;
-    const numeric_key = std.fmt.parseFloat(f64, a.data[sort_key_start..sort_key_end]) catch std.math.nan(f64);
+    const numeric_key = simd.parseFloatFast(a.data[sort_key_start..sort_key_end]) catch std.math.nan(f64);
 
     const line_buf_start = a.pos;
     switch (format) {
@@ -339,7 +339,7 @@ pub fn executeMapped(
             const fields = field_buf[0..field_count];
             _ = unescape_arena.reset(.retain_capacity);
             for (fields) |*field| {
-                if (std.mem.indexOf(u8, field.*, "\"\"") != null) {
+                if (simd.hasDoubledQuote(field.*)) {
                     field.* = simd.unescapeQuotes(unescape_arena.allocator(), field.*) catch field.*;
                 }
             }
@@ -353,7 +353,7 @@ pub fn executeMapped(
                             const field_value = fields[col_idx];
                             var matches = false;
                             if (comp.numeric_value) |threshold| {
-                                const val = std.fmt.parseFloat(f64, field_value) catch {
+                                const val = simd.parseFloatFast(field_value) catch {
                                     if (opts.strict) return error.StrictModeNonNumericValue;
                                     line_start += line_end + 1;
                                     continue;
