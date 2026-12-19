@@ -448,8 +448,7 @@ fn allowedColumns(allocator: Allocator, path: []const u8, opts: options_mod.Opti
     const n = try f.readAll(&buf);
     const hdr = try csv.resolveMmapHeader(allocator, buf[0..n], opts);
     defer {
-        if (hdr.synth) for (hdr.names) |nm| allocator.free(nm);
-        allocator.free(hdr.names);
+        hdr.deinit(allocator);
     }
     var out = std.ArrayList([]u8){};
     errdefer {
@@ -11976,5 +11975,59 @@ test "a row wider than the header: extra fields are ignored on every engine path
         const out = try out_file.readToEndAlloc(allocator, 64 * 1024 * 1024);
         defer allocator.free(out);
         try std.testing.expectEqualStrings(want.written(), out);
+    }
+}
+
+test "quoted header names and --no-input-header read the same on every engine path" {
+    // Sizes pick the engine: small → sequential, over 5 MiB with one thread →
+    // mmap_engine, over 10 MiB with four → parallel_mmap. mmap_engine used to
+    // split the header on every delimiter, so a quoted name holding one
+    // shifted every later column, and it ignored --no-input-header.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]usize{ .{ 1_000, 1 }, .{ 450_000, 1 }, .{ 900_000, 4 } }) |cs| {
+        var data: std.Io.Writer.Allocating = .init(allocator);
+        defer data.deinit();
+        try data.writer.writeAll("\"id, number\",\"na,me\",\"qu\"\"ote\",val\r\n");
+        for (0..cs[0]) |i| try data.writer.print("{d},n{d},q,{d}\r\n", .{ i, i, i % 97 });
+        try tmp.dir.writeFile(.{ .sub_path = "h.csv", .data = data.written() });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try tmp.dir.realpath("h.csv", &path_buf);
+
+        var want_star: std.Io.Writer.Allocating = .init(allocator);
+        defer want_star.deinit();
+        try want_star.writer.writeAll("\"id, number\",\"na,me\",\"qu\"\"ote\",val\n");
+        var want_noh: std.Io.Writer.Allocating = .init(allocator);
+        defer want_noh.deinit();
+        try want_noh.writer.writeAll("c2,c4\n\"na,me\",val\n");
+        for (0..cs[0]) |i| if (i % 97 == 5) {
+            try want_star.writer.print("{d},n{d},q,5\n", .{ i, i });
+            try want_noh.writer.print("n{d},5\n", .{i});
+        };
+
+        const Run = struct { sql: []const u8, no_input_header: bool, want: []const u8 };
+        const star_sql = try std.fmt.allocPrint(allocator, "SELECT * FROM '{s}' WHERE val = 5", .{path});
+        defer allocator.free(star_sql);
+        const noh_sql = try std.fmt.allocPrint(allocator, "SELECT c2, c4 FROM '{s}' WHERE c4 = 'val' OR c4 = '5'", .{path});
+        defer allocator.free(noh_sql);
+        const runs = [_]Run{
+            .{ .sql = star_sql, .no_input_header = false, .want = want_star.written() },
+            .{ .sql = noh_sql, .no_input_header = true, .want = want_noh.written() },
+        };
+        for (runs) |r| {
+            var query = try parser.parse(allocator, r.sql);
+            defer query.deinit();
+            const out_file = try tmp.dir.createFile("out.csv", .{ .read = true });
+            defer out_file.close();
+            try execute(allocator, query, out_file, .{ .threads = cs[1], .no_input_header = r.no_input_header });
+            try out_file.seekTo(0);
+            const out = try out_file.readToEndAlloc(allocator, 16 * 1024 * 1024);
+            defer allocator.free(out);
+            std.testing.expectEqualStrings(r.want, out) catch |e| {
+                std.debug.print("rows={d} threads={d} {s}\n", .{ cs[0], cs[1], r.sql });
+                return e;
+            };
+        }
     }
 }

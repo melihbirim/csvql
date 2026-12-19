@@ -111,28 +111,20 @@ pub fn executeMapped(
     var unescape_arena = std.heap.ArenaAllocator.init(allocator);
     defer unescape_arena.deinit();
 
-    // Find end of header line. Strip a leading UTF-8 BOM (Excel's "CSV UTF-8"
-    // export writes one) so it doesn't glue onto the first column name (#103).
-    const bom_len: usize = if (std.mem.startsWith(u8, data, "\xEF\xBB\xBF")) 3 else 0;
-    const header_end = std.mem.indexOfScalar(u8, data, '\n') orelse return error.NoHeader;
-    const header_line_raw = data[bom_len..header_end];
-    // Strip trailing \r for CRLF files
-    const header_line = if (header_line_raw.len > 0 and header_line_raw[header_line_raw.len - 1] == '\r') header_line_raw[0 .. header_line_raw.len - 1] else header_line_raw;
-
-    // Parse header
-    var header = std.ArrayList([]const u8){};
-    defer header.deinit(allocator);
-
-    var header_iter = std.mem.splitScalar(u8, header_line, opts.delimiter);
-    while (header_iter.next()) |col| {
-        try header.append(allocator, col);
-    }
+    // The same header reader as the other engines: strips a UTF-8 BOM (#103),
+    // reads quoted names whole, and gives c1..cN under --no-input-header.
+    // Splitting the line on every delimiter broke a quoted name holding one,
+    // which shifted every later column, and the first data row was taken for
+    // the header even with --no-input-header.
+    const hinfo = try csv.resolveMmapHeader(allocator, data, opts);
+    defer hinfo.deinit(allocator);
+    const header_names = hinfo.names;
 
     // Build column map
     var column_map = std.StringHashMap(usize).init(allocator);
     defer column_map.deinit();
 
-    var lower_header = try allocator.alloc([]u8, header.items.len);
+    var lower_header = try allocator.alloc([]u8, header_names.len);
     defer {
         for (lower_header) |lower_name| {
             allocator.free(lower_name);
@@ -140,7 +132,7 @@ pub fn executeMapped(
         allocator.free(lower_header);
     }
 
-    for (header.items, 0..) |col_name_raw, idx| {
+    for (header_names, 0..) |col_name_raw, idx| {
         const col_name = std.mem.trim(u8, col_name_raw, " \t\r\n"); // trim header whitespace (#101)
         const lower_name = try allocator.alloc(u8, col_name.len);
         parser.normalizeHeaderName(lower_name, col_name);
@@ -153,7 +145,7 @@ pub fn executeMapped(
     defer output_indices.deinit(allocator);
 
     if (query.all_columns) {
-        for (0..header.items.len) |idx| {
+        for (0..header_names.len) |idx| {
             try output_indices.append(allocator, idx);
         }
     } else {
@@ -180,7 +172,7 @@ pub fn executeMapped(
 
     if (query.all_columns) {
         for (output_indices.items) |idx| {
-            try output_header.append(allocator, std.mem.trim(u8, header.items[idx], " \t\r\n")); // trim header whitespace (#101)
+            try output_header.append(allocator, std.mem.trim(u8, header_names[idx], " \t\r\n")); // trim header whitespace (#101)
         }
     } else {
         for (query.columns) |col| {
@@ -288,7 +280,7 @@ pub fn executeMapped(
     defer splitter.deinit();
 
     // Process data starting after header
-    const data_start = header_end + 1;
+    const data_start = hinfo.data_start;
     var rows_written: i32 = 0;
 
     // Split into lines using bulk operations
