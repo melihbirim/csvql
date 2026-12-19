@@ -1388,6 +1388,8 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
             // path whenever a quote is present.
             var comma_positions: [256]usize = undefined;
             const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
+            // 256 positions filled means 257 or more fields.
+            if (fused.comma_count == comma_positions.len) return error.TooManyColumns;
 
             _ = row_arena.reset(.retain_capacity);
 
@@ -1425,7 +1427,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len == 0) break :flush;
         _ = row_arena.reset(.retain_capacity);
-        const n_fields = simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter) catch break :flush;
+        const n_fields = try simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter);
         const fields = field_buf[0..n_fields];
         for (fields) |*f| {
             if (simd.hasDoubledQuote(f.*)) {
@@ -1572,7 +1574,10 @@ fn executeParallelScalar(
 
     // Propagate errors and stitch buffers
     for (worker_ctxs) |*ctx| {
-        if (ctx.err) |e| return e;
+        if (ctx.err) |e| {
+            for (worker_ctxs) |*c| c.output_buf.deinit(allocator);
+            return e;
+        }
     }
     for (worker_ctxs) |*ctx| {
         if (ctx.output_buf.items.len > 0)
@@ -1880,7 +1885,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         const line = w.data[pos..end];
         pos = nl + 1;
         if (line.len == 0) continue;
-        const rec = splitLine(line, &field_buf, w.delimiter);
+        const rec = try splitLine(line, &field_buf, w.delimiter);
         _ = unescape_arena.reset(.retain_capacity);
         for (field_buf[0..rec.len]) |*f| {
             if (simd.hasDoubledQuote(f.*)) {
@@ -3327,8 +3332,8 @@ inline fn parseNumericFast(s: []const u8) !f64 {
 /// a doubled `""` escape inside a quoted field is not collapsed to `"` by
 /// that helper (see github.com/melihbirim/csvql/issues/89) — same known gap
 /// as the rest of the zero-copy scan path.
-inline fn splitLine(line: []const u8, buf: [][]const u8, delim: u8) []const []const u8 {
-    const n = simd.parseCSVFieldsStatic(line, buf, delim) catch buf.len;
+inline fn splitLine(line: []const u8, buf: [][]const u8, delim: u8) error{TooManyColumns}![]const []const u8 {
+    const n = try simd.parseCSVFieldsStatic(line, buf, delim);
     return buf[0..n];
 }
 
@@ -4314,7 +4319,7 @@ fn executeDistinct(
         if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
         if (line_end <= line_start) continue;
 
-        const record = splitLine(data[line_start..line_end], &field_stk, opts.delimiter);
+        const record = try splitLine(data[line_start..line_end], &field_stk, opts.delimiter);
 
         // WHERE filter
         if (query.where_expr) |expr| {
@@ -4716,7 +4721,10 @@ fn executeScalarAgg(
         for (threads) |t| t.join();
 
         for (thread_ctxs) |ctx| {
-            if (ctx.err) |e| return e;
+            if (ctx.err) |e| {
+                for (thread_ctxs) |*c| c.arena.deinit();
+                return e;
+            }
         }
 
         // Shared distinct sets need no merge — every worker inserted into the
@@ -4772,7 +4780,7 @@ fn executeScalarAgg(
             if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
             if (line_end <= line_start) continue;
 
-            const record = splitLine(data[line_start..line_end], &field_stk, opts.delimiter);
+            const record = try splitLine(data[line_start..line_end], &field_stk, opts.delimiter);
 
             // WHERE filter
             if (query.where_expr) |expr| {
@@ -5100,7 +5108,7 @@ fn gbProcessRecord(
     line: []const u8,
     unescape_arena: *std.heap.ArenaAllocator,
 ) !void {
-    const record = splitLine(line, field_stk, ctx.delimiter);
+    const record = try splitLine(line, field_stk, ctx.delimiter);
     // Unescape any field containing an escaped "" quote pair (issue #89).
     // Reset every row — `aa` lives for the whole chunk, this doesn't.
     _ = unescape_arena.reset(.retain_capacity);
@@ -5723,6 +5731,8 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
             // Falls back to the original path whenever a quote is present.
             var comma_positions: [256]usize = undefined;
             const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
+            // 256 positions filled means 257 or more fields.
+            if (!fused.had_quote and fused.comma_count == comma_positions.len) return error.TooManyColumns;
 
             if (fused.had_quote) {
                 // The fused scan is quote-aware since the prefix-XOR change, so
@@ -5937,6 +5947,8 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             // findRecordEnd's own fast path.
             var comma_positions: [256]usize = undefined;
             const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
+            // 256 positions filled means 257 or more fields.
+            if (!fused.had_quote and fused.comma_count == comma_positions.len) return error.TooManyColumns;
 
             var record: []const []const u8 = undefined;
             var where_prechecked = false;
@@ -5953,7 +5965,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 scan = nl + 1;
                 if (line.len == 0) continue;
-                record = splitLine(line, &field_stk, ctx.delimiter);
+                record = try splitLine(line, &field_stk, ctx.delimiter);
             } else {
                 const abs_end = fused.end orelse {
                     try seam_buf.appendSlice(aa, work[scan..]);
@@ -6178,7 +6190,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len > 0) row: {
-            const record = splitLine(line, &field_stk, ctx.delimiter);
+            const record = try splitLine(line, &field_stk, ctx.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             for (field_stk[0..record.len]) |*f| {
                 if (simd.hasDoubledQuote(f.*)) {
@@ -6861,7 +6873,10 @@ fn executeGroupBy(
 
         // Propagate first worker error, if any
         for (thread_ctxs) |ctx| {
-            if (ctx.err) |e| return e;
+            if (ctx.err) |e| {
+                for (thread_ctxs) |*c| c.arena.deinit();
+                return e;
+            }
         }
 
         if (key_set) |*ks| {
@@ -6902,7 +6917,7 @@ fn executeGroupBy(
             if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
             if (line_end <= line_start) continue;
 
-            const record = splitLine(data[line_start..line_end], &field_stk, opts.delimiter);
+            const record = try splitLine(data[line_start..line_end], &field_stk, opts.delimiter);
 
             // WHERE filter (fast single-comparison path with integer fast parse)
             if (query.where_expr) |expr| {
@@ -11789,5 +11804,67 @@ test "ORDER BY on the parallel path: CRLF, empty fields, key in the last column,
         const out = try out_file.readToEndAlloc(allocator, 64 * 1024 * 1024);
         defer allocator.free(out);
         try std.testing.expectEqualStrings(expected.written(), out);
+    }
+}
+
+test "a row with more than 256 fields fails every engine path with TooManyColumns" {
+    // Sizes pick the engine: small → sequential, over 5 MiB with one thread →
+    // mmap_engine, over 10 MiB with four → parallel_mmap. The wide row sits
+    // in the middle of the file, unquoted or with a quoted field.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { rows: usize, threads: usize };
+    const cases = [_]Case{
+        .{ .rows = 2_000, .threads = 1 },
+        .{ .rows = 450_000, .threads = 1 },
+        .{ .rows = 900_000, .threads = 4 },
+    };
+    const queries = [_][]const u8{
+        "SELECT * FROM '{s}'",
+        "SELECT a FROM '{s}' WHERE c > 5",
+        "SELECT SUM(c) FROM '{s}'",
+        "SELECT b, COUNT(*) FROM '{s}' GROUP BY b",
+        "SELECT * FROM '{s}' ORDER BY c DESC",
+        "SELECT * FROM '{s}' ORDER BY c DESC LIMIT 10",
+    };
+    for (cases) |cs| {
+        for ([_]bool{ false, true }) |quoted| {
+            {
+                const f = try tmp.dir.createFile("wide.csv", .{});
+                defer f.close();
+                var buf: [64 * 1024]u8 = undefined;
+                var w = f.writer(&buf);
+                try w.interface.writeAll("a,b,c\n");
+                for (0..cs.rows) |i| {
+                    if (i == cs.rows / 2) {
+                        try w.interface.print("{d},{s}", .{ i, if (quoted) "\"x,y\"" else "x" });
+                        for (0..298) |k| try w.interface.print(",{d}", .{k});
+                        try w.interface.writeAll("\n");
+                    } else {
+                        try w.interface.print("{d},b{d},{d}\n", .{ i, i % 10, i });
+                    }
+                }
+                try w.interface.flush();
+            }
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try tmp.dir.realpath("wide.csv", &path_buf);
+            inline for (queries) |q| {
+                const sql = try std.fmt.allocPrint(allocator, q, .{path});
+                defer allocator.free(sql);
+                var query = try parser.parse(allocator, sql);
+                defer query.deinit();
+                const out_file = try tmp.dir.createFile("out.csv", .{});
+                defer out_file.close();
+                const got = execute(allocator, query, out_file, .{ .threads = cs.threads });
+                if (got) |_| {
+                    std.debug.print("no error: rows={d} threads={d} quoted={} {s}\n", .{ cs.rows, cs.threads, quoted, q });
+                    return error.TestExpectedError;
+                } else |e| if (e != error.TooManyColumns) {
+                    std.debug.print("rows={d} threads={d} quoted={} {s}: {s}\n", .{ cs.rows, cs.threads, quoted, q, @errorName(e) });
+                    return e;
+                }
+            }
+        }
     }
 }
