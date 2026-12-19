@@ -732,20 +732,45 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 
     var line_start: usize = 0;
     while (line_start < chunk_data.len) {
-        const remaining = chunk_data[line_start..];
-        const line_end = (csv.findRecordEnd(chunk_data, line_start, ctx.delimiter) orelse chunk_data.len) - line_start;
+        // One fused pass finds the record end and every delimiter (#139), as
+        // the plain scan path does. Before, findRecordEnd scanned each line
+        // for its newline and for a quote, then parseCSVFieldsStatic scanned
+        // it for a quote again and for delimiters: about 60% of a top-K
+        // ORDER BY. A record with a quote takes the original two-step path.
+        var field_buf: [256][]const u8 = undefined;
+        var comma_positions: [256]usize = undefined;
+        const fused = simd.scanRecordFused(chunk_data, line_start, ctx.delimiter, &comma_positions);
+        const line_end = if (fused.had_quote)
+            (csv.findRecordEnd(chunk_data, line_start, ctx.delimiter) orelse chunk_data.len) - line_start
+        else
+            (fused.end orelse chunk_data.len) - line_start;
 
-        var line = remaining[0..line_end];
+        var line = chunk_data[line_start..][0..line_end];
         if (line.len > 0 and line[line.len - 1] == '\r') {
             line = line[0 .. line.len - 1];
         }
 
         if (line.len > 0) {
-            // Parse fields into stack buffer (quote-aware, zero-alloc)
-            var field_buf: [256][]const u8 = undefined;
-            const field_count = simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter) catch {
-                line_start += line_end + 1;
-                continue;
+            const field_count = if (fused.had_quote)
+                simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter) catch {
+                    line_start += line_end + 1;
+                    continue;
+                }
+            else blk: {
+                // All 256 position slots filled means 256 or more
+                // delimiters: parseCSVFieldsStatic's TooManyColumns, which
+                // skips the row.
+                if (fused.comma_count == comma_positions.len) {
+                    line_start += line_end + 1;
+                    continue;
+                }
+                var s: usize = 0;
+                for (comma_positions[0..fused.comma_count], 0..) |p, k| {
+                    field_buf[k] = line[s .. p - line_start];
+                    s = p - line_start + 1;
+                }
+                field_buf[fused.comma_count] = line[s..];
+                break :blk fused.comma_count + 1;
             };
 
             // Transient unescaped copies for WHERE-filter comparisons only

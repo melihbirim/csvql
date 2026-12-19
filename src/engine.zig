@@ -11719,3 +11719,75 @@ test "ORDER BY full sort: tied keys keep file order, and a non-numeric key falls
         try std.testing.expectEqualStrings(expected.written(), out);
     }
 }
+
+test "ORDER BY on the parallel path: CRLF, empty fields, key in the last column, quoted rows mixed in" {
+    // Over 10 MiB so threads = 4 takes parallel_mmap's sort worker, which
+    // splits unquoted records in one fused pass and quoted ones the old way.
+    // The key is the last field, so a stray '\r' left on it would break the
+    // numeric sort; the last line has no newline.
+    const allocator = std.testing.allocator;
+    const n_rows: usize = 400_000;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const keyOf = struct {
+        fn f(i: usize) usize {
+            return (i * 7919) % n_rows;
+        }
+    }.f;
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var w = f.writer(&buf);
+        try w.interface.writeAll("id,mid,key\r\n");
+        for (0..n_rows) |i| {
+            const sep = if (i + 1 == n_rows) "" else "\r\n";
+            if (i % 11 == 0) {
+                try w.interface.print("{d},\"q, {d}\",{d}{s}", .{ i, i, keyOf(i), sep });
+            } else if (i % 3 == 0) {
+                try w.interface.print("{d},,{d}{s}", .{ i, keyOf(i), sep });
+            } else {
+                try w.interface.print("{d},middle-field-padding-padding,{d}{s}", .{ i, keyOf(i), sep });
+            }
+        }
+        try w.interface.flush();
+    }
+    const by_key = try allocator.alloc(usize, n_rows);
+    defer allocator.free(by_key);
+    for (0..n_rows) |i| by_key[keyOf(i)] = i;
+
+    var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+    for ([_]?usize{ null, 1000 }) |limit| {
+        var expected: std.Io.Writer.Allocating = .init(allocator);
+        defer expected.deinit();
+        try expected.writer.writeAll("id,mid,key\n");
+        var k: usize = n_rows;
+        var written: usize = 0;
+        while (k > 0 and (limit == null or written < limit.?)) : (written += 1) {
+            k -= 1;
+            const i = by_key[k];
+            if (i % 11 == 0) {
+                try expected.writer.print("{d},\"q, {d}\",{d}\n", .{ i, i, k });
+            } else if (i % 3 == 0) {
+                try expected.writer.print("{d},,{d}\n", .{ i, k });
+            } else {
+                try expected.writer.print("{d},middle-field-padding-padding,{d}\n", .{ i, k });
+            }
+        }
+        const sql = if (limit) |l|
+            try std.fmt.allocPrint(allocator, "SELECT * FROM '{s}' ORDER BY key DESC LIMIT {d}", .{ in_path, l })
+        else
+            try std.fmt.allocPrint(allocator, "SELECT * FROM '{s}' ORDER BY key DESC", .{in_path});
+        defer allocator.free(sql);
+        var query = try parser.parse(allocator, sql);
+        defer query.deinit();
+        const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+        defer out_file.close();
+        try execute(allocator, query, out_file, .{ .threads = 4 });
+        try out_file.seekTo(0);
+        const out = try out_file.readToEndAlloc(allocator, 64 * 1024 * 1024);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(expected.written(), out);
+    }
+}
