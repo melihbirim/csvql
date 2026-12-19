@@ -420,7 +420,7 @@ pub fn executeParallelMapped(
             const field_count = simd.parseCSVFieldsStatic(entry.line, &field_buf, opts.delimiter) catch continue;
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
-                if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+                if (simd.hasDoubledQuote(f.*)) {
                     f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
                 }
             }
@@ -652,7 +652,7 @@ const OutputWorker = struct {
             const field_count = simd.parseCSVFieldsStatic(self.rows.line(r), &field_buf, self.delimiter) catch continue;
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
-                if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+                if (simd.hasDoubledQuote(f.*)) {
                     f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
                 }
             }
@@ -768,7 +768,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 @memcpy(eval_storage[0..field_count], field_buf[0..field_count]);
                 eval_buf = eval_storage[0..field_count];
                 for (eval_buf) |*f| {
-                    if (std.mem.indexOf(u8, f.*, "\"\"") != null) {
+                    if (simd.hasDoubledQuote(f.*)) {
                         f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
                     }
                 }
@@ -782,7 +782,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                         if (col_idx < field_count) {
                             const field_value = eval_buf[col_idx];
                             if (comp.numeric_value) |threshold| {
-                                const val = std.fmt.parseFloat(f64, field_value) catch {
+                                const val = simd.parseFloatFast(field_value) catch {
                                     if (ctx.strict) return error.StrictModeNonNumericValue;
                                     line_start += line_end + 1;
                                     continue;
@@ -834,10 +834,10 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 // general path, whose sort handles all of them.
                 const raw = if (order_col < field_count) field_buf[order_col] else "";
                 const offset = @intFromPtr(line.ptr) - @intFromPtr(ctx.data.ptr);
-                const value: ?f64 = if (std.mem.indexOf(u8, raw, "\"\"") != null)
+                const value: ?f64 = if (simd.hasDoubledQuote(raw))
                     null
                 else
-                    std.fmt.parseFloat(f64, raw) catch null;
+                    simd.parseFloatFast(raw) catch null;
                 if (value == null or std.math.isNan(value.?) or
                     offset >= fast_sort.CompactEntry.max_offset or line.len >= fast_sort.CompactEntry.max_len)
                 {
@@ -855,11 +855,11 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             // unescape_arena above) when needed, since this value is stored in
             // ctx.result and must outlive this iteration (issue #107).
             const raw_sort_key = if (order_col < field_count) field_buf[order_col] else "";
-            const sort_key = if (std.mem.indexOf(u8, raw_sort_key, "\"\"") != null)
+            const sort_key = if (simd.hasDoubledQuote(raw_sort_key))
                 simd.unescapeQuotes(ctx.allocator, raw_sort_key) catch raw_sort_key
             else
                 raw_sort_key;
-            const numeric_key = std.fmt.parseFloat(f64, sort_key) catch std.math.nan(f64);
+            const numeric_key = simd.parseFloatFast(sort_key) catch std.math.nan(f64);
             if (ctx.topk) |*heap| {
                 // Same comparator the global heap_topk strategy uses, so
                 // pushing the limit down selects the same rows it would.
@@ -913,7 +913,7 @@ fn processFields(
                 if (col_idx < fields.len) {
                     const field_value = fields[col_idx];
                     if (comp.numeric_value) |threshold| {
-                        const val = std.fmt.parseFloat(f64, field_value) catch {
+                        const val = simd.parseFloatFast(field_value) catch {
                             if (ctx.strict) return error.StrictModeNonNumericValue;
                             return;
                         };

@@ -194,7 +194,7 @@ pub const BulkCsvReader = struct {
         _ = self.unescape_arena.reset(.retain_capacity);
         const count = try simd.parseCSVFieldsStatic(line, &self.field_buf, self.delimiter);
         for (self.field_buf[0..count]) |*field| {
-            if (std.mem.indexOf(u8, field.*, "\"\"") != null) {
+            if (simd.hasDoubledQuote(field.*)) {
                 field.* = try simd.unescapeQuotes(self.unescape_arena.allocator(), field.*);
             }
         }
