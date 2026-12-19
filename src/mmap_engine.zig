@@ -300,6 +300,8 @@ pub fn executeMapped(
         var field_buf: [256][]const u8 = undefined;
         var comma_positions: [256]usize = undefined;
         const scan = simd.scanRecordFused(data, line_start, opts.delimiter, &comma_positions);
+        // 256 positions filled means 257 or more fields.
+        if (!scan.had_quote and scan.comma_count == comma_positions.len) return error.TooManyColumns;
 
         var line_end: usize = undefined;
         var field_count: usize = undefined;
@@ -311,7 +313,7 @@ pub fn executeMapped(
                 line = line[0 .. line.len - 1];
             }
             field_count = if (line.len > 0)
-                simd.parseCSVFieldsStatic(line, &field_buf, opts.delimiter) catch break
+                try simd.parseCSVFieldsStatic(line, &field_buf, opts.delimiter)
             else
                 0;
         } else {

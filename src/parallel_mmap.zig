@@ -54,6 +54,7 @@ const WorkerContext = struct {
     mutex: *std.Thread.Mutex,
     delimiter: u8,
     strict: bool,
+    err: ?anyerror = null,
 };
 
 /// Worker context for ORDER BY — stores lightweight SortLine entries
@@ -312,7 +313,11 @@ pub fn executeParallelMapped(
             // the first one found instead.
             for (sort_contexts) |*ctx| {
                 if (ctx.err) |e| {
-                    for (sort_contexts) |*c| c.compact.deinit(allocator);
+                    for (sort_contexts) |*c| {
+                        c.compact.deinit(allocator);
+                        c.result.deinit(allocator);
+                        if (c.topk) |*h| h.deinit();
+                    }
                     return e;
                 }
             }
@@ -417,7 +422,7 @@ pub fn executeParallelMapped(
 
             // Parse the raw line to extract output columns (quote-aware)
             var field_buf: [256][]const u8 = undefined;
-            const field_count = simd.parseCSVFieldsStatic(entry.line, &field_buf, opts.delimiter) catch continue;
+            const field_count = try simd.parseCSVFieldsStatic(entry.line, &field_buf, opts.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
                 if (simd.hasDoubledQuote(f.*)) {
@@ -502,6 +507,19 @@ pub fn executeParallelMapped(
         }
 
         for (threads) |thread| thread.join();
+
+        // A worker error used to be printed and dropped, so the query exited
+        // 0 with the rows of the other chunks. Return the first one instead.
+        for (contexts) |*ctx| {
+            if (ctx.err) |e| {
+                for (contexts) |*c| {
+                    for (c.result.items) |row| allocator.free(row);
+                    c.result.deinit(allocator);
+                    c.output_buf.deinit(allocator);
+                }
+                return e;
+            }
+        }
 
         // Fast path: stitch per-thread output buffers directly to output_file.
         // Workers serialized in parallel so we only need to concatenate here.
@@ -771,18 +789,11 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 
         if (line.len > 0) {
             const field_count = if (fused.had_quote)
-                simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter) catch {
-                    line_start += line_end + 1;
-                    continue;
-                }
+                try simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter)
             else blk: {
                 // All 256 position slots filled means 256 or more
-                // delimiters: parseCSVFieldsStatic's TooManyColumns, which
-                // skips the row.
-                if (fused.comma_count == comma_positions.len) {
-                    line_start += line_end + 1;
-                    continue;
-                }
+                // delimiters, so 257 or more fields.
+                if (fused.comma_count == comma_positions.len) return error.TooManyColumns;
                 var s: usize = 0;
                 for (comma_positions[0..fused.comma_count], 0..) |p, k| {
                     field_buf[k] = line[s .. p - line_start];
@@ -923,7 +934,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 
 fn workerThread(ctx: *WorkerContext) void {
     processChunk(ctx) catch |err| {
-        std.debug.print("Worker thread error: {}\n", .{err});
+        ctx.err = err;
     };
 }
 
@@ -938,6 +949,7 @@ fn processOneLine(
 ) !void {
     fields.clearRetainingCapacity();
     try simd.parseCSVFields(line, fields, arena_alloc, ctx.delimiter);
+    if (fields.items.len > 256) return error.TooManyColumns; // the limit every other path has
     try processFields(ctx, fields.items);
 }
 
@@ -1098,6 +1110,8 @@ fn processChunk(ctx: *WorkerContext) !void {
                 // path whenever a quote is present.
                 var comma_positions: [256]usize = undefined;
                 const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
+                // 256 positions filled means 257 or more fields.
+                if (!fused.had_quote and fused.comma_count == comma_positions.len) return error.TooManyColumns;
 
                 if (fused.had_quote) {
                     const nl = csv.findRecordEnd(work, scan, ctx.delimiter) orelse {
