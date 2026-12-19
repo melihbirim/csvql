@@ -596,6 +596,9 @@ const parallel_output_min_rows: usize = 100_000;
 /// output buffers to about threads * batch_rows rows, however large the sort.
 const output_batch_rows: usize = 256 * 1024;
 
+/// How many rows ahead OutputWorker prefetches.
+const output_prefetch_distance: usize = 16;
+
 /// Sorted rows for writeSortedParallel: SortKeys, or compact entries that
 /// locate their lines in `data`.
 const SortedRows = union(enum) {
@@ -647,9 +650,25 @@ const OutputWorker = struct {
         var unescape_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer unescape_arena.deinit();
 
-        for (0..self.rows.len()) |r| {
+        // Only the columns up to the last one written are split; the rest of
+        // the row is never read.
+        var need: usize = 0;
+        for (self.output_indices) |idx| need = @max(need, idx + 1);
+        need = @min(need, 256);
+
+        const n = self.rows.len();
+        for (0..n) |r| {
+            // Rows sit in sort order, so each is a random read into the file.
+            // Ask for a row a few ahead now, so it is in cache when its turn comes.
+            if (r + output_prefetch_distance < n) {
+                const ahead = self.rows.line(r + output_prefetch_distance);
+                if (ahead.len > 0) {
+                    @prefetch(ahead.ptr, .{ .locality = 0 });
+                    @prefetch(ahead.ptr + ahead.len - 1, .{ .locality = 0 });
+                }
+            }
             var field_buf: [256][]const u8 = undefined;
-            const field_count = simd.parseCSVFieldsStatic(self.rows.line(r), &field_buf, self.delimiter) catch continue;
+            const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf[0..need], self.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
                 if (simd.hasDoubledQuote(f.*)) {

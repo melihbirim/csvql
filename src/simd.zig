@@ -426,6 +426,44 @@ pub fn parseCSVFieldsStatic(line: []const u8, buf: [][]const u8, delimiter: u8) 
     return count;
 }
 
+/// Splits only the first `buf.len` fields of `line` and returns how many it
+/// found (fewer when the line has fewer). Each field it returns is the same
+/// slice parseCSVFieldsStatic returns for that position; the rest of the line
+/// is never read. For callers that need only the leading columns of a row.
+pub fn parseCSVFieldsPrefix(line: []const u8, buf: [][]const u8, delimiter: u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (count < buf.len) {
+        if (i < line.len and line[i] == '"') {
+            // Quoted field: same rules as parseCSVFieldsStatic's quote-aware path.
+            i += 1;
+            const start = i;
+            while (i < line.len) {
+                if (line[i] == '"') {
+                    if (i + 1 < line.len and line[i + 1] == '"') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            buf[count] = line[start..i];
+            if (i < line.len) i += 1;
+            count += 1;
+            while (i < line.len and line[i] != delimiter) : (i += 1) {}
+        } else {
+            const start = i;
+            i = std.mem.indexOfScalarPos(u8, line, i, delimiter) orelse line.len;
+            buf[count] = line[start..i];
+            count += 1;
+        }
+        if (i >= line.len) break;
+        i += 1; // consume delimiter
+    }
+    return count;
+}
+
 /// CSV field splitter used by parallel_mmap.zig.
 /// Uses findCommasSIMD for lines >= 32 bytes that contain no quotes, scalar loop for shorter ones.
 /// Zero-copy: returned slices point into the original line buffer when no quoting is present.
@@ -696,4 +734,29 @@ test "parseCSVFields: mixed quoted and unquoted fields" {
     try std.testing.expectEqualStrings("Garry", fields.items[0]);
     try std.testing.expectEqualStrings("Likes beer", fields.items[1]);
     try std.testing.expectEqualStrings("active", fields.items[2]);
+}
+
+test "parseCSVFieldsPrefix returns the same leading fields as parseCSVFieldsStatic" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    const alphabet = "ab,;\"\" x";
+    var line_buf: [64]u8 = undefined;
+    for ([_]u8{ ',', ';' }) |delim| {
+        for (0..20_000) |_| {
+            const len = rnd.uintLessThan(usize, line_buf.len);
+            for (line_buf[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            const line = line_buf[0..len];
+            var full: [256][]const u8 = undefined;
+            const full_count = try parseCSVFieldsStatic(line, &full, delim);
+            for (0..full_count + 2) |want| {
+                var pre: [258][]const u8 = undefined;
+                const got = parseCSVFieldsPrefix(line, pre[0..want], delim);
+                try std.testing.expectEqual(@min(want, full_count), got);
+                for (0..got) |k| {
+                    try std.testing.expectEqual(full[k].ptr, pre[k].ptr);
+                    try std.testing.expectEqual(full[k].len, pre[k].len);
+                }
+            }
+        }
+    }
 }
