@@ -10,12 +10,14 @@ pub const options = options_mod;
 /// With `--no-input-header` the first row is data and names are synthesized c1..cN;
 /// otherwise the first line is the header and data starts after it.
 pub const MmapHeader = struct {
-    names: [][]const u8, // slices into `data` (real header) or allocated "cN" (synth)
+    names: [][]const u8, // slices into `data`, or allocated when `owned`
     data_start: usize,
-    synth: bool,
+    /// The names were allocated: "cN" names under --no-input-header, or a
+    /// header with a `""` pair, which is unescaped as every other path does.
+    owned: bool,
 
     pub fn deinit(self: MmapHeader, a: Allocator) void {
-        if (self.synth) for (self.names) |n| a.free(n);
+        if (self.owned) for (self.names) |n| a.free(n);
         a.free(self.names);
     }
 };
@@ -170,7 +172,8 @@ const bom = "\xEF\xBB\xBF";
 
 pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Options) !MmapHeader {
     const bom_len: usize = if (std.mem.startsWith(u8, data, bom)) bom.len else 0;
-    const nl = std.mem.indexOfScalar(u8, data, '\n') orelse return error.NoHeader;
+    // Quote-aware, so a quoted header name may hold the delimiter or a newline.
+    const nl = findRecordEnd(data, bom_len, opts.delimiter) orelse return error.NoHeader;
     var line = data[bom_len..nl];
     if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
 
@@ -183,11 +186,33 @@ pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Optio
     errdefer a.free(names);
     if (opts.no_input_header) {
         for (names, 0..) |*nm, i| nm.* = try std.fmt.allocPrint(a, "c{d}", .{i + 1});
-        return .{ .names = names, .data_start = 0, .synth = true };
+        return .{ .names = names, .data_start = 0, .owned = true };
     }
     var it = simd.FieldIterator.init(line, opts.delimiter);
-    for (names) |*nm| nm.* = it.next().?;
-    return .{ .names = names, .data_start = nl + 1, .synth = false };
+    var doubled_quote = false;
+    for (names) |*nm| {
+        nm.* = it.next().?;
+        if (simd.hasDoubledQuote(nm.*)) doubled_quote = true;
+    }
+    if (doubled_quote) {
+        // `"qu""ote"` names the column qu"ote, as the sequential reader and
+        // DuckDB read it. Copy every name so the header frees uniformly.
+        var done: usize = 0;
+        errdefer for (names[0..done]) |nm| a.free(nm);
+        for (names) |*nm| {
+            const raw = nm.*;
+            if (simd.hasDoubledQuote(raw)) {
+                // unescapeQuotes returns a prefix of a raw.len allocation.
+                const tmp = try simd.unescapeQuotes(a, raw);
+                defer a.free(@constCast(tmp.ptr)[0..raw.len]);
+                nm.* = try a.dupe(u8, tmp);
+            } else {
+                nm.* = try a.dupe(u8, raw);
+            }
+            done += 1;
+        }
+    }
+    return .{ .names = names, .data_start = nl + 1, .owned = doubled_quote };
 }
 
 /// RFC 4180 compliant CSV reader
