@@ -426,16 +426,26 @@ pub fn parseCSVFieldsStatic(line: []const u8, buf: [][]const u8, delimiter: u8) 
     return count;
 }
 
-/// Splits only the first `buf.len` fields of `line` and returns how many it
-/// found (fewer when the line has fewer). Each field it returns is the same
-/// slice parseCSVFieldsStatic returns for that position; the rest of the line
-/// is never read. For callers that need only the leading columns of a row.
-pub fn parseCSVFieldsPrefix(line: []const u8, buf: [][]const u8, delimiter: u8) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (count < buf.len) {
+/// Walks the fields of one CSV record by the rules of parseCSVFieldsStatic's
+/// quote-aware path: a quoted field loses its surrounding quotes (a `""` pair
+/// stays as is), anything between a closing quote and the next delimiter is
+/// dropped, and an empty line is one empty field.
+pub const FieldIterator = struct {
+    line: []const u8,
+    delimiter: u8,
+    i: usize = 0,
+    done: bool = false,
+
+    pub fn init(line: []const u8, delimiter: u8) FieldIterator {
+        return .{ .line = line, .delimiter = delimiter };
+    }
+
+    pub fn next(self: *FieldIterator) ?[]const u8 {
+        if (self.done) return null;
+        const line = self.line;
+        var i = self.i;
+        var field: []const u8 = undefined;
         if (i < line.len and line[i] == '"') {
-            // Quoted field: same rules as parseCSVFieldsStatic's quote-aware path.
             i += 1;
             const start = i;
             while (i < line.len) {
@@ -448,21 +458,69 @@ pub fn parseCSVFieldsPrefix(line: []const u8, buf: [][]const u8, delimiter: u8) 
                 }
                 i += 1;
             }
-            buf[count] = line[start..i];
+            field = line[start..i];
             if (i < line.len) i += 1;
-            count += 1;
-            while (i < line.len and line[i] != delimiter) : (i += 1) {}
+            while (i < line.len and line[i] != self.delimiter) : (i += 1) {}
         } else {
             const start = i;
-            i = std.mem.indexOfScalarPos(u8, line, i, delimiter) orelse line.len;
-            buf[count] = line[start..i];
-            count += 1;
+            i = std.mem.indexOfScalarPos(u8, line, i, self.delimiter) orelse line.len;
+            field = line[start..i];
         }
-        if (i >= line.len) break;
-        i += 1; // consume delimiter
+        if (i >= line.len) self.done = true else self.i = i + 1;
+        return field;
+    }
+};
+
+/// Splits only the first `buf.len` fields of `line` and returns how many it
+/// found (fewer when the line has fewer). Each field it returns is the same
+/// slice parseCSVFieldsStatic returns for that position; the rest of the line
+/// is never read. For callers that need only the leading columns of a row.
+pub fn parseCSVFieldsPrefix(line: []const u8, buf: [][]const u8, delimiter: u8) usize {
+    var it = FieldIterator.init(line, delimiter);
+    var count: usize = 0;
+    while (count < buf.len) : (count += 1) {
+        buf[count] = it.next() orelse break;
     }
     return count;
 }
+
+/// Most rows fit the fixed array that parseCSVFieldsStatic fills.
+pub const max_static_fields: usize = 256;
+
+/// Splits records into fields with no column limit. Rows of up to
+/// max_static_fields fields go into a fixed array as before; a wider row goes
+/// into a list that grows as needed and is kept for the next wide row. The
+/// returned fields are valid until the next call.
+pub const FieldSplitter = struct {
+    allocator: std.mem.Allocator,
+    fixed: [max_static_fields][]const u8 = undefined,
+    wide: std.ArrayListUnmanaged([]const u8) = .{},
+
+    pub fn init(allocator: std.mem.Allocator) FieldSplitter {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *FieldSplitter) void {
+        self.wide.deinit(self.allocator);
+    }
+
+    /// Same fields as parseCSVFieldsStatic, for a row of any width.
+    pub fn split(self: *FieldSplitter, line: []const u8, delimiter: u8) ![][]const u8 {
+        if (parseCSVFieldsStatic(line, &self.fixed, delimiter)) |n| {
+            return self.fixed[0..n];
+        } else |_| {}
+        return self.splitWide(line, delimiter);
+    }
+
+    /// Splits into the growable list; for callers that already know the row
+    /// is wider than max_static_fields.
+    pub fn splitWide(self: *FieldSplitter, line: []const u8, delimiter: u8) ![][]const u8 {
+        self.wide.clearRetainingCapacity();
+        var it = FieldIterator.init(line, delimiter);
+        while (it.next()) |f| try self.wide.append(self.allocator, f);
+        return self.wide.items;
+    }
+};
 
 /// CSV field splitter used by parallel_mmap.zig.
 /// Uses findCommasSIMD for lines >= 32 bytes that contain no quotes, scalar loop for shorter ones.
@@ -759,4 +817,43 @@ test "parseCSVFieldsPrefix returns the same leading fields as parseCSVFieldsStat
             }
         }
     }
+}
+
+test "FieldSplitter matches parseCSVFieldsStatic and splits rows of any width" {
+    const allocator = std.testing.allocator;
+    var sp = FieldSplitter.init(allocator);
+    defer sp.deinit();
+    var prng = std.Random.DefaultPrng.init(0xfeed);
+    const rnd = prng.random();
+    const alphabet = "ab,;\"\" x";
+    var line_buf: [64]u8 = undefined;
+    for (0..20_000) |_| {
+        const len = rnd.uintLessThan(usize, line_buf.len);
+        for (line_buf[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+        const line = line_buf[0..len];
+        var full: [256][]const u8 = undefined;
+        const n = try parseCSVFieldsStatic(line, &full, ',');
+        const wide = try sp.splitWide(line, ',');
+        try std.testing.expectEqual(n, wide.len);
+        for (full[0..n], wide) |a, b| {
+            try std.testing.expectEqual(a.ptr, b.ptr);
+            try std.testing.expectEqual(a.len, b.len);
+        }
+    }
+    // 1,000 fields, some quoted with an embedded delimiter.
+    var row: std.ArrayListUnmanaged(u8) = .{};
+    defer row.deinit(allocator);
+    for (0..1000) |k| {
+        if (k > 0) try row.append(allocator, ',');
+        if (k % 7 == 0) try row.print(allocator, "\"q,{d}\"", .{k}) else try row.print(allocator, "{d}", .{k});
+    }
+    const fields = try sp.split(row.items, ',');
+    try std.testing.expectEqual(@as(usize, 1000), fields.len);
+    var expect_buf: [16]u8 = undefined;
+    for (fields, 0..) |f, k| {
+        const want = if (k % 7 == 0) try std.fmt.bufPrint(&expect_buf, "q,{d}", .{k}) else try std.fmt.bufPrint(&expect_buf, "{d}", .{k});
+        try std.testing.expectEqualStrings(want, f);
+    }
+    // A narrow row after a wide one uses the fixed array again.
+    try std.testing.expectEqual(@as(usize, 3), (try sp.split("a,b,c", ',')).len);
 }

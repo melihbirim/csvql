@@ -284,6 +284,9 @@ pub fn executeMapped(
     var output_row = try allocator.alloc([]const u8, output_indices.items.len);
     defer allocator.free(output_row);
 
+    var splitter = simd.FieldSplitter.init(allocator);
+    defer splitter.deinit();
+
     // Process data starting after header
     const data_start = header_end + 1;
     var rows_written: i32 = 0;
@@ -300,11 +303,9 @@ pub fn executeMapped(
         var field_buf: [256][]const u8 = undefined;
         var comma_positions: [256]usize = undefined;
         const scan = simd.scanRecordFused(data, line_start, opts.delimiter, &comma_positions);
-        // 256 positions filled means 257 or more fields.
-        if (!scan.had_quote and scan.comma_count == comma_positions.len) return error.TooManyColumns;
 
         var line_end: usize = undefined;
-        var field_count: usize = undefined;
+        var fields: [][]const u8 = field_buf[0..0];
 
         if (scan.had_quote) {
             line_end = (csv.findRecordEnd(data, line_start, opts.delimiter) orelse data.len) - line_start;
@@ -312,16 +313,16 @@ pub fn executeMapped(
             if (line.len > 0 and line[line.len - 1] == '\r') {
                 line = line[0 .. line.len - 1];
             }
-            field_count = if (line.len > 0)
-                try simd.parseCSVFieldsStatic(line, &field_buf, opts.delimiter)
-            else
-                0;
+            if (line.len > 0) fields = try splitter.split(line, opts.delimiter);
         } else {
             const abs_end = scan.end orelse data.len;
             line_end = abs_end - line_start;
             var content_end = abs_end;
             if (content_end > line_start and data[content_end - 1] == '\r') content_end -= 1;
-            if (content_end > line_start) {
+            if (content_end > line_start and scan.comma_count == comma_positions.len) {
+                // 256 positions filled means 257 or more fields.
+                fields = try splitter.splitWide(data[line_start..content_end], opts.delimiter);
+            } else if (content_end > line_start) {
                 var start = line_start;
                 var count: usize = 0;
                 for (comma_positions[0..scan.comma_count]) |p| {
@@ -331,14 +332,11 @@ pub fn executeMapped(
                 }
                 field_buf[count] = data[start..content_end];
                 count += 1;
-                field_count = count;
-            } else {
-                field_count = 0;
+                fields = field_buf[0..count];
             }
         }
 
-        if (field_count > 0) {
-            const fields = field_buf[0..field_count];
+        if (fields.len > 0) {
             _ = unescape_arena.reset(.retain_capacity);
             for (fields) |*field| {
                 if (simd.hasDoubledQuote(field.*)) {

@@ -4,7 +4,6 @@ const simd = @import("simd.zig");
 
 /// High-performance bulk CSV reader - optimized for speed over RFC 4180 compliance
 /// Assumes: no quoted fields with embedded newlines/commas
-/// Limitation: maximum 256 columns per row (fixed field_buf size)
 pub const BulkCsvReader = struct {
     file: std.fs.File,
     allocator: Allocator,
@@ -14,10 +13,9 @@ pub const BulkCsvReader = struct {
     buffer_len: usize,
     eof: bool,
     line_start: usize,
-    // Pre-allocated field buffer for zero-copy reads (avoids per-field allocation).
-    // Hard limit: CSVs with more than 256 columns are not supported by this reader.
-    // Use csv.CsvReader instead for wide files.
-    field_buf: [256][]const u8 = undefined,
+    // Zero-copy field splitting: a fixed array for rows of up to 256 fields,
+    // a reused growable list for wider ones.
+    splitter: simd.FieldSplitter,
     // Scratch arena for the rare field that contains an escaped "" quote pair
     // and needs unescaping (parseCSVFieldsStatic returns those unescaped —
     // see issue #89). Reset every call instead of freed per-field, since the
@@ -48,12 +46,14 @@ pub const BulkCsvReader = struct {
             .eof = false,
             .line_start = 0,
             .unescape_arena = std.heap.ArenaAllocator.init(allocator),
+            .splitter = simd.FieldSplitter.init(allocator),
         };
     }
 
     pub fn deinit(self: *BulkCsvReader) void {
         self.allocator.free(self.buffer);
         self.unescape_arena.deinit();
+        self.splitter.deinit();
     }
 
     /// Find the absolute buffer index of the '\n' that ends the current CSV record,
@@ -186,19 +186,19 @@ pub const BulkCsvReader = struct {
         }
     }
 
-    /// Parse a line into field_buf. Zero-copy for the common case; a field
+    /// Parse a line into fields. Zero-copy for the common case; a field
     /// containing an escaped `""` pair gets unescaped into the reader's
     /// scratch arena (reset here, so no per-field free is needed).
     /// Quote-aware: quoted fields have their surrounding `"` stripped.
     fn parseLineSlices(self: *BulkCsvReader, line: []const u8) ![]const []const u8 {
         _ = self.unescape_arena.reset(.retain_capacity);
-        const count = try simd.parseCSVFieldsStatic(line, &self.field_buf, self.delimiter);
-        for (self.field_buf[0..count]) |*field| {
+        const fields = try self.splitter.split(line, self.delimiter);
+        for (fields) |*field| {
             if (simd.hasDoubledQuote(field.*)) {
                 field.* = try simd.unescapeQuotes(self.unescape_arena.allocator(), field.*);
             }
         }
-        return self.field_buf[0..count];
+        return fields;
     }
 
     fn parseLine(self: *BulkCsvReader, line: []const u8) ![][]u8 {
@@ -259,7 +259,7 @@ pub const BulkCsvReader = struct {
     }
 };
 
-test "parseLineSlices returns TooManyColumns when row exceeds 256 fields" {
+test "parseLineSlices splits a row of more than 256 fields" {
     // Construct a CSV line with 257 comma-separated fields: "a,a,a,...,a"
     var line_buf: [257 * 2]u8 = undefined;
     var pos: usize = 0;
@@ -275,8 +275,12 @@ test "parseLineSlices returns TooManyColumns when row exceeds 256 fields" {
     var reader: BulkCsvReader = undefined;
     reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer reader.unescape_arena.deinit();
+    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
+    defer reader.splitter.deinit();
     reader.delimiter = ',';
-    try std.testing.expectError(error.TooManyColumns, reader.parseLineSlices(line_buf[0..pos]));
+    const fields = try reader.parseLineSlices(line_buf[0..pos]);
+    try std.testing.expectEqual(@as(usize, 257), fields.len);
+    for (fields) |f| try std.testing.expectEqualStrings("a", f);
 }
 
 test "parseLineSlices returns exactly 256 fields for a 256-column row" {
@@ -295,6 +299,8 @@ test "parseLineSlices returns exactly 256 fields for a 256-column row" {
     var reader: BulkCsvReader = undefined;
     reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer reader.unescape_arena.deinit();
+    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
+    defer reader.splitter.deinit();
     reader.delimiter = ',';
     const fields = try reader.parseLineSlices(line_buf[0..pos]);
     try std.testing.expectEqual(@as(usize, 256), fields.len);
@@ -304,6 +310,8 @@ test "parseLineSlices: single field with no delimiter" {
     var reader: BulkCsvReader = undefined;
     reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer reader.unescape_arena.deinit();
+    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
+    defer reader.splitter.deinit();
     reader.delimiter = ',';
     const fields = try reader.parseLineSlices("onlyvalue");
     try std.testing.expectEqual(@as(usize, 1), fields.len);
@@ -314,6 +322,8 @@ test "parseLineSlices: empty line returns one empty field" {
     var reader: BulkCsvReader = undefined;
     reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer reader.unescape_arena.deinit();
+    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
+    defer reader.splitter.deinit();
     reader.delimiter = ',';
     const fields = try reader.parseLineSlices("");
     try std.testing.expectEqual(@as(usize, 1), fields.len);
@@ -324,6 +334,8 @@ test "parseLineSlices: custom tab delimiter" {
     var reader: BulkCsvReader = undefined;
     reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer reader.unescape_arena.deinit();
+    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
+    defer reader.splitter.deinit();
     reader.delimiter = '\t';
     const fields = try reader.parseLineSlices("col1\tcol2\tcol3");
     try std.testing.expectEqual(@as(usize, 3), fields.len);

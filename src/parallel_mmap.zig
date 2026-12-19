@@ -416,13 +416,16 @@ pub fn executeParallelMapped(
         var unescape_arena = std.heap.ArenaAllocator.init(allocator);
         defer unescape_arena.deinit();
 
+        var out_splitter = simd.FieldSplitter.init(allocator);
+        defer out_splitter.deinit();
+
         var written: usize = 0;
         for (sorted) |entry| {
             if (query.limit >= 0 and written >= @as(usize, @intCast(query.limit))) break;
 
             // Parse the raw line to extract output columns (quote-aware)
-            var field_buf: [256][]const u8 = undefined;
-            const field_count = try simd.parseCSVFieldsStatic(entry.line, &field_buf, opts.delimiter);
+            const field_buf = try out_splitter.split(entry.line, opts.delimiter);
+            const field_count = field_buf.len;
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
                 if (simd.hasDoubledQuote(f.*)) {
@@ -672,7 +675,8 @@ const OutputWorker = struct {
         // the row is never read.
         var need: usize = 0;
         for (self.output_indices) |idx| need = @max(need, idx + 1);
-        need = @min(need, 256);
+        const field_buf = try self.allocator.alloc([]const u8, need);
+        defer self.allocator.free(field_buf);
 
         const n = self.rows.len();
         for (0..n) |r| {
@@ -685,8 +689,7 @@ const OutputWorker = struct {
                     @prefetch(ahead.ptr + ahead.len - 1, .{ .locality = 0 });
                 }
             }
-            var field_buf: [256][]const u8 = undefined;
-            const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf[0..need], self.delimiter);
+            const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf, self.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
                 if (simd.hasDoubledQuote(f.*)) {
@@ -766,6 +769,10 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
     // only — see the sort-key comment below for why that one is separate).
     var unescape_arena = std.heap.ArenaAllocator.init(ctx.allocator);
     defer unescape_arena.deinit();
+    var splitter = simd.FieldSplitter.init(ctx.allocator);
+    defer splitter.deinit();
+    var eval_wide: std.ArrayListUnmanaged([]const u8) = .{};
+    defer eval_wide.deinit(ctx.allocator);
 
     var line_start: usize = 0;
     while (line_start < chunk_data.len) {
@@ -788,20 +795,22 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
         }
 
         if (line.len > 0) {
-            const field_count = if (fused.had_quote)
-                try simd.parseCSVFieldsStatic(line, &field_buf, ctx.delimiter)
-            else blk: {
+            const fields: [][]const u8 = if (fused.had_quote)
+                try splitter.split(line, ctx.delimiter)
+            else if (fused.comma_count == comma_positions.len)
                 // All 256 position slots filled means 256 or more
-                // delimiters, so 257 or more fields.
-                if (fused.comma_count == comma_positions.len) return error.TooManyColumns;
+                // delimiters: the row goes to the splitter's growable list.
+                try splitter.splitWide(line, ctx.delimiter)
+            else blk: {
                 var s: usize = 0;
                 for (comma_positions[0..fused.comma_count], 0..) |p, k| {
                     field_buf[k] = line[s .. p - line_start];
                     s = p - line_start + 1;
                 }
                 field_buf[fused.comma_count] = line[s..];
-                break :blk fused.comma_count + 1;
+                break :blk field_buf[0 .. fused.comma_count + 1];
             };
+            const field_count = fields.len;
 
             // Transient unescaped copies for WHERE-filter comparisons only
             // (issue #107) — field_buf itself stays raw so the sort-key
@@ -817,11 +826,16 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             // field count, which is how a per-row fixed-size copy behaves.
             // Nothing below reads eval_buf unless where_expr is non-null.
             var eval_storage: [256][]const u8 = undefined;
-            var eval_buf: [][]const u8 = field_buf[0..field_count];
+            var eval_buf: [][]const u8 = fields;
             if (ctx.query.where_expr != null) {
                 _ = unescape_arena.reset(.retain_capacity);
-                @memcpy(eval_storage[0..field_count], field_buf[0..field_count]);
-                eval_buf = eval_storage[0..field_count];
+                if (field_count <= eval_storage.len) {
+                    eval_buf = eval_storage[0..field_count];
+                } else {
+                    try eval_wide.resize(ctx.allocator, field_count);
+                    eval_buf = eval_wide.items;
+                }
+                @memcpy(eval_buf, fields);
                 for (eval_buf) |*f| {
                     if (simd.hasDoubledQuote(f.*)) {
                         f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
@@ -887,7 +901,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 // one, a value that is not a number, NaN, or a line that does
                 // not fit the packed location sends the query back to the
                 // general path, whose sort handles all of them.
-                const raw = if (order_col < field_count) field_buf[order_col] else "";
+                const raw = if (order_col < field_count) fields[order_col] else "";
                 const offset = @intFromPtr(line.ptr) - @intFromPtr(ctx.data.ptr);
                 const value: ?f64 = if (simd.hasDoubledQuote(raw))
                     null
@@ -909,7 +923,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             // in the common case. Unescape via ctx.allocator (not the per-row
             // unescape_arena above) when needed, since this value is stored in
             // ctx.result and must outlive this iteration (issue #107).
-            const raw_sort_key = if (order_col < field_count) field_buf[order_col] else "";
+            const raw_sort_key = if (order_col < field_count) fields[order_col] else "";
             const sort_key = if (simd.hasDoubledQuote(raw_sort_key))
                 simd.unescapeQuotes(ctx.allocator, raw_sort_key) catch raw_sort_key
             else
@@ -949,7 +963,6 @@ fn processOneLine(
 ) !void {
     fields.clearRetainingCapacity();
     try simd.parseCSVFields(line, fields, arena_alloc, ctx.delimiter);
-    if (fields.items.len > 256) return error.TooManyColumns; // the limit every other path has
     try processFields(ctx, fields.items);
 }
 
@@ -1059,6 +1072,8 @@ fn processChunk(ctx: *WorkerContext) !void {
 
     var fields = try std.ArrayList([]const u8).initCapacity(arena_alloc, 20);
     var field_stk: [256][]const u8 = undefined;
+    var splitter = simd.FieldSplitter.init(ctx.allocator);
+    defer splitter.deinit();
 
     if (ctx.use_parallel_output) {
         // pread path: each worker opens its own file descriptor and issues independent
@@ -1110,8 +1125,6 @@ fn processChunk(ctx: *WorkerContext) !void {
                 // path whenever a quote is present.
                 var comma_positions: [256]usize = undefined;
                 const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
-                // 256 positions filled means 257 or more fields.
-                if (!fused.had_quote and fused.comma_count == comma_positions.len) return error.TooManyColumns;
 
                 if (fused.had_quote) {
                     const nl = csv.findRecordEnd(work, scan, ctx.delimiter) orelse {
@@ -1135,6 +1148,13 @@ fn processChunk(ctx: *WorkerContext) !void {
                 const row_start = scan;
                 scan = abs_end + 1;
                 if (content_end <= row_start) continue;
+
+                // 256 positions filled means 257 or more fields: split the
+                // (quote-free) row into the splitter's growable list instead.
+                if (fused.comma_count == comma_positions.len) {
+                    try processFields(ctx, try splitter.splitWide(work[row_start..content_end], ctx.delimiter));
+                    continue;
+                }
 
                 var count: usize = 0;
                 var s = row_start;

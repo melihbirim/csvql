@@ -174,8 +174,10 @@ pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Optio
     var line = data[bom_len..nl];
     if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
 
-    var field_buf: [4096][]const u8 = undefined;
-    const n = try simd.parseCSVFieldsStatic(line, &field_buf, opts.delimiter);
+    // No column limit: count the fields, then fill exactly that many names.
+    var n: usize = 0;
+    var count_it = simd.FieldIterator.init(line, opts.delimiter);
+    while (count_it.next()) |_| n += 1;
 
     const names = try a.alloc([]const u8, n);
     errdefer a.free(names);
@@ -183,7 +185,8 @@ pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Optio
         for (names, 0..) |*nm, i| nm.* = try std.fmt.allocPrint(a, "c{d}", .{i + 1});
         return .{ .names = names, .data_start = 0, .synth = true };
     }
-    for (names, field_buf[0..n]) |*nm, col| nm.* = col;
+    var it = simd.FieldIterator.init(line, opts.delimiter);
+    for (names) |*nm| nm.* = it.next().?;
     return .{ .names = names, .data_start = nl + 1, .synth = false };
 }
 
