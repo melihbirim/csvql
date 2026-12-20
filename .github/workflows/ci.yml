@@ -193,14 +193,15 @@ jobs:
     # quotes, no embedded newlines and no empty fields. This one writes
     # files with messy quoting and blank lines at each size the engine
     # dispatches on, plus one-column files where a blank line is a row, and
-    # compares 35 queries at 1, 3 and default threads against DuckDB. On
+    # compares 43 queries at 1, 3 and default threads against DuckDB. On
     # the builds before them it fails on #338 (escaped quotes left in
     # one-thread GROUP BY keys), #339 (text MIN/MAX), #334 (worker
     # boundaries inside quoted newlines) and literal quotes inside unquoted
     # fields (`ab""c` unescaped, COUNT(*) miscounted) and blank lines
     # (rows in a file with several columns, dropped with one) and ORDER BY
-    # or MIN/MAX on a text column of number-like values (sorted as numbers).
-    # About 75s.
+    # or MIN/MAX on a text column of number-like values (sorted as numbers)
+    # and empty values in ORDER BY (sorted first, where DuckDB puts NULLs
+    # last) and text top-N (ordered by the first 8 bytes). About 90s.
     - name: Run messy-quoting differential
       run: python3 bench/verify_messy.py --seed 1
 

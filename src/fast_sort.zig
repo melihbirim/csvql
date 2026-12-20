@@ -102,16 +102,38 @@ pub fn stringToSortableU64(s: []const u8) u64 {
     return key;
 }
 
+/// The radix key of an empty value (NULL to DuckDB), which sorts first or
+/// last whatever the direction: 0 or the largest key, before a descending
+/// sort inverts it. The order of an ORDER BY key's empty values.
+pub fn nullRadixKey(descending: bool, nulls_first: bool) u64 {
+    return if (nulls_first == descending) std.math.maxInt(u64) else 0;
+}
+
+/// An empty value: no number, no text. DuckDB reads it as NULL.
+pub fn isNullKey(k: SortKey) bool {
+    return std.math.isNan(k.numeric_key) and k.sort_key.len == 0;
+}
+
 /// Build a SortKey from the pre-parsed numeric_key and raw sort string.
-/// Automatically chooses numeric or string key encoding.
-pub fn makeSortKey(numeric_key: f64, sort_key: []const u8, line: []const u8) SortKey {
+/// Automatically chooses numeric or string key encoding; an empty value
+/// takes `null_key` (nullRadixKey).
+pub fn makeSortKey(numeric_key: f64, sort_key: []const u8, line: []const u8, null_key: u64) SortKey {
     const is_numeric = !std.math.isNan(numeric_key);
     return SortKey{
-        .radix_key = if (is_numeric) f64ToSortableU64(numeric_key) else stringToSortableU64(sort_key),
+        .radix_key = if (is_numeric) f64ToSortableU64(numeric_key) else if (sort_key.len == 0) null_key else stringToSortableU64(sort_key),
         .numeric_key = numeric_key,
         .sort_key = sort_key,
         .line = line,
     };
+}
+
+/// Ascending order of two keys: the radix key, then for two text values
+/// with the same first 8 bytes the whole text. The radix key alone tied
+/// `commonprefix_9` with `commonprefix_1`, and a top-K kept either.
+pub fn keyOrder(a: SortKey, b: SortKey) std.math.Order {
+    if (a.radix_key != b.radix_key) return std.math.order(a.radix_key, b.radix_key);
+    if (std.math.isNan(a.numeric_key) and std.math.isNan(b.numeric_key)) return std.mem.order(u8, a.sort_key, b.sort_key);
+    return .eq;
 }
 
 // ============================================================================
@@ -205,20 +227,12 @@ pub const TopKHeap = struct {
     /// For DESC (we want largest K): a is better if a > b
     /// The heap root is the WORST element (largest for ASC, smallest for DESC).
     fn isBetter(self: *const TopKHeap, a: SortKey, b: SortKey) bool {
-        if (self.descending) {
-            return a.radix_key > b.radix_key;
-        } else {
-            return a.radix_key < b.radix_key;
-        }
+        return keyOrder(a, b) == (if (self.descending) std.math.Order.gt else .lt);
     }
 
     /// Is `a` "worse" than `b`? (Used for heap property: parent is worst)
     fn isWorse(self: *const TopKHeap, a: SortKey, b: SortKey) bool {
-        if (self.descending) {
-            return a.radix_key < b.radix_key;
-        } else {
-            return a.radix_key > b.radix_key;
-        }
+        return keyOrder(a, b) == (if (self.descending) std.math.Order.lt else .gt);
     }
 
     fn buildHeap(self: *TopKHeap) void {
@@ -259,7 +273,7 @@ pub const TopKHeap = struct {
         const Ctx = struct {
             desc: bool,
             pub fn lessThan(ctx: @This(), a: SortKey, b: SortKey) bool {
-                if (ctx.desc) return a.radix_key > b.radix_key else return a.radix_key < b.radix_key;
+                return keyOrder(a, b) == (if (ctx.desc) std.math.Order.gt else .lt);
             }
         };
         std.mem.sort(SortKey, items, Ctx{ .desc = self.descending }, Ctx.lessThan);
@@ -641,7 +655,7 @@ test "radixSortFirstKey: same order as radixSortU64, ties stable, both direction
         defer allocator.free(keys);
         for (vals, 0..) |v, i| {
             entries[i] = .{ .keys = .{firstKeyValue(v, desc)}, .loc = i << 24, .payload = .{} };
-            keys[i] = makeSortKey(v, "", "");
+            keys[i] = makeSortKey(v, "", "", 0);
             keys[i].line.len = i; // carries the row number through the sort
         }
         try radixSortFirstKey(E, allocator, entries);
@@ -707,6 +721,10 @@ pub fn sortEntries(
             const Ctx = struct {
                 desc: bool,
                 pub fn lessThan(ctx: @This(), a: SortKey, b: SortKey) bool {
+                    // An empty value's radix key places it (nullRadixKey).
+                    if (isNullKey(a) or isNullKey(b)) {
+                        if (ctx.desc) return a.radix_key > b.radix_key else return a.radix_key < b.radix_key;
+                    }
                     const a_is_num = !std.math.isNan(a.numeric_key);
                     const b_is_num = !std.math.isNan(b.numeric_key);
                     if (a_is_num and b_is_num) {
@@ -764,7 +782,7 @@ test "TopKHeap finds top 3 ascending" {
 
     const vals = [_]f64{ 50, 10, 80, 30, 90, 20, 70 };
     for (vals) |v| {
-        heap.insert(makeSortKey(v, "", ""));
+        heap.insert(makeSortKey(v, "", "", 0));
     }
 
     const sorted = heap.getSorted();
@@ -782,7 +800,7 @@ test "TopKHeap finds top 3 descending" {
 
     const vals = [_]f64{ 50, 10, 80, 30, 90, 20, 70 };
     for (vals) |v| {
-        heap.insert(makeSortKey(v, "", ""));
+        heap.insert(makeSortKey(v, "", "", 0));
     }
 
     const sorted = heap.getSorted();
@@ -796,11 +814,11 @@ test "TopKHeap finds top 3 descending" {
 test "radix sort ascending" {
     const allocator = std.testing.allocator;
     var items = [_]SortKey{
-        makeSortKey(50, "", ""),
-        makeSortKey(10, "", ""),
-        makeSortKey(80, "", ""),
-        makeSortKey(30, "", ""),
-        makeSortKey(20, "", ""),
+        makeSortKey(50, "", "", 0),
+        makeSortKey(10, "", "", 0),
+        makeSortKey(80, "", "", 0),
+        makeSortKey(30, "", "", 0),
+        makeSortKey(20, "", "", 0),
     };
 
     try radixSortU64(allocator, &items, false);
@@ -815,11 +833,11 @@ test "radix sort ascending" {
 test "radix sort with negative numbers" {
     const allocator = std.testing.allocator;
     var items = [_]SortKey{
-        makeSortKey(10, "", ""),
-        makeSortKey(-5, "", ""),
-        makeSortKey(0, "", ""),
-        makeSortKey(-100, "", ""),
-        makeSortKey(50, "", ""),
+        makeSortKey(10, "", "", 0),
+        makeSortKey(-5, "", "", 0),
+        makeSortKey(0, "", "", 0),
+        makeSortKey(-100, "", "", 0),
+        makeSortKey(50, "", "", 0),
     };
 
     try radixSortU64(allocator, &items, false);
@@ -855,9 +873,9 @@ test "chooseStrategy selects comparison for small datasets" {
 test "sortEntries unified interface ascending" {
     const allocator = std.testing.allocator;
     var items_arr = [_]SortKey{
-        makeSortKey(50, "", "line50"),
-        makeSortKey(10, "", "line10"),
-        makeSortKey(80, "", "line80"),
+        makeSortKey(50, "", "line50", 0),
+        makeSortKey(10, "", "line10", 0),
+        makeSortKey(80, "", "line80", 0),
     };
     const result = try sortEntries(allocator, &items_arr, false, null);
     try std.testing.expectEqual(@as(f64, 10), sortableU64ToF64(result[0].radix_key));
@@ -868,11 +886,11 @@ test "sortEntries unified interface ascending" {
 test "sortEntries with limit" {
     const allocator = std.testing.allocator;
     var items_arr = [_]SortKey{
-        makeSortKey(50, "", ""),
-        makeSortKey(10, "", ""),
-        makeSortKey(80, "", ""),
-        makeSortKey(30, "", ""),
-        makeSortKey(90, "", ""),
+        makeSortKey(50, "", "", 0),
+        makeSortKey(10, "", "", 0),
+        makeSortKey(80, "", "", 0),
+        makeSortKey(30, "", "", 0),
+        makeSortKey(90, "", "", 0),
     };
     const result = try sortEntries(allocator, &items_arr, false, 2);
     try std.testing.expectEqual(@as(usize, 2), result.len);
@@ -905,7 +923,7 @@ test "TopKHeap.rejectsDecimal only drops values insert would drop" {
             var rejected: usize = 0;
             for (&bufs) |*b| {
                 const raw = genRaw(rnd, b);
-                const key = makeSortKey(simd.parseFloatFast(raw) catch std.math.nan(f64), raw, raw);
+                const key = makeSortKey(simd.parseFloatFast(raw) catch std.math.nan(f64), raw, raw, 0);
                 if (heap.rejectsDecimal(raw)) {
                     rejected += 1;
                     try std.testing.expect(!heap.isBetter(key, heap.items[0]));
@@ -918,7 +936,7 @@ test "TopKHeap.rejectsDecimal only drops values insert would drop" {
     // Not full yet: nothing is rejected.
     var heap = try TopKHeap.init(std.testing.allocator, 3, true);
     defer heap.deinit();
-    heap.insert(makeSortKey(5, "5", ""));
+    heap.insert(makeSortKey(5, "5", "", 0));
     try std.testing.expect(!heap.rejectsDecimal("1"));
 }
 
@@ -982,4 +1000,77 @@ test "per-run lessThanThenLoc sort and mergeSortedRunsMulti give the stable lexi
     // -0 and 0 are one value; a descending key inverts.
     try std.testing.expectEqual(multiKeyValue(0, false), multiKeyValue(-0.0, false));
     try std.testing.expect(multiKeyValue(2, true) < multiKeyValue(1, true));
+}
+
+test "an empty value sorts first or last as asked, in every strategy and direction" {
+    const allocator = std.testing.allocator;
+    // 0..n-1 as numbers, every 7th empty; and the same as text.
+    const n = 40_000;
+    for ([_]bool{ false, true }) |text| {
+        for ([_]bool{ false, true }) |desc| {
+            for ([_]bool{ false, true }) |nulls_first| {
+                for ([_]?usize{ null, 5, 30_000 }) |limit| {
+                    var bufs = try allocator.alloc([8]u8, n);
+                    defer allocator.free(bufs);
+                    const items = try allocator.alloc(SortKey, n);
+                    defer allocator.free(items);
+                    const nk = nullRadixKey(desc, nulls_first);
+                    var nulls: usize = 0;
+                    for (items, 0..) |*it, i| {
+                        if (i % 7 == 3) {
+                            it.* = makeSortKey(std.math.nan(f64), "", "", nk);
+                            nulls += 1;
+                        } else if (text) {
+                            const s = std.fmt.bufPrint(&bufs[i], "k{d:0>6}", .{i}) catch unreachable;
+                            it.* = makeSortKey(std.math.nan(f64), s, s, nk);
+                        } else {
+                            it.* = makeSortKey(@floatFromInt(i), "", "x", nk);
+                        }
+                    }
+                    const sorted = try sortEntries(allocator, items, desc, limit);
+                    const want_len = @min(limit orelse n, n);
+                    try std.testing.expectEqual(want_len, sorted.len);
+                    for (sorted, 0..) |e, pos| {
+                        const null_here = if (nulls_first) pos < nulls else pos >= n - nulls;
+                        try std.testing.expectEqual(null_here, isNullKey(e));
+                    }
+                    // The values in between keep their direction.
+                    var prev: ?SortKey = null;
+                    for (sorted) |e| {
+                        if (isNullKey(e)) continue;
+                        if (prev) |p| {
+                            const before = if (text) std.mem.lessThan(u8, p.sort_key, e.sort_key) else p.numeric_key < e.numeric_key;
+                            try std.testing.expectEqual(!desc, before);
+                        }
+                        prev = e;
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "top-K orders text values that share their first 8 bytes" {
+    const allocator = std.testing.allocator;
+    var bufs: [2000][24]u8 = undefined;
+    var vals: [2000][]const u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    for (&bufs, &vals) |*b, *v| v.* = std.fmt.bufPrint(b, "commonprefix_{d:0>5}", .{r.intRangeLessThan(u32, 0, 100_000)}) catch unreachable;
+    const sorted_vals = try allocator.dupe([]const u8, &vals);
+    defer allocator.free(sorted_vals);
+    std.mem.sort([]const u8, sorted_vals, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    for ([_]bool{ false, true }) |desc| {
+        var items: [2000]SortKey = undefined;
+        for (&items, vals) |*it, v| it.* = makeSortKey(std.math.nan(f64), v, v, 0);
+        const got = try sortEntries(allocator, &items, desc, 10);
+        for (got, 0..) |e, i| {
+            const want = if (desc) sorted_vals[sorted_vals.len - 1 - i] else sorted_vals[i];
+            try std.testing.expectEqualStrings(want, e.sort_key);
+        }
+    }
 }
