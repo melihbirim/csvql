@@ -13,6 +13,10 @@ pub const BulkCsvReader = struct {
     buffer_len: usize,
     eof: bool,
     line_start: usize,
+    /// Skip blank lines (empty, or a lone \r), as DuckDB does in a file
+    /// with more than one column: csv.blankLineIsRow. The caller sets it
+    /// once it has read the header. Off, a blank line is one empty field.
+    skip_blank: bool = false,
     // Zero-copy field splitting: a fixed array for rows of up to 256 fields,
     // a reused growable list for wider ones.
     splitter: simd.FieldSplitter,
@@ -135,12 +139,17 @@ pub const BulkCsvReader = struct {
                 }
                 const line = self.buffer[self.line_start..line_end];
                 self.line_start = newline_abs + 1;
+                if (self.skip_blank and line.len == 0) continue;
                 return try self.parseLine(line);
             } else {
                 if (self.eof) {
                     if (self.line_start < self.buffer_len) {
-                        const line = self.buffer[self.line_start..self.buffer_len];
+                        var line = self.buffer[self.line_start..self.buffer_len];
                         self.line_start = self.buffer_len;
+                        // A last line without a newline loses a trailing \r
+                        // as the others do.
+                        if (line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                        if (self.skip_blank and line.len == 0) continue;
                         return try self.parseLine(line);
                     }
                     return null;
@@ -170,12 +179,17 @@ pub const BulkCsvReader = struct {
                 }
                 const line = self.buffer[self.line_start..line_end];
                 self.line_start = newline_abs + 1;
+                if (self.skip_blank and line.len == 0) continue;
                 return try self.parseLineSlices(line);
             } else {
                 if (self.eof) {
                     if (self.line_start < self.buffer_len) {
-                        const line = self.buffer[self.line_start..self.buffer_len];
+                        var line = self.buffer[self.line_start..self.buffer_len];
                         self.line_start = self.buffer_len;
+                        // A last line without a newline loses a trailing \r
+                        // as the others do.
+                        if (line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                        if (self.skip_blank and line.len == 0) continue;
                         return try self.parseLineSlices(line);
                     }
                     return null;

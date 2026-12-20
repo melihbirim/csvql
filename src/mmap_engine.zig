@@ -291,6 +291,10 @@ pub fn executeMapped(
     const data_start = hinfo.data_start;
     var rows_written: i32 = 0;
 
+    // A blank line leaves `fields` empty below: skipped, unless the file
+    // has one column, where it is a row whose value is empty.
+    const blank_is_row = csv.blankLineIsRow(header_names.len);
+
     // Split into lines using bulk operations
     var line_start: usize = data_start;
     while (line_start < data.len) {
@@ -343,6 +347,10 @@ pub fn executeMapped(
             }
         }
 
+        if (fields.len == 0 and blank_is_row) {
+            field_buf[0] = "";
+            fields = field_buf[0..1];
+        }
         if (fields.len > 0) {
             _ = unescape_arena.reset(.retain_capacity);
             simd.unescapeQuotedFields(unescape_arena.allocator(), data, fields);

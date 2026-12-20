@@ -916,6 +916,7 @@ fn executeSequential(
         first_data = first_owned;
         break :blk names;
     } else first_owned;
+    reader.skip_blank = !csv.blankLineIsRow(header.len);
 
     // Build column index map (case-insensitive)
     var column_map = std.StringHashMap(usize).init(allocator);
@@ -1450,7 +1451,9 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
             if (content_end > scan and work[content_end - 1] == '\r') content_end -= 1;
             const row_start = scan;
             scan = abs_end + 1;
-            if (content_end <= row_start) continue;
+            // A blank line splits into one empty field below, the row it is
+            // in a one-column file (csv.blankLineIsRow); otherwise skip it.
+            if (content_end <= row_start and !csv.blankLineIsRow(ctx.lower_header.len)) continue;
 
             // 256 positions filled means 257 or more fields: split the row
             // into the splitter's growable list instead.
@@ -1484,7 +1487,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
     if (seam_buf.items.len > 0) flush: {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (line.len == 0) break :flush;
+        if (line.len == 0 and !csv.blankLineIsRow(ctx.lower_header.len)) break :flush;
         _ = row_arena.reset(.retain_capacity);
         const fields = try splitter.split(line, ctx.delimiter);
         simd.unescapeSplitFields(row_arena.allocator(), line, fields);
@@ -1938,7 +1941,9 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         if (end > pos and w.data[end - 1] == '\r') end -= 1;
         const line = w.data[pos..end];
         pos = nl + 1;
-        if (line.len == 0) continue;
+        // A blank line splits into one empty field: the row it is in a
+        // one-column file (csv.blankLineIsRow); otherwise skip it.
+        if (line.len == 0 and !csv.blankLineIsRow(w.base_w)) continue;
         const rec = try splitter.split(line, w.delimiter);
         _ = unescape_arena.reset(.retain_capacity);
         simd.unescapeSplitFields(unescape_arena.allocator(), line, rec);
@@ -2205,6 +2210,7 @@ fn executeJoinImpl(
     const base_hdr_raw = try base_reader.readRecord() orelse return error.EmptyFile;
     defer base_reader.freeRecord(base_hdr_raw);
     const base_w = base_hdr_raw.len;
+    base_reader.skip_blank = !csv.blankLineIsRow(base_w);
     var base_headers = try aa.alloc([]const u8, base_w);
     if (opts.no_input_header) {
         // Headerless: synthesize c1..cN; base_hdr_raw is the first data row (Step 4).
@@ -2269,6 +2275,7 @@ fn executeJoinImpl(
         const rh_raw = try rr.readRecord() orelse return error.EmptyFile;
         defer rr.freeRecord(rh_raw);
         const rw = rh_raw.len;
+        rr.skip_blank = !csv.blankLineIsRow(rw);
         right_ws[ji] = rw;
         // Record alias range for this right table before extending acc_hdrs.
         alias_ranges[ji + 1] = .{ .name = join.right_alias, .start = acc_offset, .width = rw };
@@ -2576,6 +2583,7 @@ fn executeFromStdin(
         first_data = first_owned;
         break :blk names;
     } else first_owned;
+    reader.skip_blank = !csv.blankLineIsRow(header.len);
 
     // Build column index map (case-insensitive)
     var column_map = std.StringHashMap(usize).init(allocator);
@@ -4790,6 +4798,7 @@ fn executeScalarAgg(
         false, // data_start already skips the header
         num_cores_sa,
         opts.delimiter,
+        lower_header.len > 1, // DuckDB skips blank lines unless there is one column
     ) else null;
     if (fast_count_n) |n| {
         accum.count = @intCast(n);
@@ -4908,7 +4917,9 @@ fn executeScalarAgg(
             var line_end = nl orelse data.len;
             scan_pos = if (nl) |n| n + 1 else data.len;
             if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
-            if (line_end <= line_start) continue;
+            // A blank line splits into one empty field: the row it is in a
+            // one-column file (csv.blankLineIsRow); otherwise skip it.
+            if (line_end <= line_start and !csv.blankLineIsRow(lower_header.len)) continue;
 
             const record = try splitter.split(data[line_start..line_end], opts.delimiter);
             if (std.mem.indexOfScalar(u8, data[line_start..line_end], '"') != null) {
@@ -5909,7 +5920,9 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 const row_start = scan;
                 scan = nl + 1;
-                if (line.len == 0) continue;
+                // A blank line splits into one empty field: the row it is in
+                // a one-column file (csv.blankLineIsRow); otherwise skip it.
+                if (line.len == 0 and !csv.blankLineIsRow(ctx.lower_header.len)) continue;
                 if (fused.comma_count == comma_positions.len) {
                     try gbProcessRecord(ctx, aa, &splitter, &key_buf, line, &unescape_arena);
                     continue;
@@ -5933,7 +5946,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
             if (content_end > scan and work[content_end - 1] == '\r') content_end -= 1;
             const row_start = scan;
             scan = abs_end + 1;
-            if (content_end <= row_start) continue;
+            if (content_end <= row_start and !csv.blankLineIsRow(ctx.lower_header.len)) continue;
 
             // 256 positions filled means 257 or more fields: split the
             // (quote-free) row into the splitter's growable list instead.
@@ -5959,7 +5972,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
     if (seam_buf.items.len > 0) {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (line.len > 0) try gbProcessRecord(ctx, aa, &splitter, &key_buf, line, &unescape_arena);
+        if (line.len > 0 or csv.blankLineIsRow(ctx.lower_header.len)) try gbProcessRecord(ctx, aa, &splitter, &key_buf, line, &unescape_arena);
     }
 }
 
@@ -6159,7 +6172,9 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                 var line: []const u8 = work[scan..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 scan = nl + 1;
-                if (line.len == 0) continue;
+                // A blank line splits into one empty field: the row it is in
+                // a one-column file (csv.blankLineIsRow); otherwise skip it.
+                if (line.len == 0 and !csv.blankLineIsRow(ctx.lower_header.len)) continue;
                 record = try splitter.split(line, ctx.delimiter);
             } else {
                 const abs_end = fused.end orelse {
@@ -6170,7 +6185,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                 if (content_end > scan and work[content_end - 1] == '\r') content_end -= 1;
                 const row_start = scan;
                 scan = abs_end + 1;
-                if (content_end <= row_start) continue;
+                if (content_end <= row_start and !csv.blankLineIsRow(ctx.lower_header.len)) continue;
 
                 // 256 positions filled means 257 or more fields: the
                 // positions stop there, so the row goes to the splitter's
@@ -6396,7 +6411,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
     if (seam_buf.items.len > 0) {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (line.len > 0) row: {
+        if (line.len > 0 or csv.blankLineIsRow(ctx.lower_header.len)) row: {
             const record = try splitter.split(line, ctx.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             simd.unescapeSplitFields(unescape_arena.allocator(), line, record);
@@ -7143,7 +7158,9 @@ fn executeGroupBy(
             var line_end = nl orelse data.len;
             pos = if (nl) |n| n + 1 else data.len;
             if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
-            if (line_end <= line_start) continue;
+            // A blank line splits into one empty field: the row it is in a
+            // one-column file (csv.blankLineIsRow); otherwise skip it.
+            if (line_end <= line_start and !csv.blankLineIsRow(lower_header.len)) continue;
 
             const record = try splitter.split(data[line_start..line_end], opts.delimiter);
             if (std.mem.indexOfScalar(u8, data[line_start..line_end], '"') != null) {
@@ -12147,6 +12164,166 @@ test "ORDER BY a text column compares strings even where values parse as numbers
                     std.debug.print("rows={d} threads={d} sql={s}\n", .{ size.rows, threads, c[0] });
                     return e;
                 };
+            }
+        }
+    }
+}
+
+test "blank lines: skipped with several columns, an empty row with one, on every path" {
+    // DuckDB's rule (csv.blankLineIsRow). Paths disagreed: COUNT(*)'s fast
+    // count and the sequential reader kept blank lines in a file with
+    // several columns, and the mmap, parallel and GROUP BY scans dropped
+    // them from a file with one. Three sizes for the sequential, mmap and
+    // parallel engines; no quotes, so COUNT(*) takes the fast count.
+    const allocator = std.testing.allocator;
+    const sizes = [_]struct { multi: usize, single: usize, min: u64, max: u64 }{
+        .{ .multi = 20_000, .single = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .multi = 150_000, .single = 300_000, .min = 5 << 20, .max = 10 << 20 },
+        .{ .multi = 300_000, .single = 600_000, .min = 10 << 20, .max = 1 << 30 },
+    };
+    for (sizes) |size| {
+        // Several columns: blank lines (LF and CRLF, runs of them, one right
+        // after the header and some at the end) are not rows.
+        {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var n_k = [_]usize{0} ** 3;
+            var all_ids: std.ArrayList(u8) = .empty;
+            defer all_ids.deinit(allocator);
+            try all_ids.appendSlice(allocator, "id\n0\n");
+            {
+                const f = try tmp.dir.createFile("input.csv", .{});
+                defer f.close();
+                var buf: [4096]u8 = undefined;
+                var fw = f.writer(&buf);
+                const w = &fw.interface;
+                // Row 0 has an empty key, so a blank right-table line kept
+                // as a row (key "") would join it.
+                try w.writeAll("id,k,pad\n\n0,,padding-to-make-the-file-large\n");
+                for (0..size.multi) |i| {
+                    if (i % 97 == 5) try w.writeAll("\n");
+                    if (i % 211 == 9) try w.writeAll("\r\n\n");
+                    try w.print("{d},k{d},padding-to-make-the-file-large\n", .{ i + 1, i % 3 });
+                    n_k[i % 3] += 1;
+                    try all_ids.print(allocator, "{d}\n", .{i + 1});
+                }
+                try w.writeAll("\n\n");
+                try w.flush();
+            }
+            const file_size = (try tmp.dir.statFile("input.csv")).size;
+            try std.testing.expect(file_size >= size.min and file_size < size.max);
+            const count_all = try std.fmt.allocPrint(allocator, "COUNT(*)\n{d}\n", .{size.multi + 1});
+            defer allocator.free(count_all);
+            const groups = try std.fmt.allocPrint(allocator, "k,COUNT(*)\n,1\nk0,{d}\nk1,{d}\nk2,{d}\n", .{ n_k[0], n_k[1], n_k[2] });
+            defer allocator.free(groups);
+            // A JOIN reads both tables: blank lines in either are not rows.
+            try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,w\n\nk0,a\n\r\nk1,b\n\n" });
+            var right_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const right = try tmp.dir.realpath("right.csv", &right_buf);
+            const join_count = try std.mem.replaceOwned(u8, allocator, "SELECT COUNT(*) FROM '{s}' n JOIN '{r}' r ON n.k = r.k", "{r}", right);
+            defer allocator.free(join_count);
+            const want_join_count = try std.fmt.allocPrint(allocator, "COUNT(*)\n{d}\n", .{n_k[0] + n_k[1]});
+            defer allocator.free(want_join_count);
+            const join_groups = try std.mem.replaceOwned(u8, allocator, "SELECT r.w, COUNT(*) FROM '{s}' n LEFT JOIN '{r}' r ON n.k = r.k GROUP BY r.w ORDER BY r.w", "{r}", right);
+            defer allocator.free(join_groups);
+            const want_join_groups = try std.fmt.allocPrint(allocator, "w,COUNT(*)\n,{d}\na,{d}\nb,{d}\n", .{ n_k[2] + 1, n_k[0], n_k[1] });
+            defer allocator.free(want_join_groups);
+            const cases = [_][2][]const u8{
+                .{ join_count, want_join_count },
+                .{ join_groups, want_join_groups },
+                .{ "SELECT COUNT(*) FROM '{s}'", count_all },
+                .{ "SELECT k, COUNT(*) FROM '{s}' GROUP BY k ORDER BY k", groups },
+                .{ "SELECT id FROM '{s}'", all_ids.items },
+                // An empty key sorts first, so a blank row would lead.
+                .{ "SELECT id FROM '{s}' ORDER BY id LIMIT 2", "id\n0\n1\n" },
+                .{ "SELECT k, id FROM '{s}' ORDER BY k, id LIMIT 2", "k,id\n,0\nk0,1\n" },
+            };
+            for (cases) |c| {
+                // A JOIN has two paths, sequential under 8 MB and parallel
+                // over; the middle size adds nothing but time.
+                if (size.multi == 150_000 and std.mem.indexOf(u8, c[0], "JOIN") != null) continue;
+                for ([_]usize{ 1, 4 }) |threads| {
+                    const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+                    defer allocator.free(got);
+                    std.testing.expectEqualStrings(c[1], got) catch |e| {
+                        std.debug.print("multi rows={d} threads={d} sql={s}\n", .{ size.multi, threads, c[0] });
+                        return e;
+                    };
+                }
+            }
+        }
+        // One column: a blank line is a row whose value is empty.
+        {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var n_v = [_]usize{0} ** 3;
+            var n_blank: usize = 0;
+            var all: std.ArrayList(u8) = .empty;
+            defer all.deinit(allocator);
+            try all.appendSlice(allocator, "v\n");
+            {
+                const f = try tmp.dir.createFile("input.csv", .{});
+                defer f.close();
+                var buf: [4096]u8 = undefined;
+                var fw = f.writer(&buf);
+                const w = &fw.interface;
+                try w.writeAll("v\n");
+                for (0..size.single) |i| {
+                    if (i % 37 == 0) {
+                        try w.writeAll(if (i % 74 == 0) "\n" else "\r\n");
+                        n_blank += 1;
+                        try all.appendSlice(allocator, "\"\"\n");
+                    } else {
+                        try w.print("v{d}-padding-padding\n", .{i % 3});
+                        n_v[i % 3] += 1;
+                        try all.print(allocator, "v{d}-padding-padding\n", .{i % 3});
+                    }
+                }
+                try w.flush();
+            }
+            const file_size = (try tmp.dir.statFile("input.csv")).size;
+            try std.testing.expect(file_size >= size.min and file_size < size.max);
+            const count_all = try std.fmt.allocPrint(allocator, "COUNT(*)\n{d}\n", .{size.single});
+            defer allocator.free(count_all);
+            const count_v1 = try std.fmt.allocPrint(allocator, "COUNT(*),COUNT(v)\n{d},{d}\n", .{ n_v[1], n_v[1] });
+            defer allocator.free(count_v1);
+            const count_both = try std.fmt.allocPrint(allocator, "COUNT(*),COUNT(v)\n{d},{d}\n", .{ size.single, size.single - n_blank });
+            defer allocator.free(count_both);
+            const groups = try std.fmt.allocPrint(allocator, "v,COUNT(*)\n,{d}\nv0-padding-padding,{d}\nv1-padding-padding,{d}\nv2-padding-padding,{d}\n", .{ n_blank, n_v[0], n_v[1], n_v[2] });
+            defer allocator.free(groups);
+            // A JOIN on a one-column base table keeps its blank rows too.
+            try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,w\nv1-padding-padding,a\n" });
+            var right_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const right = try tmp.dir.realpath("right.csv", &right_buf);
+            const join_groups = try std.mem.replaceOwned(u8, allocator, "SELECT r.w, COUNT(*) FROM '{s}' n LEFT JOIN '{r}' r ON n.v = r.k GROUP BY r.w ORDER BY r.w", "{r}", right);
+            defer allocator.free(join_groups);
+            const want_join_groups = try std.fmt.allocPrint(allocator, "w,COUNT(*)\n,{d}\na,{d}\n", .{ size.single - n_v[1], n_v[1] });
+            defer allocator.free(want_join_groups);
+            var upper_blank: std.ArrayList(u8) = .empty;
+            defer upper_blank.deinit(allocator);
+            try upper_blank.appendSlice(allocator, "u\n");
+            for (0..n_blank) |_| try upper_blank.appendSlice(allocator, "\"\"\n");
+            const cases = [_][2][]const u8{
+                .{ "SELECT COUNT(*) FROM '{s}'", count_all },
+                .{ "SELECT COUNT(*), COUNT(v) FROM '{s}'", count_both },
+                .{ "SELECT COUNT(*), COUNT(v) FROM '{s}' WHERE v = 'v1-padding-padding'", count_v1 },
+                .{ "SELECT v, COUNT(*) FROM '{s}' GROUP BY v ORDER BY v", groups },
+                .{ "SELECT * FROM '{s}'", all.items },
+                .{ "SELECT v FROM '{s}' ORDER BY v LIMIT 2", "v\n\"\"\n\"\"\n" },
+                // Scalar functions, no LIMIT: the parallel scalar path.
+                .{ "SELECT UPPER(v) AS u FROM '{s}' WHERE v = ''", upper_blank.items },
+                .{ join_groups, want_join_groups },
+            };
+            for (cases) |c| {
+                if (size.multi == 150_000 and std.mem.indexOf(u8, c[0], "JOIN") != null) continue;
+                for ([_]usize{ 1, 4 }) |threads| {
+                    const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+                    defer allocator.free(got);
+                    std.testing.expectEqualStrings(c[1], got) catch |e| {
+                        std.debug.print("single rows={d} threads={d} sql={s}\n", .{ size.single, threads, c[0] });
+                        return e;
+                    };
+                }
             }
         }
     }

@@ -83,11 +83,45 @@ inline fn firstOk(data: []const u8, at: usize, delimiter: u8, after_field_start:
     return @intFromBool(if (at == 0) after_field_start else opensAfter(data[at - 1], delimiter));
 }
 
+/// Whether the newline at data[at] ends a blank line: an empty line, or a
+/// lone `\r` before the newline. `pre` holds the two bytes before data[0];
+/// pre[1] is '\n' at the start of the data, where a line starts.
+fn endsBlankLine(data: []const u8, at: usize, pre: [2]u8) bool {
+    const prev = if (at >= 1) data[at - 1] else pre[1];
+    if (prev == '\n') return true;
+    if (prev != '\r') return false;
+    const prev2 = if (at >= 2) data[at - 2] else if (at == 1) pre[1] else pre[0];
+    return prev2 == '\n';
+}
+
+/// `nl` for the block at `at`, without the newlines that end blank lines,
+/// when the file skips them (it has more than one column). A newline can
+/// end one only if a newline sits one or two bytes before it; `prev_nl`
+/// carries the previous block's newline mask so the first two bytes see
+/// across the edge. Each candidate is then checked by reading the bytes.
+/// Blank lines are rare, so that is a few shifts per block.
+inline fn dropBlankLines(nl: u64, prev_nl: *u64, data: []const u8, at: usize, pre: [2]u8, skip_blank: bool) u64 {
+    if (!skip_blank) return nl;
+    const p = prev_nl.*;
+    prev_nl.* = nl;
+    var cand = nl & ((nl << 1) | (p >> 63) | (nl << 2) | (p >> 62));
+    if (cand == 0) return nl;
+    var out = nl;
+    while (cand != 0) : (cand &= cand - 1) {
+        const b: u6 = @intCast(@ctz(cand));
+        if (endsBlankLine(data, at + b, pre)) out &= ~(@as(u64, 1) << b);
+    }
+    return out;
+}
+
 /// Count newlines outside quoted fields in `data`, both hypotheses at once.
 /// `after_field_start` says whether the byte before `data` lets a quote at
 /// data[0] open a field (true at the start of the data).
-fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool) ChunkCount {
+fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]u8, skip_blank: bool) ChunkCount {
     var out = ChunkCount{};
+    // Newline mask of the previous block, seeded from the bytes before
+    // `data` (bit 63 is the byte just before it).
+    var prev_nl: u64 = (@as(u64, @intFromBool(pre[1] == '\n')) << 63) | (@as(u64, @intFromBool(pre[0] == '\n')) << 62);
     var stray0: u64 = 0;
     var stray1: u64 = 0;
     // Quote state for the "started outside" hypothesis. The other hypothesis
@@ -107,7 +141,7 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool) ChunkCou
         inline for (0..2) |half| {
             const block: *const [BLOCK]u8 = @ptrCast(data[i + half * BLOCK ..][0..BLOCK]);
             const q = maskOf(block, '"');
-            const nl = maskOf(block, '\n');
+            const nl = dropBlankLines(maskOf(block, '\n'), &prev_nl, data, i + half * BLOCK, pre, skip_blank);
             if (q == 0) {
                 // No quote in this block, so quote state cannot change inside
                 // it and every newline is outside a field exactly when the
@@ -153,7 +187,7 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool) ChunkCou
     while (i + BLOCK <= data.len) : (i += BLOCK) {
         const block: *const [BLOCK]u8 = @ptrCast(data[i..][0..BLOCK]);
         const q = maskOf(block, '"');
-        const nl = maskOf(block, '\n');
+        const nl = dropBlankLines(maskOf(block, '\n'), &prev_nl, data, i, pre, skip_blank);
         if (q == 0) {
             if (carry == 0) out_a += @popCount(nl) else in_a += @popCount(nl);
         } else {
@@ -191,7 +225,7 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool) ChunkCou
                 }
                 in_quote_outside_hyp = !in_quote_outside_hyp;
             },
-            '\n' => {
+            '\n' => if (!skip_blank or !endsBlankLine(data, i, pre)) {
                 if (in_quote_outside_hyp) out.if_inside += 1 else out.if_outside += 1;
             },
             else => {},
@@ -209,10 +243,12 @@ const Worker = struct {
     data: []const u8,
     delimiter: u8,
     after_field_start: bool,
+    pre: [2]u8,
+    skip_blank: bool,
     result: ChunkCount = .{},
 
     fn run(self: *Worker) void {
-        self.result = countChunk(self.data, self.delimiter, self.after_field_start);
+        self.result = countChunk(self.data, self.delimiter, self.after_field_start, self.pre, self.skip_blank);
     }
 };
 
@@ -224,7 +260,11 @@ const Worker = struct {
 ///
 /// Null when a quote sits inside an unquoted field (see the file comment):
 /// parity cannot count that file, and the caller must use the exact scan.
-pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, thread_count: usize, delimiter: u8) !?u64 {
+///
+/// `skip_blank`: blank lines (empty, or a lone `\r`) are not records, as
+/// DuckDB reads a file with more than one column. With one column a blank
+/// line is a record whose value is empty, and the caller passes false.
+pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, thread_count: usize, delimiter: u8, skip_blank: bool) !?u64 {
     if (data.len == 0) return 0;
 
     const threads = @max(1, thread_count);
@@ -233,9 +273,11 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
     const usable = @min(threads, @max(1, data.len / min_per_thread));
 
     var newlines: u64 = 0;
+    // The data starts a line, as if a newline came before it.
+    const start_pre = [2]u8{ 0, '\n' };
 
     if (usable == 1) {
-        const c = countChunk(data, delimiter, true);
+        const c = countChunk(data, delimiter, true, start_pre, skip_blank);
         if (c.stray_if_outside) return null;
         newlines = c.if_outside;
     } else {
@@ -248,7 +290,13 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
         for (workers, 0..) |*w, i| {
             const start = i * per;
             const end = if (i == usable - 1) data.len else (i + 1) * per;
-            w.* = .{ .data = data[start..end], .delimiter = delimiter, .after_field_start = start == 0 or opensAfter(data[start - 1], delimiter) };
+            w.* = .{
+                .data = data[start..end],
+                .delimiter = delimiter,
+                .after_field_start = start == 0 or opensAfter(data[start - 1], delimiter),
+                .pre = if (start == 0) start_pre else .{ if (start >= 2) data[start - 2] else start_pre[1], data[start - 1] },
+                .skip_blank = skip_blank,
+            };
             handles[i] = try std.Thread.spawn(.{}, Worker.run, .{w});
         }
         for (handles) |h| h.join();
@@ -263,8 +311,11 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
         }
     }
 
-    // A final record with no trailing newline was never counted.
-    const unterminated: u64 = if (data[data.len - 1] != '\n') 1 else 0;
+    // A final record with no trailing newline was never counted, unless it
+    // is a blank line (a lone `\r`) the file skips.
+    const last = data.len - 1;
+    const blank_tail = skip_blank and data[last] == '\r' and (last == 0 or data[last - 1] == '\n');
+    const unterminated: u64 = if (data[last] != '\n' and !blank_tail) 1 else 0;
     const total = newlines + unterminated;
 
     if (!has_header) return total;
@@ -273,38 +324,38 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
 
 test "countRecords: plain rows" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n1\n2\n", true, 1, ','));
-    try std.testing.expectEqual(@as(?u64, 3), try countRecords(a, "h\n1\n2\n", false, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n1\n2\n", true, 1, ',', false));
+    try std.testing.expectEqual(@as(?u64, 3), try countRecords(a, "h\n1\n2\n", false, 1, ',', false));
 }
 
 test "countRecords: no trailing newline" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n1\n2", true, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n1\n2", true, 1, ',', false));
 }
 
 test "countRecords: newline inside a quoted field is not a record end" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(?u64, 1), try countRecords(a, "h\n\"a\nb\"\n", true, 1, ','));
-    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n\"a\nb\"\nc\n", true, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 1), try countRecords(a, "h\n\"a\nb\"\n", true, 1, ',', false));
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n\"a\nb\"\nc\n", true, 1, ',', false));
 }
 
 test "countRecords: doubled quotes toggle parity twice" {
     const a = std.testing.allocator;
     // The "" is an escaped quote inside the field, so the field stays open
     // and the newline within it does not end the record.
-    try std.testing.expectEqual(@as(?u64, 1), try countRecords(a, "h\n\"a\"\"b\nc\"\n", true, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 1), try countRecords(a, "h\n\"a\"\"b\nc\"\n", true, 1, ',', false));
 }
 
 test "countRecords: empty and header-only" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(?u64, 0), try countRecords(a, "", true, 1, ','));
-    try std.testing.expectEqual(@as(?u64, 0), try countRecords(a, "h\n", true, 1, ','));
-    try std.testing.expectEqual(@as(?u64, 0), try countRecords(a, "h", true, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 0), try countRecords(a, "", true, 1, ',', false));
+    try std.testing.expectEqual(@as(?u64, 0), try countRecords(a, "h\n", true, 1, ',', false));
+    try std.testing.expectEqual(@as(?u64, 0), try countRecords(a, "h", true, 1, ',', false));
 }
 
 test "countRecords: CRLF" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\r\n1\r\n2\r\n", true, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\r\n1\r\n2\r\n", true, 1, ',', false));
 }
 
 test "countRecords: parallel agrees with serial across block boundaries" {
@@ -321,22 +372,22 @@ test "countRecords: parallel agrees with serial across block boundaries" {
             try buf.appendSlice(a, "aaaaaaaaaaaaaaaaaaaa,1\n");
         }
     }
-    const serial = try countRecords(a, buf.items, true, 1, ',');
+    const serial = try countRecords(a, buf.items, true, 1, ',', false);
     try std.testing.expectEqual(@as(?u64, 20000), serial);
     for ([_]usize{ 2, 3, 4, 8, 12 }) |t| {
-        try std.testing.expectEqual(serial, try countRecords(a, buf.items, true, t, ','));
+        try std.testing.expectEqual(serial, try countRecords(a, buf.items, true, t, ',', false));
     }
 }
 
 test "countRecords: a quote inside an unquoted field defers to the exact scan" {
     const a = std.testing.allocator;
     // Tail path (under one block), mid-field quote, and a doubled one.
-    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, "h\nx\"y\n2\n", true, 1, ','));
-    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, "h\nab\"\"c\n2\n", true, 1, ','));
+    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, "h\nx\"y\n2\n", true, 1, ',', false));
+    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, "h\nab\"\"c\n2\n", true, 1, ',', false));
     // Quotes at field starts, after the delimiter given, are fine.
-    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n1;\"a\nb\"\n2;\"c\"\"d\"\n", true, 1, ';'));
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "h\n1;\"a\nb\"\n2;\"c\"\"d\"\n", true, 1, ';', false));
     // The same quote after a comma is a stray one when the delimiter is ';'.
-    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, "h\n1,\"a\"\n", true, 1, ';'));
+    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, "h\n1,\"a\"\n", true, 1, ';', false));
 
     // Block path and every hypothesis: put one stray quote at each offset of
     // a multi-MB buffer whose quoted fields carry newlines, and count with
@@ -349,7 +400,7 @@ test "countRecords: a quote inside an unquoted field defers to the exact scan" {
         try buf.appendSlice(a, if (rows % 3 == 0) "1,\"multi\nline\",x\n" else "22,plain,yy\n");
     }
     for ([_]usize{ 1, 3, 4 }) |t| {
-        try std.testing.expectEqual(@as(?u64, rows), try countRecords(a, buf.items, true, t, ','));
+        try std.testing.expectEqual(@as(?u64, rows), try countRecords(a, buf.items, true, t, ',', false));
     }
     // Plant `p"q` in an unquoted field at a few places, including inside
     // the second and last thread's chunk.
@@ -363,7 +414,7 @@ test "countRecords: a quote inside an unquoted field defers to the exact scan" {
         const p = std.mem.indexOfPos(u8, copy, at, "plain").?;
         @memset(copy[p + 2 ..][0..width], '"');
         for ([_]usize{ 1, 3, 4 }) |t| {
-            try std.testing.expectEqual(@as(?u64, null), try countRecords(a, copy, true, t, ','));
+            try std.testing.expectEqual(@as(?u64, null), try countRecords(a, copy, true, t, ',', false));
         }
     };
 }
@@ -378,8 +429,93 @@ test "countRecords: a stray quote at a block's first byte is still seen" {
     @memcpy(buf[64..68], "\"\"b\n");
     var i: usize = 68;
     while (i < buf.len) : (i += 2) @memcpy(buf[i..][0..2], "c\n");
-    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, &buf, false, 1, ','));
+    try std.testing.expectEqual(@as(?u64, null), try countRecords(a, &buf, false, 1, ',', false));
     // A comma there instead makes it a field start: an empty quoted field.
     buf[63] = ',';
-    try std.testing.expectEqual(@as(?u64, 95), try countRecords(a, &buf, false, 1, ','));
+    try std.testing.expectEqual(@as(?u64, 95), try countRecords(a, &buf, false, 1, ',', false));
+}
+
+/// Byte-at-a-time count for the tests: records end at a newline outside
+/// quotes, blank lines (empty or a lone `\r`) are skipped when asked, and a
+/// final record without a newline counts unless it is blank.
+fn referenceCount(data: []const u8, skip_blank: bool) u64 {
+    var n: u64 = 0;
+    var in_quote = false;
+    var line_start: usize = 0;
+    for (data, 0..) |c, i| {
+        if (c == '"') in_quote = !in_quote;
+        if (c == '\n' and !in_quote) {
+            const line = data[line_start..i];
+            const blank = line.len == 0 or (line.len == 1 and line[0] == '\r');
+            if (!(skip_blank and blank)) n += 1;
+            line_start = i + 1;
+        }
+    }
+    const rest = data[line_start..];
+    const blank_rest = rest.len == 0 or (rest.len == 1 and rest[0] == '\r');
+    if (rest.len > 0 and !(skip_blank and blank_rest)) n += 1;
+    return n;
+}
+
+test "countRecords: blank lines are skipped when asked, on every block and chunk offset" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(?u64, 3), try countRecords(a, "\n1,2\n\n3,4\n\n\n5,6\n", false, 1, ',', true));
+    try std.testing.expectEqual(@as(?u64, 7), try countRecords(a, "\n1,2\n\n3,4\n\n\n5,6\n", false, 1, ',', false));
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "1,2\r\n\r\n3,4\r\n\r", false, 1, ',', true));
+    // A CRLF blank line right after the header, where data starts.
+    try std.testing.expectEqual(@as(?u64, 1), try countRecords(a, "\r\n1,2\r\n", false, 1, ',', true));
+    // A blank line inside a quoted field is part of the field.
+    try std.testing.expectEqual(@as(?u64, 2), try countRecords(a, "1,\"x\n\ny\"\n2,3\n", false, 1, ',', true));
+
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    for (0..6) |round| {
+        buf.clearRetainingCapacity();
+        const crlf = round % 2 == 1;
+        const eol: []const u8 = if (crlf) "\r\n" else "\n";
+        while (buf.items.len < 3 << 20) {
+            switch (r.uintLessThan(u8, 20)) {
+                0 => for (0..r.uintLessThan(usize, 3) + 1) |_| try buf.appendSlice(a, eol),
+                1 => try buf.print(a, "{d},\"q\n{s}z\"{s}", .{ r.int(u16), eol, eol }),
+                // Rows of every length, so newlines land on every offset.
+                else => {
+                    try buf.print(a, "{d},", .{r.int(u32)});
+                    try buf.appendNTimes(a, 'p', r.uintLessThan(usize, 70));
+                    try buf.appendSlice(a, eol);
+                },
+            }
+        }
+        if (round >= 4) try buf.appendSlice(a, if (crlf) "\r" else "\n\n");
+        for ([_]bool{ true, false }) |skip| {
+            const want = referenceCount(buf.items, skip);
+            for ([_]usize{ 1, 3, 4, 7 }) |t| {
+                try std.testing.expectEqual(@as(?u64, want), try countRecords(a, buf.items, false, t, ',', skip));
+            }
+        }
+    }
+}
+
+test "countChunk: a blank line at the chunk start sees the bytes before the chunk" {
+    // 128 bytes so the block loops, not the tail, read the first newline.
+    var lf: [128]u8 = undefined;
+    @memset(&lf, 'a');
+    lf[0] = '\n'; // blank if the chunk starts a line
+    lf[127] = '\n';
+    var crlf = lf;
+    crlf[0] = '\r';
+    crlf[1] = '\n'; // blank if the chunk starts a line
+    const cases = [_]struct { data: []const u8, pre: [2]u8, want: u64 }{
+        .{ .data = &lf, .pre = .{ 'x', '\n' }, .want = 1 },
+        .{ .data = &lf, .pre = .{ '\n', '\r' }, .want = 1 },
+        .{ .data = &lf, .pre = .{ 'x', '\r' }, .want = 2 },
+        .{ .data = &lf, .pre = .{ 'x', 'y' }, .want = 2 },
+        .{ .data = &crlf, .pre = .{ 'x', '\n' }, .want = 1 },
+        .{ .data = &crlf, .pre = .{ '\n', 'y' }, .want = 2 },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.want, countChunk(c.data, ',', true, c.pre, true).if_outside);
+        try std.testing.expectEqual(@as(u64, 2), countChunk(c.data, ',', true, c.pre, false).if_outside);
+    }
 }

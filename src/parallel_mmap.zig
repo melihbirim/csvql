@@ -1316,7 +1316,9 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             line = line[0 .. line.len - 1];
         }
 
-        if (line.len > 0) {
+        // A blank line splits into one empty field below: a row only when
+        // the file has one column (csv.blankLineIsRow).
+        if (line.len > 0 or csv.blankLineIsRow(ctx.lower_header.len)) {
             const fields: [][]const u8 = if (fused.comma_count == comma_positions.len)
                 // All 256 position slots filled means 256 or more
                 // delimiters: the row goes to the splitter's growable list.
@@ -1522,6 +1524,14 @@ fn processOneLine(
 /// quote-aware parseCSVFields path and the fused single-pass scan path,
 /// which builds `fields` directly from comma positions found during
 /// record-end detection instead of re-scanning the line.
+/// The row a blank line stands for in a one-column file (csv.blankLineIsRow).
+const blank_row = [_][]const u8{""};
+
+/// A blank line: skipped, or with one column, a row whose value is empty.
+fn processBlankLine(ctx: *WorkerContext) !void {
+    if (csv.blankLineIsRow(ctx.lower_header.len)) try processFields(ctx, &blank_row);
+}
+
 fn processFields(
     ctx: *WorkerContext,
     fields: []const []const u8,
@@ -1691,7 +1701,10 @@ fn processChunk(ctx: *WorkerContext) !void {
                     if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                     const row_start = scan;
                     scan = nl + 1;
-                    if (line.len == 0) continue;
+                    if (line.len == 0) {
+                        try processBlankLine(ctx);
+                        continue;
+                    }
                     if (fused.comma_count == comma_positions.len) {
                         try processOneLine(ctx, arena_alloc, &fields, line);
                     } else {
@@ -1708,7 +1721,10 @@ fn processChunk(ctx: *WorkerContext) !void {
                 if (content_end > scan and work[content_end - 1] == '\r') content_end -= 1;
                 const row_start = scan;
                 scan = abs_end + 1;
-                if (content_end <= row_start) continue;
+                if (content_end <= row_start) {
+                    try processBlankLine(ctx);
+                    continue;
+                }
 
                 // 256 positions filled means 257 or more fields: split the
                 // (quote-free) row into the splitter's growable list instead.
@@ -1734,7 +1750,7 @@ fn processChunk(ctx: *WorkerContext) !void {
             ctx.stop = ctx.chunk.end - seam_buf.items.len;
             var line: []const u8 = seam_buf.items;
             if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line);
+            if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line) else try processBlankLine(ctx);
         }
     } else {
         // mmap path: for LIMIT/DISTINCT collect-rows queries.
@@ -1748,7 +1764,7 @@ fn processChunk(ctx: *WorkerContext) !void {
             const line_end = (rec_end orelse chunk_data.len) - line_start;
             var line = remaining[0..line_end];
             if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line);
+            if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line) else try processBlankLine(ctx);
             line_start += line_end + 1;
         }
     }

@@ -368,6 +368,9 @@ pub const CsvReader = struct {
     buffer_len: usize,
     eof: bool,
     putback_byte: ?u8,
+    /// Skip blank lines, as blankLineIsRow says for a file with more than
+    /// one column. The caller sets it once it has read the header.
+    skip_blank: bool = false,
 
     pub fn init(allocator: Allocator, file: std.fs.File) CsvReader {
         return CsvReader{
@@ -461,6 +464,7 @@ pub const CsvReader = struct {
                 return try fields.toOwnedSlice(self.allocator);
             };
 
+            const first = at_start;
             at_start = false;
 
             if (in_quotes) {
@@ -501,10 +505,18 @@ pub const CsvReader = struct {
                             self.putBackByte(next);
                         }
                     }
+                    if (first and self.skip_blank) {
+                        at_start = true;
+                        continue;
+                    }
                     // End of record
                     try fields.append(self.allocator, try field_buffer.toOwnedSlice(self.allocator));
                     return try fields.toOwnedSlice(self.allocator);
                 } else if (byte == '\n') {
+                    if (first and self.skip_blank) {
+                        at_start = true;
+                        continue;
+                    }
                     // End of record
                     try fields.append(self.allocator, try field_buffer.toOwnedSlice(self.allocator));
                     return try fields.toOwnedSlice(self.allocator);
@@ -657,6 +669,14 @@ test "sniffsAsNumber agrees with DuckDB's CSV sniffer" {
         std.debug.print("expected text: [{s}]\n", .{v});
         return e;
     };
+}
+
+/// Whether a blank line (empty, or a lone \r before the newline) is a
+/// record. DuckDB's rule: in a file with more than one column it is skipped;
+/// with one column it is a row whose value is empty (NULL in DuckDB). Every
+/// scan path asks this with the header's column count.
+pub fn blankLineIsRow(n_cols: usize) bool {
+    return n_cols <= 1;
 }
 
 /// Whether a field is written quoted. A field holding the delimiter, a
@@ -1189,4 +1209,31 @@ test "csv reader simple" {
 
     // No more rows
     try std.testing.expect(try reader.readRecord() == null);
+}
+
+test "CsvReader skips blank lines when asked, and keeps a quoted empty field" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "a,b\n\n1,2\r\n\r\n\"\"\n3,4\n\n";
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = data });
+    for ([_]bool{ true, false }) |skip| {
+        const file = try tmp.dir.openFile("in.csv", .{});
+        defer file.close();
+        var reader = CsvReader.init(allocator, file);
+        reader.skip_blank = skip;
+        // Fields joined with '|', one string per record.
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(allocator);
+        while (try reader.readRecord()) |rec| {
+            defer reader.freeRecord(rec);
+            for (rec, 0..) |f, i| {
+                if (i > 0) try got.append(allocator, '|');
+                try got.appendSlice(allocator, f);
+            }
+            try got.append(allocator, ';');
+        }
+        // `""` is a quoted empty field, not a blank line.
+        try std.testing.expectEqualStrings(if (skip) "a|b;1|2;;3|4;" else "a|b;;1|2;;;3|4;;", got.items);
+    }
 }
