@@ -11781,6 +11781,9 @@ test "multi-column ORDER BY on the parallel path writes what the sequential engi
     // and 0, which compare equal. The sequential engine's MultiKeyCtx is
     // the reference. name is text, so a query sorting on it, like one with
     // more keys than the parallel sort takes, runs on the sequential engine.
+    // A full sort of narrow columns carries each row's output in its sort
+    // entry; some names are quoted with a comma, hold a doubled quote or
+    // are too long for that, and those rows are read from the file.
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11796,7 +11799,20 @@ test "multi-column ORDER BY on the parallel path writes what the sequential engi
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            try w.interface.print("{d},{d},{s},{d},n{d}," ++ ("padding-" ** 10) ++ "\n", .{ i, x % 21, bs[(x >> 8) % bs.len], @as(i64, @intCast((x >> 16) % 11)) - 5, (x >> 24) % 100 });
+            try w.interface.print("{d},{d},{s},{d},", .{ i, x % 21, bs[(x >> 8) % bs.len], @as(i64, @intCast((x >> 16) % 11)) - 5 });
+            if (i % 97 == 5) {
+                try w.interface.print("\"p,{d}\"", .{i % 7});
+            } else if (i % 89 == 3) {
+                try w.interface.print("\"say \"\"hi\"\" {d}\"", .{i % 5});
+            } else if (i % 79 == 2) {
+                // 14, 15 and 16 bytes: a 2-word payload holds 15.
+                try w.interface.writeAll("qqqqqqqqqqqqqqqq"[0 .. 14 + i % 3]);
+            } else if (i % 83 == 1) {
+                try w.interface.print("a-name-much-longer-than-a-payload-{d}", .{i % 3});
+            } else {
+                try w.interface.print("n{d}", .{(x >> 24) % 100});
+            }
+            try w.interface.writeAll("," ++ ("padding-" ** 10) ++ "\n");
         }
         try w.interface.flush();
         try std.testing.expect(try f.getEndPos() > 10 * 1024 * 1024);
@@ -11805,6 +11821,9 @@ test "multi-column ORDER BY on the parallel path writes what the sequential engi
     const queries = [_][]const u8{
         "SELECT * FROM '{s}' ORDER BY a, b",
         "SELECT id, b AS bb FROM '{s}' ORDER BY bb DESC, 1",
+        "SELECT id, name FROM '{s}' ORDER BY a DESC, b",
+        "SELECT name, c FROM '{s}' ORDER BY c, a",
+        "SELECT name FROM '{s}' ORDER BY b, a DESC",
         "SELECT id, a FROM '{s}' ORDER BY c, a DESC, b, id DESC LIMIT 50000",
         "SELECT * FROM '{s}' WHERE c > 0 ORDER BY b, a DESC LIMIT 1000",
         "SELECT id, a FROM '{s}' ORDER BY a, b LIMIT 0",

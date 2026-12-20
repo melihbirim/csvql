@@ -554,10 +554,13 @@ pub fn mergeSortedRuns(
 /// oriented (a descending key is stored inverted), so ascending
 /// lexicographic order of `keys` is the sort order, and the row's location
 /// packed as in CompactEntry.
-pub fn MultiKeyEntry(comptime K: usize) type {
+pub fn MultiKeyEntry(comptime K: usize, comptime W: usize) type {
     return extern struct {
         keys: [K]u64,
         loc: u64,
+        /// W words of pre-formatted output (see parallel_mmap's payload
+        /// mode); not part of the order.
+        payload: [W]u64,
 
         const Self = @This();
 
@@ -591,19 +594,32 @@ pub fn multiKeyValue(v: f64, descending: bool) u64 {
     return if (descending) ~k else k;
 }
 
-/// mergeSortedRuns for MultiKeyEntry(K) runs each sorted by lessThanThenLoc: equal
-/// rows come out run by run in run order, so consecutive runs of the input
-/// merge into its stable sort.
-pub fn mergeSortedRunsMulti(
-    comptime K: usize,
-    allocator: Allocator,
-    runs: []const []const MultiKeyEntry(K),
-    out: []MultiKeyEntry(K),
-    num_threads: usize,
-) !void {
-    const E = MultiKeyEntry(K);
+/// Where `parts` slices of a merge of sorted runs start in each run: part
+/// p takes rows cuts[p * runs + r] up to cuts[(p + 1) * runs + r] of run r,
+/// and the parts in order are the whole merge. Each part is merged on its
+/// own (mergePartMulti), so a caller can merge part by part and never hold
+/// the whole merged output.
+pub const MergePlan = struct {
+    cuts: []usize,
+    parts: usize,
+    runs: usize,
+
+    pub fn partLen(self: MergePlan, p: usize) usize {
+        var n: usize = 0;
+        for (0..self.runs) |r| n += self.cuts[(p + 1) * self.runs + r] - self.cuts[p * self.runs + r];
+        return n;
+    }
+
+    pub fn deinit(self: MergePlan, allocator: Allocator) void {
+        allocator.free(self.cuts);
+    }
+};
+
+/// Plans a merge of MultiKeyEntry runs, each sorted by lessThanThenLoc, into
+/// `parts` parts of about equal size, cut at sampled rows.
+pub fn planMergeMulti(comptime E: type, allocator: Allocator, runs: []const []const E, parts_wanted: usize) !MergePlan {
     if (runs.len > 256) return error.TooManyRuns;
-    const parts = @max(@as(usize, 1), num_threads);
+    const parts = @max(@as(usize, 1), parts_wanted);
 
     const samples_per_run: usize = 64 * parts;
     var samples = std.ArrayList(E){};
@@ -618,7 +634,6 @@ pub fn mergeSortedRunsMulti(
     // cuts[p * runs.len + r] = first index in run r not below part p's
     // starting bound; part 0 starts at 0 and the last part ends at run.len.
     const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
-    defer allocator.free(cuts);
     for (0..parts + 1) |p| {
         for (runs, 0..) |run, r| {
             cuts[p * runs.len + r] = if (p == 0)
@@ -633,46 +648,61 @@ pub fn mergeSortedRunsMulti(
                 }.order);
         }
     }
+    return .{ .cuts = cuts, .parts = parts, .runs = runs.len };
+}
+
+/// Merges part `p` of `plan` into `out` (plan.partLen(p) rows). Equal rows
+/// come out run by run in run order, so consecutive runs of the input merge
+/// into its stable sort.
+pub fn mergePartMulti(comptime E: type, runs: []const []const E, plan: MergePlan, p: usize, out: []E) void {
+    const k = runs.len;
+    var heads: [256]usize = undefined;
+    var ends: [256]usize = undefined;
+    for (0..k) |r| {
+        heads[r] = plan.cuts[p * k + r];
+        ends[r] = plan.cuts[(p + 1) * k + r];
+    }
+    for (out) |*slot| {
+        // Smallest row; on a tie the earlier run wins (strict <).
+        var best: usize = k;
+        for (0..k) |r| {
+            if (heads[r] == ends[r]) continue;
+            if (best == k or E.lessThan({}, runs[r][heads[r]], runs[best][heads[best]])) best = r;
+        }
+        slot.* = runs[best][heads[best]];
+        heads[best] += 1;
+    }
+}
+
+/// mergeSortedRuns for MultiKeyEntry runs each sorted by lessThanThenLoc,
+/// into `out`, one part per thread.
+pub fn mergeSortedRunsMulti(
+    comptime E: type,
+    allocator: Allocator,
+    runs: []const []const E,
+    out: []E,
+    num_threads: usize,
+) !void {
+    const plan = try planMergeMulti(E, allocator, runs, num_threads);
+    defer plan.deinit(allocator);
 
     const Part = struct {
-        runs: []const []const E,
-        cuts: []const usize,
-        p: usize,
-        out: []E,
-
-        fn run(self: @This()) void {
-            const k = self.runs.len;
-            var heads: [256]usize = undefined;
-            var ends: [256]usize = undefined;
-            for (0..k) |r| {
-                heads[r] = self.cuts[self.p * k + r];
-                ends[r] = self.cuts[(self.p + 1) * k + r];
-            }
-            for (self.out) |*slot| {
-                // Smallest row; on a tie the earlier run wins (strict <).
-                var best: usize = k;
-                for (0..k) |r| {
-                    if (heads[r] == ends[r]) continue;
-                    if (best == k or E.lessThan({}, self.runs[r][heads[r]], self.runs[best][heads[best]])) best = r;
-                }
-                slot.* = self.runs[best][heads[best]];
-                heads[best] += 1;
-            }
+        fn run(rs: []const []const E, pl: MergePlan, p: usize, o: []E) void {
+            mergePartMulti(E, rs, pl, p, o);
         }
     };
 
-    const threads = try allocator.alloc(std.Thread, parts);
+    const threads = try allocator.alloc(std.Thread, plan.parts);
     defer allocator.free(threads);
     var spawned: usize = 0;
     defer for (threads[0..spawned]) |t| t.join();
     var at: usize = 0;
-    for (0..parts) |p| {
-        var size: usize = 0;
-        for (0..runs.len) |r| size += cuts[(p + 1) * runs.len + r] - cuts[p * runs.len + r];
-        const part = Part{ .runs = runs, .cuts = cuts, .p = p, .out = out[at..][0..size] };
+    for (0..plan.parts) |p| {
+        const size = plan.partLen(p);
+        const part_out = out[at..][0..size];
         at += size;
         if (size == 0) continue;
-        threads[spawned] = try std.Thread.spawn(.{}, Part.run, .{part});
+        threads[spawned] = try std.Thread.spawn(.{}, Part.run, .{ runs, plan, p, part_out });
         spawned += 1;
     }
     std.debug.assert(at == out.len);
@@ -1034,7 +1064,7 @@ test "per-run lessThanThenLoc sort and mergeSortedRunsMulti give the stable lexi
     var prng = std.Random.DefaultPrng.init(0x3141);
     const r = prng.random();
     inline for ([_]usize{ 2, 3 }) |K| {
-        const E = MultiKeyEntry(K);
+        const E = MultiKeyEntry(K, 0);
         for ([_]usize{ 1, 2, 4, 7 }) |n_runs| {
             const n = 5000;
             const rows = try allocator.alloc(E, n);
@@ -1062,9 +1092,27 @@ test "per-run lessThanThenLoc sort and mergeSortedRunsMulti give the stable lexi
             }
             const got = try allocator.alloc(E, n);
             defer allocator.free(got);
-            try mergeSortedRunsMulti(K, allocator, runs, got, 3);
+            try mergeSortedRunsMulti(E, allocator, runs, got, 3);
             for (want, got) |w, g| {
                 try std.testing.expectEqual(w.loc, g.loc);
+            }
+
+            // Merged part by part, as the streaming output does, with more
+            // parts than runs and some parts likely empty.
+            for ([_]usize{ 1, 13, 200 }) |parts| {
+                const plan = try planMergeMulti(E, allocator, runs, parts);
+                defer plan.deinit(allocator);
+                @memset(std.mem.sliceAsBytes(got), 0);
+                var at: usize = 0;
+                for (0..plan.parts) |p| {
+                    const len = plan.partLen(p);
+                    mergePartMulti(E, runs, plan, p, got[at..][0..len]);
+                    at += len;
+                }
+                try std.testing.expectEqual(n, at);
+                for (want, got) |w, g| {
+                    try std.testing.expectEqual(w.loc, g.loc);
+                }
             }
         }
     }
