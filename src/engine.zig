@@ -11824,6 +11824,10 @@ test "multi-column ORDER BY on the parallel path writes what the sequential engi
         "SELECT id, name FROM '{s}' ORDER BY a DESC, b",
         "SELECT name, c FROM '{s}' ORDER BY c, a",
         "SELECT name FROM '{s}' ORDER BY b, a DESC",
+        // One key: the same entry sort, radix-sorted in pieces.
+        "SELECT id, name FROM '{s}' ORDER BY b DESC",
+        "SELECT name FROM '{s}' ORDER BY a",
+        "SELECT * FROM '{s}' ORDER BY c",
         "SELECT id, a FROM '{s}' ORDER BY c, a DESC, b, id DESC LIMIT 50000",
         "SELECT * FROM '{s}' WHERE c > 0 ORDER BY b, a DESC LIMIT 1000",
         "SELECT id, a FROM '{s}' ORDER BY a, b LIMIT 0",
