@@ -18,6 +18,7 @@ const xlsx = @import("xlsx.zig");
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
+const text_columns = @import("text_columns.zig");
 
 /// macOS libc sysctl accessor — resolved at link time via linkLibC().
 extern fn sysctlbyname(
@@ -143,6 +144,9 @@ fn csvFieldAtPos(line: []const u8, delimiter: u8, idx: usize) []const u8 {
 const ResolvedOrderKey = struct {
     col_idx: usize,
     order: parser.SortOrder,
+    /// The output column is text in DuckDB's typing (a text column, a text
+    /// MIN/MAX, SUBSTR or STRFTIME): compare strings, never numbers.
+    text: bool = false,
 };
 
 /// One ORDER BY key in executeSequential: read from the projected output row
@@ -151,6 +155,9 @@ const OrderKeySrc = struct {
     out_idx: ?usize,
     raw_idx: usize,
     order: parser.SortOrder,
+    /// The key is a text column (text_columns.sample): compare strings, as
+    /// DuckDB does, instead of numbers where both values parse as one.
+    text: bool = false,
 
     fn value(self: OrderKeySrc, output_row: []const []const u8, record: []const []const u8) []const u8 {
         if (self.out_idx) |oi| return output_row[oi];
@@ -186,8 +193,8 @@ const MultiKeyCtx = struct {
         for (ctx.keys, 0..) |k, ki| {
             const a_val = csvFieldAtPos(a.sort_key, ctx.delimiter, ki);
             const b_val = csvFieldAtPos(b.sort_key, ctx.delimiter, ki);
-            const a_num = simd.parseFloatFast(a_val) catch std.math.nan(f64);
-            const b_num = simd.parseFloatFast(b_val) catch std.math.nan(f64);
+            const a_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(a_val) catch std.math.nan(f64);
+            const b_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(b_val) catch std.math.nan(f64);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
                 if (a_num < b_num) return k.order != .desc;
                 if (a_num > b_num) return k.order == .desc;
@@ -212,8 +219,8 @@ const RowSortCtx = struct {
         for (ctx.keys) |k| {
             const a_val = if (k.col_idx < a.len) a[k.col_idx] else "";
             const b_val = if (k.col_idx < b.len) b[k.col_idx] else "";
-            const a_num = simd.parseFloatFast(a_val) catch std.math.nan(f64);
-            const b_num = simd.parseFloatFast(b_val) catch std.math.nan(f64);
+            const a_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(a_val) catch std.math.nan(f64);
+            const b_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(b_val) catch std.math.nan(f64);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
                 if (a_num < b_num) return k.order != .desc;
                 if (a_num > b_num) return k.order == .desc;
@@ -1019,6 +1026,15 @@ fn executeSequential(
         for (order_by.secondary) |sk| {
             try order_keys.append(allocator, try resolveOrderKeySrc(sk.column, sk.order, output_header.items, output_specs.items, lower_header, allocator));
         }
+        const is_text = try text_columns.sampleFile(allocator, input_file, opts);
+        defer allocator.free(is_text);
+        for (order_keys.items) |*k| {
+            const raw: ?usize = if (k.out_idx) |oi| switch (output_specs.items[oi]) {
+                .column => |c| c,
+                .scalar => null, // a function's result keeps the numeric-aware order
+            } else k.raw_idx;
+            k.text = if (raw) |c| text_columns.columnIsText(is_text, c) else false;
+        }
     }
 
     // DISTINCT dedup state (only used when query.distinct == true)
@@ -1137,7 +1153,8 @@ fn executeSequential(
             // Then store offsets into the arena — NOT slices — because arena can
             // reallocate and invalidate pointers during later rows.
             const sort_val = order_keys.items[0].value(output_row, record);
-            const numeric_key = simd.parseFloatFast(sort_val) catch std.math.nan(f64);
+            // NaN sorts as a string: every key of a text column does.
+            const numeric_key = if (order_keys.items[0].text) std.math.nan(f64) else simd.parseFloatFast(sort_val) catch std.math.nan(f64);
             const a = &(arena.?);
             const sort_key_start = a.pos;
             if (order_keys.items.len > 1) {
@@ -3245,11 +3262,9 @@ fn textMerge(ka: Allocator, dst: *CompactAccum, src: *const CompactAccum, i: usi
     if (src.text_maxs[i]) |s| try textKeep(ka, &dst.text_maxs[i], s.items, .gt);
 }
 
-/// MIN/MAX of a plain column, as DuckDB does them: DuckDB types each column
-/// from a sample of its rows, and over a text column MIN/MAX compare strings.
-/// csvql has no column types, so it looks at the same kind of sample (the
-/// first 20,480 rows): a column where a non-empty value there is not a number
-/// gets the text MIN/MAX. Arithmetic, CASE and ROUND arguments stay numeric.
+/// MIN/MAX of a plain column, as DuckDB does them: over a text column
+/// (text_columns.sample) MIN/MAX compare strings. Arithmetic, CASE and ROUND
+/// arguments stay numeric.
 fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_start: usize, delimiter: u8) !void {
     const eligible = struct {
         fn f(s: AggSpec) bool {
@@ -3261,30 +3276,10 @@ fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_
         if (eligible(s)) break;
     } else return;
 
-    const is_text = try allocator.alloc(bool, specs.len);
+    const is_text = try text_columns.sample(allocator, data, data_start, delimiter);
     defer allocator.free(is_text);
-    @memset(is_text, false);
-    var splitter = simd.FieldSplitter.init(allocator);
-    defer splitter.deinit();
-    var pos = data_start;
-    var rows: usize = 0;
-    while (pos < data.len and rows < 20_480) : (rows += 1) {
-        const start = pos;
-        const nl = csv.findRecordEnd(data, pos, delimiter);
-        var end = nl orelse data.len;
-        pos = if (nl) |n| n + 1 else data.len;
-        if (end > start and data[end - 1] == '\r') end -= 1;
-        if (end <= start) continue;
-        const rec = try splitter.split(data[start..end], delimiter);
-        for (specs, is_text) |s, *t| {
-            if (t.* or !eligible(s)) continue;
-            const c = s.col_idx.?;
-            if (c >= rec.len or rec[c].len == 0) continue;
-            if (parseNumericFast(rec[c])) |_| {} else |_| t.* = true;
-        }
-    }
-    for (specs, is_text) |*s, t| {
-        if (t) s.func_type = if (s.func_type == .min) .min_text else .max_text;
+    for (specs) |*s| {
+        if (eligible(s.*) and text_columns.columnIsText(is_text, s.col_idx.?)) s.func_type = if (s.func_type == .min) .min_text else .max_text;
     }
 }
 
@@ -7440,6 +7435,25 @@ fn executeGroupBy(
                 .group_key => |gi| out_len + gi,
             };
             try order_keys.append(allocator, .{ .col_idx = sidx, .order = sk.order });
+        }
+        const is_text = try text_columns.sample(allocator, data, hinfo.data_start, opts.delimiter);
+        defer allocator.free(is_text);
+        for (order_keys.items) |*k| {
+            const groupText = struct {
+                fn f(g: GroupSpec, it: []const bool) bool {
+                    return switch (g) {
+                        .column => |c| text_columns.columnIsText(it, c),
+                        .strftime, .substr => true,
+                        .round => false,
+                    };
+                }
+            }.f;
+            k.text = if (k.col_idx >= out_len) groupText(group_specs[k.col_idx - out_len], is_text) else switch (col_kinds.items[k.col_idx]) {
+                .regular => |c| text_columns.columnIsText(is_text, c),
+                .group_key => |gi| groupText(group_specs[gi], is_text),
+                .aggregate => |ai| agg_specs.items[ai].func_type == .min_text or agg_specs.items[ai].func_type == .max_text,
+                else => false,
+            };
         }
     }
 
@@ -12053,6 +12067,111 @@ test "one-thread GROUP BY and aggregates unescape quoted keys and filters" {
         const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = 1 });
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "ORDER BY a text column compares strings even where values parse as numbers" {
+    // DuckDB types a column from its first 20,480 rows: one with leading
+    // zeros (z) or a word (m) there is text, and sorts as strings, so
+    // "1000" < "14" < "7". csvql compared any two values that parse as
+    // numbers by value. Three sizes for the sequential, mmap and parallel
+    // engines; single-key, top-N, multi-key and GROUP BY ordering.
+    const allocator = std.testing.allocator;
+    const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
+        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
+        .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
+    };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const zs = try aa.alloc([]const u8, size.rows);
+        const ms = try aa.alloc([]const u8, size.rows);
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,z,m,pad\n");
+            for (0..size.rows) |i| {
+                zs[i] = if (i % 4 == 0) try std.fmt.allocPrint(aa, "{d:0>6}", .{i}) else try std.fmt.allocPrint(aa, "{d}", .{i * 7});
+                ms[i] = if (i % 50 == 0) "n/a" else try std.fmt.allocPrint(aa, "{d}", .{i % 200});
+                try w.print("{d},{s},{s},padding-to-make-the-file-large\n", .{ i, zs[i], ms[i] });
+            }
+            try w.flush();
+        }
+        const file_size = (try tmp.dir.statFile("input.csv")).size;
+        try std.testing.expect(file_size >= size.min and file_size < size.max);
+
+        const byText = struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt;
+        const z_sorted = try aa.dupe([]const u8, zs);
+        std.mem.sort([]const u8, z_sorted, {}, byText);
+        const m_sorted = try aa.dupe([]const u8, ms);
+        std.mem.sort([]const u8, m_sorted, {}, byText);
+
+        var z_first: std.ArrayList(u8) = .empty;
+        try z_first.appendSlice(aa, "z\n");
+        for (z_sorted[0..5]) |v| try z_first.print(aa, "{s}\n", .{v});
+        var z_last: std.ArrayList(u8) = .empty;
+        try z_last.appendSlice(aa, "z\n");
+        for (0..5) |k| try z_last.print(aa, "{s}\n", .{z_sorted[z_sorted.len - 1 - k]});
+        // Every z value has a number's shape, so a full sort that keys
+        // numbers into fixed-size entries would take z without falling back.
+        var z_all_desc: std.ArrayList(u8) = .empty;
+        try z_all_desc.appendSlice(aa, "z\n");
+        for (0..z_sorted.len) |k| try z_all_desc.print(aa, "{s}\n", .{z_sorted[z_sorted.len - 1 - k]});
+        var m_all: std.ArrayList(u8) = .empty;
+        try m_all.appendSlice(aa, "m\n");
+        for (m_sorted) |v| try m_all.print(aa, "{s}\n", .{v});
+        // Groups of m in string order, with their counts.
+        var m_groups: std.ArrayList(u8) = .empty;
+        try m_groups.appendSlice(aa, "m,COUNT(*)\n");
+        var g: usize = 0;
+        while (g < m_sorted.len) {
+            var e = g;
+            while (e < m_sorted.len and std.mem.eql(u8, m_sorted[e], m_sorted[g])) e += 1;
+            try m_groups.print(aa, "{s},{d}\n", .{ m_sorted[g], e - g });
+            g = e;
+        }
+        // Multi-key: z is unique, so id never decides; z by string, DESC.
+        var zid: std.ArrayList(u8) = .empty;
+        try zid.appendSlice(aa, "z,id\n");
+        for (0..3) |k| {
+            const v = z_sorted[z_sorted.len - 1 - k];
+            const id = for (zs, 0..) |x, i| {
+                if (std.mem.eql(u8, x, v)) break i;
+            } else unreachable;
+            try zid.print(aa, "{s},{d}\n", .{ v, id });
+        }
+        const minmax = try std.fmt.allocPrint(aa, "MIN(z),MAX(z)\n{s},{s}\n", .{ z_sorted[0], z_sorted[z_sorted.len - 1] });
+
+        const cases = [_][2][]const u8{
+            .{ "SELECT z FROM '{s}' ORDER BY z LIMIT 5", z_first.items },
+            .{ "SELECT z FROM '{s}' ORDER BY z DESC LIMIT 5", z_last.items },
+            .{ "SELECT z FROM '{s}' ORDER BY z DESC", z_all_desc.items },
+            .{ "SELECT m FROM '{s}' ORDER BY m", m_all.items },
+            .{ "SELECT m, COUNT(*) FROM '{s}' GROUP BY m ORDER BY m", m_groups.items },
+            .{ "SELECT z, id FROM '{s}' ORDER BY z DESC, id LIMIT 3", zid.items },
+            .{ "SELECT MIN(z), MAX(z) FROM '{s}'", minmax },
+        };
+        for (cases) |c| {
+            for ([_]usize{ 1, 4 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+                defer allocator.free(got);
+                std.testing.expectEqualStrings(c[1], got) catch |e| {
+                    std.debug.print("rows={d} threads={d} sql={s}\n", .{ size.rows, threads, c[0] });
+                    return e;
+                };
+            }
+        }
     }
 }
 

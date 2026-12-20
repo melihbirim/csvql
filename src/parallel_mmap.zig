@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
+const text_columns = @import("text_columns.zig");
 const simd = @import("simd.zig");
 const fast_sort = @import("fast_sort.zig");
 const options_mod = @import("options.zig");
@@ -67,6 +68,8 @@ const SortWorkerContext = struct {
     lower_header: []const []const u8,
     where_column_idx: ?usize,
     order_by_col_idx: usize, // column index in the raw CSV (not output)
+    /// The ORDER BY column is text: every key is NaN, which sorts as a string.
+    order_text: bool = false,
     result: std.ArrayList(SortLine),
     /// Where a sort key with a `""` pair is unescaped. It must outlive the
     /// worker; null only on the multi-key entry sort, which keeps no keys.
@@ -255,6 +258,9 @@ pub fn executeParallelMapped(
 
             const order_by_raw_idx = try resolveOrderRawIdx(allocator, order_by.column, output_indices.items, output_header.items, lower_header) orelse
                 return error.OrderByColumnNotFound;
+            // A text column (DuckDB's type, text_columns) sorts as strings
+            // even where its values parse as numbers.
+            const order_text = text_columns.isText(allocator, data, data_start, opts.delimiter, order_by_raw_idx);
 
             var threads = try allocator.alloc(std.Thread, num_threads);
             defer allocator.free(threads);
@@ -280,7 +286,7 @@ pub fn executeParallelMapped(
             // case of the multi-column sort: radix-sorted runs, merged straight
             // into the output). A value they cannot hold stops every worker, and
             // the scan runs again with SortLine entries below.
-            if (query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256) { // the merge takes up to 256 runs
+            if (!order_text and query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256) { // the merge takes up to 256 runs
                 const cols = [_]usize{order_by_raw_idx};
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices.items, opts.delimiter);
@@ -305,6 +311,7 @@ pub fn executeParallelMapped(
                         .lower_header = lower_header,
                         .where_column_idx = where_column_idx,
                         .order_by_col_idx = order_by_raw_idx,
+                        .order_text = order_text,
                         .result = std.ArrayList(SortLine){},
                         .allocator = allocator,
                         .key_allocator = key_arenas[i].allocator(),
@@ -969,6 +976,15 @@ fn executeMultiKeySort(
         cols[i] = try resolveOrderRawIdx(allocator, sk.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
         desc[i] = sk.order == .desc;
     }
+    // The entries hold each key as a number. A text column (DuckDB's type,
+    // text_columns) sorts as strings even where its values parse as numbers
+    // (zip codes, `1_000`), so it goes to the sequential engine, where any
+    // key that is not a plain number went already.
+    {
+        const is_text = try text_columns.sample(allocator, data, chunks[0].start, opts.delimiter);
+        defer allocator.free(is_text);
+        for (cols[0..num_keys]) |c| if (text_columns.columnIsText(is_text, c)) return error.MultiKeyFallback;
+    }
 
     // A payload pays off when every row is written: LIMIT writes few.
     const payload_words = if (chunks.len > 0 and query.limit < 0)
@@ -1466,7 +1482,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             // ctx.result and must outlive this iteration (issue #107).
             const raw_sort_key = if (order_col < field_count) fields[order_col] else "";
             const sort_key = simd.unescapeQuotedField(ctx.key_allocator.?, line, raw_sort_key);
-            const numeric_key = simd.parseFloatFast(sort_key) catch std.math.nan(f64);
+            const numeric_key = if (ctx.order_text) std.math.nan(f64) else simd.parseFloatFast(sort_key) catch std.math.nan(f64);
             if (ctx.topk) |*heap| {
                 // Same comparator the global heap_topk strategy uses, so
                 // pushing the limit down selects the same rows it would.

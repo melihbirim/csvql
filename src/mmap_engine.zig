@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
+const text_columns = @import("text_columns.zig");
 const fast_sort = @import("fast_sort.zig");
 const options_mod = @import("options.zig");
 const arena_buffer = @import("arena_buffer.zig");
@@ -43,11 +44,14 @@ fn appendSortEntry(
     output_row: []const []const u8,
     output_header: []const []const u8,
     sort_val: []const u8,
+    /// The key column is text (engine's sampleTextColumns): NaN, which
+    /// sorts every key as a string.
+    text: bool,
 ) !void {
     const sort_key_start = a.pos;
     _ = try a.append(sort_val);
     const sort_key_end = a.pos;
-    const numeric_key = simd.parseFloatFast(a.data[sort_key_start..sort_key_end]) catch std.math.nan(f64);
+    const numeric_key = if (text) std.math.nan(f64) else simd.parseFloatFast(a.data[sort_key_start..sort_key_end]) catch std.math.nan(f64);
 
     const line_buf_start = a.pos;
     switch (format) {
@@ -211,6 +215,8 @@ pub fn executeMapped(
     // Set when the ORDER BY column isn't projected — sourced from the raw
     // source row instead of the output row (#117).
     var order_by_raw_idx: ?usize = null;
+    // The key column is text: sort its values as strings, as DuckDB does.
+    var sort_text = false;
     defer {
         if (sort_entries) |*entries| entries.deinit(allocator);
         if (arena) |*a| a.deinit();
@@ -262,6 +268,8 @@ pub fn executeMapped(
         if (order_by_col_idx == null and order_by_raw_idx == null) {
             return error.OrderByColumnNotFound;
         }
+        const raw = if (order_by_col_idx) |oi| output_indices.items[oi] else order_by_raw_idx.?;
+        sort_text = text_columns.isText(allocator, data, hinfo.data_start, opts.delimiter, raw);
     }
 
     // DISTINCT dedup state
@@ -425,7 +433,7 @@ pub fn executeMapped(
                     const ri = order_by_raw_idx.?;
                     break :blk if (ri < fields.len) fields[ri] else "";
                 };
-                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output_header.items, sort_val);
+                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output_header.items, sort_val, sort_text);
                 rows_written += 1;
             } else {
                 if (query.limit == 0) break; // stop before the first write (#111)
@@ -574,10 +582,10 @@ test "appendSortEntry offsets survive arena realloc from a later row" {
     const header = &[_][]const u8{ "id", "val" };
 
     var row1 = [_][]const u8{ "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
-    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row1, header, row1[1]);
+    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row1, header, row1[1], false);
 
     var row2 = [_][]const u8{ "2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
-    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row2, header, row2[1]);
+    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row2, header, row2[1], false);
 
     // Materialize only after all rows are appended, per the documented
     // ArenaBuffer offset pattern.
