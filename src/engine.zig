@@ -1274,6 +1274,8 @@ const ScalarWorkerCtx = struct {
     delimiter: u8,
     output_buf: std.ArrayList(u8),
     allocator: Allocator,
+    /// See GbWorkerCtx.mapped.
+    mapped: ?[]const u8 = null,
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
@@ -1370,21 +1372,29 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
 
     var file_pos: usize = ctx.chunk_start;
     while (file_pos < ctx.chunk_end) {
-        const to_read = @min(IO_BUF, ctx.chunk_end - file_pos);
-        const n = try file.pread(io_buf[0..to_read], @intCast(file_pos));
-        if (n == 0) break;
-        file_pos += n;
+        var work: []const u8 = undefined;
+        if (ctx.mapped) |m| {
+            // The whole chunk at once, in place; only a record cut off at
+            // the chunk end goes to the seam buffer below.
+            work = m[file_pos..ctx.chunk_end];
+            file_pos = ctx.chunk_end;
+        } else {
+            const to_read = @min(IO_BUF, ctx.chunk_end - file_pos);
+            const n = try file.pread(io_buf[0..to_read], @intCast(file_pos));
+            if (n == 0) break;
+            file_pos += n;
+            work = io_buf[0..n];
+        }
 
         // Same seam-continuation fix as #139 (engine.zig scalarAggWorkerScan):
         // build the combined seam+fresh buffer before searching for the
         // record end, not after, so findRecordEnd's clean-quote-state
         // assumption holds when a record's opening quote was in the
         // previous read.
-        var work: []const u8 = io_buf[0..n];
         if (seam_buf.items.len > 0) {
             combined_buf.clearRetainingCapacity();
             try combined_buf.appendSlice(ctx.allocator, seam_buf.items);
-            try combined_buf.appendSlice(ctx.allocator, io_buf[0..n]);
+            try combined_buf.appendSlice(ctx.allocator, work);
             seam_buf.clearRetainingCapacity();
             work = combined_buf.items;
         }
@@ -1579,6 +1589,7 @@ fn executeParallelScalar(
                 .delimiter = opts.delimiter,
                 .output_buf = std.ArrayList(u8){},
                 .allocator = allocator,
+                .mapped = if (builtin.os.tag == .linux) data else null,
             };
             threads[i] = try std.Thread.spawn(.{}, scalarWorkerThread, .{&worker_ctxs[i]});
         }
@@ -4721,6 +4732,7 @@ fn executeScalarAgg(
                 thread_ctxs[i] = .{
                     .file_path = query.file_path,
                     .preopened = preopened,
+                    .mapped = if (builtin.os.tag == .linux) data else null,
                     .chunk_start = plan.start(i),
                     .chunk_end = plan.end(i),
                     .lower_header = lower_header,
@@ -5066,6 +5078,10 @@ const GbWorkerCtx = struct {
     // file may already be unlinked, so every worker reuses this one shared
     // fd (safe — pread() is positionless) rather than reopening by path.
     preopened: ?std.fs.File = null,
+    /// The file as mapped by the caller. When set, the worker reads its
+    /// chunk in place instead of copying it out with pread (Linux; on macOS
+    /// concurrent page faults on one mapping serialise, so pread stays).
+    mapped: ?[]const u8 = null,
     chunk_start: usize, // byte offset into the file where this worker's chunk begins
     chunk_end: usize, // byte offset where this worker's chunk ends (exclusive)
     lower_header: []const []const u8,
@@ -5094,6 +5110,9 @@ const GbWorkerCtx = struct {
     /// first means a low-cardinality DISTINCT never touches a lock.
     local_distinct: ?std.StringHashMap(void) = null,
     partial_map: std.StringHashMap(CompactAccum),
+    /// Recent groups of partial_map, so a query with few groups skips the
+    /// hash map on most rows (see gbProcessRecordCore).
+    group_cache: [group_cache_slots]GroupCacheSlot = [_]GroupCacheSlot{.{}} ** group_cache_slots,
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
@@ -5530,6 +5549,21 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: [
     }
 }
 
+const group_cache_slots = 32;
+
+const GroupCacheSlot = struct {
+    key: []const u8 = "",
+    accum: ?*CompactAccum = null,
+};
+
+/// Slot for a key: its length and its first and last bytes, which is cheap
+/// and spreads the few distinct values of a low-cardinality column.
+inline fn groupCacheSlot(key: []const u8) usize {
+    if (key.len == 0) return 0;
+    const h = key.len *% 0x9E37 ^ (@as(usize, key[0]) << 5) ^ (@as(usize, key[key.len - 1]) *% 0x2F);
+    return h % group_cache_slots;
+}
+
 fn gbProcessRecordCore(
     ctx: *GbWorkerCtx,
     aa: Allocator,
@@ -5568,9 +5602,11 @@ fn gbProcessRecordCore(
         }
     }
 
-    // Build NUL-separated group key
+    // Build NUL-separated group key. A single plain column is the key as it
+    // stands: no copy.
+    const single_col: ?usize = if (ctx.group_specs.len == 1 and ctx.group_specs[0] == .column) ctx.group_specs[0].column else null;
     key_buf.clearRetainingCapacity();
-    for (ctx.group_specs, 0..) |spec, i| {
+    if (single_col == null) for (ctx.group_specs, 0..) |spec, i| {
         if (i > 0) try key_buf.append(aa, 0);
         var date_buf: [64]u8 = undefined;
         const val: []const u8 = switch (spec) {
@@ -5589,7 +5625,8 @@ fn gbProcessRecordCore(
                 "",
         };
         try key_buf.appendSlice(aa, val);
-    }
+    };
+    const key: []const u8 = if (single_col) |c| (if (c < record.len) record[c] else "") else key_buf.items;
 
     // No aggregates: the key is the whole result, so there is nothing to
     // accumulate and no per-group CompactAccum to allocate.
@@ -5598,14 +5635,14 @@ fn gbProcessRecordCore(
         // is worth a lock; below that the whole DISTINCT stays contention-free.
         if (ctx.local_distinct) |*local| {
             if (local.count() < shared_groups_threshold) {
-                const gop = try local.getOrPut(key_buf.items);
+                const gop = try local.getOrPut(key);
                 if (!gop.found_existing) {
-                    gop.key_ptr.* = try aa.dupe(u8, key_buf.items);
+                    gop.key_ptr.* = try aa.dupe(u8, key);
                 }
                 return;
             }
         }
-        try set.add(key_buf.items);
+        try set.add(key);
         return;
     }
 
@@ -5616,13 +5653,13 @@ fn gbProcessRecordCore(
         if (!ctx.spilled_to_shared and ctx.partial_map.count() >= shared_groups_threshold)
             ctx.spilled_to_shared = true;
         if (ctx.spilled_to_shared) {
-            const sh = sg.shardFor(key_buf.items);
+            const sh = sg.shardFor(key);
             sh.mutex.lock();
             defer sh.mutex.unlock();
             const sa = sh.arena.allocator();
-            const sgop = try sh.map.getOrPut(key_buf.items);
+            const sgop = try sh.map.getOrPut(key);
             if (!sgop.found_existing) {
-                sgop.key_ptr.* = try sa.dupe(u8, key_buf.items);
+                sgop.key_ptr.* = try sa.dupe(u8, key);
                 sgop.value_ptr.* = try CompactAccum.init(sa, try gbKeyValues(ctx, sa, record), ctx.n_aggs, sh.opt_slots);
             }
             try gbApplyAggs(ctx, sa, sgop.value_ptr, record);
@@ -5630,9 +5667,14 @@ fn gbProcessRecordCore(
         }
     }
 
-    const gop = try ctx.partial_map.getOrPut(key_buf.items);
+    const slot = &ctx.group_cache[groupCacheSlot(key)];
+    if (slot.accum) |acc| if (std.mem.eql(u8, slot.key, key)) return gbApplyAggs(ctx, aa, acc, record);
+
+    const gop = try ctx.partial_map.getOrPut(key);
     if (!gop.found_existing) {
-        gop.key_ptr.* = try aa.dupe(u8, key_buf.items);
+        // The insert may have moved every value: forget them all.
+        ctx.group_cache = [_]GroupCacheSlot{.{}} ** group_cache_slots;
+        gop.key_ptr.* = try aa.dupe(u8, key);
         var key_vals = try aa.alloc([]const u8, ctx.group_specs.len);
         for (ctx.group_specs, 0..) |spec, gi| {
             var date_buf_kv: [64]u8 = undefined;
@@ -5655,6 +5697,7 @@ fn gbProcessRecordCore(
         }
         gop.value_ptr.* = try CompactAccum.init(aa, key_vals, ctx.n_aggs, ctx.opt_slots);
     }
+    slot.* = .{ .key = gop.key_ptr.*, .accum = gop.value_ptr };
     try gbApplyAggs(ctx, aa, gop.value_ptr, record);
 }
 
@@ -5705,21 +5748,29 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
 
     var file_pos: usize = ctx.chunk_start;
     while (file_pos < ctx.chunk_end) {
-        const to_read = @min(IO_BUF, ctx.chunk_end - file_pos);
-        const n = try file.pread(io_buf[0..to_read], @intCast(file_pos));
-        if (n == 0) break;
-        file_pos += n;
+        var work: []const u8 = undefined;
+        if (ctx.mapped) |m| {
+            // The whole chunk at once, in place; only a record cut off at
+            // the chunk end goes to the seam buffer below.
+            work = m[file_pos..ctx.chunk_end];
+            file_pos = ctx.chunk_end;
+        } else {
+            const to_read = @min(IO_BUF, ctx.chunk_end - file_pos);
+            const n = try file.pread(io_buf[0..to_read], @intCast(file_pos));
+            if (n == 0) break;
+            file_pos += n;
+            work = io_buf[0..n];
+        }
 
         // Same seam-continuation fix as #139 (engine.zig scalarAggWorkerScan):
         // build the combined seam+fresh buffer before searching for the
         // record end, not after, so findRecordEnd's clean-quote-state
         // assumption holds when a record's opening quote was in the
         // previous read.
-        var work: []const u8 = io_buf[0..n];
         if (seam_buf.items.len > 0) {
             combined_buf.clearRetainingCapacity();
             try combined_buf.appendSlice(aa, seam_buf.items);
-            try combined_buf.appendSlice(aa, io_buf[0..n]);
+            try combined_buf.appendSlice(aa, work);
             seam_buf.clearRetainingCapacity();
             work = combined_buf.items;
         }
@@ -5745,9 +5796,25 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
                 };
                 var line: []const u8 = work[scan..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                const row_start = scan;
                 scan = nl + 1;
                 if (line.len == 0) continue;
-                try gbProcessRecord(ctx, aa, &splitter, &key_buf, line, &unescape_arena);
+                if (fused.comma_count == comma_positions.len) {
+                    try gbProcessRecord(ctx, aa, &splitter, &key_buf, line, &unescape_arena);
+                    continue;
+                }
+                // The scan's delimiters hold for quoted fields too: unwrap
+                // them (fieldsFromPositions gives what splitter.split gives),
+                // then unescape as gbProcessRecord does, instead of splitting
+                // the record a second time.
+                const record = simd.fieldsFromPositions(line, row_start, comma_positions[0..fused.comma_count], &field_stk);
+                _ = unescape_arena.reset(.retain_capacity);
+                for (record) |*f| {
+                    if (simd.hasDoubledQuote(f.*)) {
+                        f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
+                    }
+                }
+                try gbProcessRecordCore(ctx, aa, &key_buf, record);
                 continue;
             }
 
@@ -5877,6 +5944,8 @@ const ScalarAggWorkerCtx = struct {
     file_path: []const u8,
     // See GbWorkerCtx.preopened (#177).
     preopened: ?std.fs.File = null,
+    /// See GbWorkerCtx.mapped.
+    mapped: ?[]const u8 = null,
     chunk_start: usize,
     chunk_end: usize,
     lower_header: []const []const u8,
@@ -5928,10 +5997,19 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
 
     var file_pos: usize = ctx.chunk_start;
     while (file_pos < ctx.chunk_end) {
-        const to_read = @min(IO_BUF, ctx.chunk_end - file_pos);
-        const n = try file.pread(io_buf[0..to_read], @intCast(file_pos));
-        if (n == 0) break;
-        file_pos += n;
+        var work: []const u8 = undefined;
+        if (ctx.mapped) |m| {
+            // The whole chunk at once, in place; only a record cut off at
+            // the chunk end goes to the seam buffer below.
+            work = m[file_pos..ctx.chunk_end];
+            file_pos = ctx.chunk_end;
+        } else {
+            const to_read = @min(IO_BUF, ctx.chunk_end - file_pos);
+            const n = try file.pread(io_buf[0..to_read], @intCast(file_pos));
+            if (n == 0) break;
+            file_pos += n;
+            work = io_buf[0..n];
+        }
 
         // If a record was left incomplete at the end of the previous read
         // (no closing newline found yet), its quote state (open or not)
@@ -5940,11 +6018,10 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
         // would let an embedded delimiter inside a still-open quoted field
         // (opened before this buffer) get misread as a real one. Search the
         // combined bytes from position 0 instead so that assumption holds.
-        var work: []const u8 = io_buf[0..n];
         if (seam_buf.items.len > 0) {
             combined_buf.clearRetainingCapacity();
             try combined_buf.appendSlice(aa, seam_buf.items);
-            try combined_buf.appendSlice(aa, io_buf[0..n]);
+            try combined_buf.appendSlice(aa, work);
             seam_buf.clearRetainingCapacity();
             work = combined_buf.items;
         }
@@ -6874,6 +6951,7 @@ fn executeGroupBy(
                 thread_ctxs[i] = .{
                     .file_path = query.file_path,
                     .preopened = preopened,
+                    .mapped = if (builtin.os.tag == .linux) data else null,
                     .chunk_start = plan.start(i),
                     .chunk_end = plan.end(i),
                     .lower_header = lower_header,
@@ -11783,6 +11861,42 @@ fn runLargeQueryForTest(allocator: Allocator, tmp: *std.testing.TmpDir, sql_tmpl
     try execute(allocator, query, out_file, opts);
     try out_file.seekTo(0);
     return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
+test "GROUP BY group cache: same result as one thread with colliding keys and map growth" {
+    // Workers keep recent groups in a small cache (GbWorkerCtx.group_cache).
+    // Keys "k<n>" spread over the slots by length and last digit, many to a
+    // slot, so they collide, and about 3000 groups make each worker's map
+    // grow several times, which moves every value: a cached pointer must
+    // not outlive that. Over 10 MiB so the parallel workers run.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("k,v,pad\n");
+        var prng = std.Random.DefaultPrng.init(3);
+        const r = prng.random();
+        for (0..400_000) |i| {
+            // Few groups early, then new groups keep arriving.
+            const n_groups: usize = if (i < 50_000) 20 else 3000;
+            try w.print("k{d},{d},padding-to-make-the-file-large\n", .{ r.uintLessThan(usize, n_groups), i % 97 });
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
+    const sql = "SELECT k, COUNT(*), SUM(v), MAX(v) FROM '{s}' GROUP BY k ORDER BY k";
+    const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+    defer allocator.free(want);
+    for ([_]usize{ 2, 4 }) |threads| {
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 test "parallel paths split exactly when quoted fields hold newlines" {
