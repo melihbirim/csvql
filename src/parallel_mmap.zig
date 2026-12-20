@@ -36,7 +36,7 @@ const WorkerResult = struct {
 };
 
 const WorkerContext = struct {
-    data: []const u8, // mmap slice — used only when use_parallel_output=false (LIMIT/DISTINCT)
+    data: []const u8, // mmap slice: the LIMIT/DISTINCT path, and the parallel-output path on Linux
     file_path: []const u8, // used by pread path (use_parallel_output=true)
     chunk: WorkChunk,
     query: parser.Query,
@@ -1589,10 +1589,19 @@ fn processChunk(ctx: *WorkerContext) !void {
 
         var file_pos: usize = ctx.chunk.start;
         while (file_pos < ctx.chunk.end) {
-            const to_read = @min(IO_BUF, ctx.chunk.end - file_pos);
-            const n = try std.posix.pread(file.handle, io_buf[0..to_read], @intCast(file_pos));
-            if (n == 0) break;
-            file_pos += n;
+            // On Linux the chunk is read in place from the mapping: no copy
+            // (engine.zig GbWorkerCtx.mapped). pread stays for macOS.
+            var work: []const u8 = undefined;
+            if (builtin.os.tag == .linux) {
+                work = ctx.data[file_pos..ctx.chunk.end];
+                file_pos = ctx.chunk.end;
+            } else {
+                const to_read = @min(IO_BUF, ctx.chunk.end - file_pos);
+                const n = try std.posix.pread(file.handle, io_buf[0..to_read], @intCast(file_pos));
+                if (n == 0) break;
+                file_pos += n;
+                work = io_buf[0..n];
+            }
 
             // If a record was left incomplete at the end of the previous read
             // (no closing newline found yet), its quote state (open or not)
@@ -1603,11 +1612,10 @@ fn processChunk(ctx: *WorkerContext) !void {
             // class as #139, found in engine.zig's scalarAggWorkerScan and
             // fixed the same way there). Search the combined bytes from
             // position 0 instead so that assumption holds.
-            var work: []const u8 = io_buf[0..n];
             if (seam_buf.items.len > 0) {
                 combined_buf.clearRetainingCapacity();
                 try combined_buf.appendSlice(arena_alloc, seam_buf.items);
-                try combined_buf.appendSlice(arena_alloc, io_buf[0..n]);
+                try combined_buf.appendSlice(arena_alloc, work);
                 seam_buf.clearRetainingCapacity();
                 work = combined_buf.items;
             }
