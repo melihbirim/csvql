@@ -93,6 +93,11 @@ const SortWorkerContext = struct {
     /// ORDER BY ... LIMIT: keep only the best `multi_topk` rows, as a
     /// max-heap in `multi` (worst row first).
     multi_topk: ?usize = null,
+    /// Payload mode: each entry also carries `payload_words` words holding
+    /// the row's output record, pre-formatted (see formatInline), so the
+    /// output step writes it without going back to the file.
+    payload_words: usize = 0,
+    output_indices: []const usize = &.{},
     allocator: Allocator,
     delimiter: u8,
     strict: bool,
@@ -619,11 +624,23 @@ const output_prefetch_distance: usize = 16;
 const SortedRows = union(enum) {
     keys: []const fast_sort.SortKey,
     compact: struct { entries: []const fast_sort.CompactEntry, data: []const u8 },
+    /// Entries of `stride` words: the packed location at `loc_word`, then
+    /// `payload_words` payload words (fillPayload).
+    flat: Flat,
+
+    const Flat = struct {
+        words: []align(1) const u64,
+        stride: usize,
+        loc_word: usize,
+        payload_words: usize,
+        data: []const u8,
+    };
 
     fn len(self: SortedRows) usize {
         return switch (self) {
             .keys => |k| k.len,
             .compact => |c| c.entries.len,
+            .flat => |f| f.words.len / f.stride,
         };
     }
 
@@ -631,6 +648,11 @@ const SortedRows = union(enum) {
         return switch (self) {
             .keys => |k| .{ .keys = k[lo..hi] },
             .compact => |c| .{ .compact = .{ .entries = c.entries[lo..hi], .data = c.data } },
+            .flat => |f| blk: {
+                var g = f;
+                g.words = f.words[lo * f.stride .. hi * f.stride];
+                break :blk .{ .flat = g };
+            },
         };
     }
 
@@ -638,7 +660,21 @@ const SortedRows = union(enum) {
         return switch (self) {
             .keys => |k| k[i].line,
             .compact => |c| c.entries[i].line(c.data),
+            .flat => |f| (fast_sort.CompactEntry{ .key = 0, .loc = f.words[i * f.stride + f.loc_word] }).line(f.data),
         };
+    }
+
+    /// The row's pre-formatted output record, if its entry carries one.
+    fn inlineRecord(self: *const SortedRows, i: usize) ?[]const u8 {
+        switch (self.*) {
+            .flat => |*f| {
+                if (f.payload_words == 0) return null;
+                const bytes = std.mem.sliceAsBytes(f.words[i * f.stride + f.loc_word + 1 ..][0..f.payload_words]);
+                const n = bytes[bytes.len - 1];
+                return if (n == payload_none) null else bytes[0..n];
+            },
+            else => return null,
+        }
     }
 };
 
@@ -674,9 +710,15 @@ const OutputWorker = struct {
 
         const n = self.rows.len();
         for (0..n) |r| {
+            if (self.rows.inlineRecord(r)) |rec| {
+                try self.buf.ensureUnusedCapacity(self.allocator, rec.len + 1);
+                self.buf.appendSliceAssumeCapacity(rec);
+                self.buf.appendAssumeCapacity('\n');
+                continue;
+            }
             // Rows sit in sort order, so each is a random read into the file.
             // Ask for a row a few ahead now, so it is in cache when its turn comes.
-            if (r + output_prefetch_distance < n) {
+            if (r + output_prefetch_distance < n and self.rows.inlineRecord(r + output_prefetch_distance) == null) {
                 const ahead = self.rows.line(r + output_prefetch_distance);
                 if (ahead.len > 0) {
                     @prefetch(ahead.ptr, .{ .locality = 0 });
@@ -697,6 +739,97 @@ const OutputWorker = struct {
         }
     }
 };
+
+/// Rows per merge part in writeMergedParallel: big enough that a part's
+/// set-up is small next to its rows, small enough that every thread's part
+/// buffer stays a few MB.
+const merge_part_rows = 256 * 1024;
+
+/// Merges sorted MultiKeyEntry runs and writes them as CSV. The merge is
+/// cut into parts; each thread merges one part into its own buffer and
+/// formats it, and the formatted parts are written in order. Only one part
+/// per thread is held at a time, not the whole merged output.
+fn writeMergedParallel(
+    comptime E: type,
+    allocator: Allocator,
+    runs: []const []const E,
+    total: usize,
+    data: []const u8,
+    output_indices: []const usize,
+    num_threads: usize,
+    delimiter: u8,
+    output_file: std.fs.File,
+) !void {
+    const parts = @max(num_threads, total / merge_part_rows);
+    const plan = try fast_sort.planMergeMulti(E, allocator, runs, parts);
+    defer plan.deinit(allocator);
+
+    const Worker = struct {
+        out: OutputWorker,
+        entries: std.ArrayListUnmanaged(E) = .{},
+        runs: []const []const E,
+        plan: fast_sort.MergePlan,
+        part: usize = 0,
+        data: []const u8,
+
+        fn run(self: *@This()) void {
+            self.mergeAndFormat() catch |e| {
+                self.out.err = e;
+            };
+        }
+
+        fn mergeAndFormat(self: *@This()) !void {
+            const n = self.plan.partLen(self.part);
+            try self.entries.resize(self.out.allocator, n);
+            fast_sort.mergePartMulti(E, self.runs, self.plan, self.part, self.entries.items);
+            const K = @typeInfo(@FieldType(E, "keys")).array.len;
+            const W = @typeInfo(@FieldType(E, "payload")).array.len;
+            self.out.rows = .{ .flat = .{
+                .words = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(self.entries.items)),
+                .stride = K + 1 + W,
+                .loc_word = K,
+                .payload_words = W,
+                .data = self.data,
+            } };
+            try self.out.format();
+        }
+    };
+
+    const workers = try allocator.alloc(Worker, num_threads);
+    defer allocator.free(workers);
+    for (workers) |*w| w.* = .{
+        .out = .{ .rows = .{ .keys = &.{} }, .output_indices = output_indices, .delimiter = delimiter, .allocator = allocator },
+        .runs = runs,
+        .plan = plan,
+        .data = data,
+    };
+    defer for (workers) |*w| {
+        w.out.buf.deinit(allocator);
+        w.entries.deinit(allocator);
+    };
+    const threads = try allocator.alloc(std.Thread, num_threads);
+    defer allocator.free(threads);
+
+    var first: usize = 0;
+    while (first < plan.parts) : (first += num_threads) {
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |t| t.join();
+        for (workers, 0..) |*w, i| {
+            if (first + i >= plan.parts) break;
+            w.part = first + i;
+            w.out.buf.clearRetainingCapacity();
+            threads[i] = try std.Thread.spawn(.{}, Worker.run, .{w});
+            spawned += 1;
+        }
+        for (threads[0..spawned]) |t| t.join();
+        const done = spawned;
+        spawned = 0;
+        for (workers[0..done]) |*w| {
+            if (w.out.err) |e| return e;
+            try output_file.writeAll(w.out.buf.items);
+        }
+    }
+}
 
 /// Writes sorted rows as CSV, formatting each batch on `num_threads` threads
 /// and writing the per-thread buffers in order, so the output is the same
@@ -799,14 +932,23 @@ fn executeMultiKeySort(
         desc[i] = sk.order == .desc;
     }
 
+    // A payload pays off when every row is written: LIMIT writes few.
+    const payload_words = if (chunks.len > 0 and query.limit < 0)
+        try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter)
+    else
+        0;
     switch (num_keys) {
-        inline 2...max_multi_keys => |K| return multiKeySortK(K, allocator, query, data, chunks, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]),
+        inline 2...max_multi_keys => |K| switch (payload_words) {
+            inline 0, 2, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]),
+            else => unreachable,
+        },
         else => unreachable,
     }
 }
 
 fn multiKeySortK(
     comptime K: usize,
+    comptime W: usize,
     allocator: Allocator,
     query: parser.Query,
     data: []const u8,
@@ -820,7 +962,7 @@ fn multiKeySortK(
     cols: []const usize,
     desc: []const bool,
 ) !void {
-    const Entry = fast_sort.MultiKeyEntry(K);
+    const Entry = fast_sort.MultiKeyEntry(K, W);
     const num_threads = chunks.len;
     var failed = std.atomic.Value(bool).init(false);
 
@@ -846,6 +988,8 @@ fn multiKeySortK(
             .compact_failed = &failed,
             .multi_cols = cols,
             .multi_desc = desc,
+            .payload_words = W,
+            .output_indices = output_indices,
             .multi_topk = if (query.limit >= 0)
                 @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit))
             else
@@ -864,15 +1008,22 @@ fn multiKeySortK(
     if (failed.load(.monotonic)) return error.MultiKeyFallback;
 
     var total: usize = 0;
-    for (contexts) |c| total += c.multi.items.len / (K + 1);
+    for (contexts) |c| total += c.multi.items.len / (K + 1 + W);
+
+    const runs = try allocator.alloc([]const Entry, num_threads);
+    defer allocator.free(runs);
+    for (contexts, 0..) |c, i| runs[i] = multiEntries(Entry, c.multi.items);
+
+    if (query.limit < 0 and query.offset == 0) {
+        // Full sort: merge part by part straight into the output, so the
+        // whole merged copy of the entries is never built.
+        try writer.flush(); // the header goes out before any row
+        return writeMergedParallel(Entry, allocator, runs, total, data, output_indices, num_threads, opts.delimiter, output_file);
+    }
+
     const merged = try allocator.alloc(Entry, total);
     defer allocator.free(merged);
-    {
-        const runs = try allocator.alloc([]const Entry, num_threads);
-        defer allocator.free(runs);
-        for (contexts, 0..) |c, i| runs[i] = multiEntries(K, c.multi.items);
-        try fast_sort.mergeSortedRunsMulti(K, allocator, runs, merged, num_threads);
-    }
+    try fast_sort.mergeSortedRunsMulti(Entry, allocator, runs, merged, num_threads);
     for (contexts) |*c| {
         c.multi.deinit(allocator);
         c.multi = .{};
@@ -881,19 +1032,15 @@ fn multiKeySortK(
     const start: usize = @min(total, @as(usize, @intCast(query.offset)));
     const end: usize = if (query.limit >= 0) @min(total, start + @as(usize, @intCast(query.limit))) else total;
 
-    // The output step reads only each row's location. Rewrite the window as
-    // 16-byte CompactEntry values in place: entry j moves to a lower or the
-    // same address, after entry j itself has been read.
-    const count = end - start;
-    const bytes = std.mem.sliceAsBytes(merged);
-    const rows: []fast_sort.CompactEntry = @alignCast(std.mem.bytesAsSlice(fast_sort.CompactEntry, bytes[0 .. count * @sizeOf(fast_sort.CompactEntry)]));
-    for (0..count) |j| {
-        const loc = merged[start + j].loc;
-        rows[j] = .{ .key = 0, .loc = loc };
-    }
-
     try writer.flush(); // the header goes out before any row
-    try writeSortedParallel(allocator, .{ .compact = .{ .entries = rows, .data = data } }, output_indices, num_threads, opts.delimiter, output_file);
+    const rows: SortedRows = .{ .flat = .{
+        .words = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(merged[start..end])),
+        .stride = K + 1 + W,
+        .loc_word = K,
+        .payload_words = W,
+        .data = data,
+    } };
+    try writeSortedParallel(allocator, rows, output_indices, num_threads, opts.delimiter, output_file);
 }
 
 fn sortWorkerThread(ctx: *SortWorkerContext) void {
@@ -910,9 +1057,12 @@ fn sortWorkerThread(ctx: *SortWorkerContext) void {
     }
     if (ctx.multi_cols.len > 0 and !ctx.compact_failed.load(.monotonic)) {
         switch (ctx.multi_cols.len) {
-            inline 2...max_multi_keys => |K| {
-                const E = fast_sort.MultiKeyEntry(K);
-                std.sort.pdq(E, multiEntries(K, ctx.multi.items), {}, E.lessThanThenLoc);
+            inline 2...max_multi_keys => |K| switch (ctx.payload_words) {
+                inline 0, 2, 4 => |W| {
+                    const E = fast_sort.MultiKeyEntry(K, W);
+                    std.sort.pdq(E, multiEntries(E, ctx.multi.items), {}, E.lessThanThenLoc);
+                },
+                else => unreachable,
             },
             else => unreachable,
         }
@@ -966,8 +1116,81 @@ fn multiSwap(flat: []u64, a: usize, b: usize, s: usize) void {
 /// on the sequential engine.
 const max_multi_keys = 4;
 
-fn multiEntries(comptime K: usize, flat: []u64) []fast_sort.MultiKeyEntry(K) {
-    return @alignCast(std.mem.bytesAsSlice(fast_sort.MultiKeyEntry(K), std.mem.sliceAsBytes(flat)));
+fn multiEntries(comptime E: type, flat: []u64) []E {
+    return @alignCast(std.mem.bytesAsSlice(E, std.mem.sliceAsBytes(flat)));
+}
+
+/// Most payload words an entry carries.
+const max_payload_words = 4;
+
+/// The output record of a row, as appendCsvRecord would write it without
+/// its newline, into `out` when it fits and no field needs quoting.
+/// Returns its length, or null. `fields` are the row's fields as the
+/// splitter returns them: a quoted field without its quotes, and with any
+/// "" pair still doubled, so such a field holds a quote and is refused.
+fn formatInline(out: []u8, fields: []const []const u8, output_indices: []const usize, delimiter: u8) ?usize {
+    var n: usize = 0;
+    for (output_indices, 0..) |idx, j| {
+        const f = if (idx < fields.len) fields[idx] else "";
+        if (j > 0) {
+            if (n >= out.len) return null;
+            out[n] = delimiter;
+            n += 1;
+        }
+        if (f.len > out.len - n) return null;
+        if (std.mem.indexOfAny(u8, f, ",\"\r\n") != null) return null;
+        @memcpy(out[n..][0..f.len], f);
+        n += f.len;
+    }
+    return n;
+}
+
+/// Payload words: the record bytes, and in the last byte their length, or
+/// payload_none when the output step must format the row from the file.
+fn fillPayload(words: []u64, fields: []const []const u8, output_indices: []const usize, delimiter: u8) void {
+    const bytes = std.mem.sliceAsBytes(words);
+    const len = formatInline(bytes[0 .. bytes.len - 1], fields, output_indices, delimiter);
+    bytes[bytes.len - 1] = if (len) |l| @intCast(l) else payload_none;
+}
+
+const payload_none: u8 = 0xFF;
+
+/// Payload words for a query: the fewest (2 or 4) that hold nearly every
+/// sampled row's output record, or 0 when the output is too wide or needs
+/// quoting too often, so carrying it would only slow the sort. Rows are
+/// sampled at evenly spaced points of the file, not only at its start,
+/// where values such as row ids are shorter than further on.
+fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !usize {
+    var splitter = simd.FieldSplitter.init(allocator);
+    defer splitter.deinit();
+    var buf: [max_payload_words * 8]u8 = undefined;
+    var rows: usize = 0;
+    var fit = [_]usize{ 0, 0 }; // within 2 words, within 4 words
+    const points = 16;
+    for (0..points) |p| {
+        var pos = start + (end - start) / points * p;
+        // Start at a record boundary, except at the very start.
+        if (p > 0) pos = (csv.findRecordEnd(data, pos, delimiter) orelse end) + 1;
+        var taken: usize = 0;
+        while (pos < end and taken < 256) {
+            const rec_end = csv.findRecordEnd(data, pos, delimiter) orelse end;
+            var line = data[pos..@min(rec_end, end)];
+            pos = rec_end + 1;
+            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+            if (line.len == 0) continue;
+            taken += 1;
+            const fields = try splitter.split(line, delimiter);
+            if (formatInline(buf[0 .. 4 * 8 - 1], fields, output_indices, delimiter)) |n| {
+                if (n <= 2 * 8 - 1) fit[0] += 1;
+                fit[1] += 1;
+            }
+        }
+        rows += taken;
+    }
+    if (rows == 0) return 0;
+    if (fit[0] * 100 >= rows * 95) return 2;
+    if (fit[1] * 100 >= rows * 95) return 4;
+    return 0;
 }
 
 /// ORDER BY worker: collects {sort_key, raw_line} with zero per-row allocations
@@ -1125,8 +1348,8 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                     ctx.compact_failed.store(true, .monotonic);
                     return;
                 }
-                const stride = ctx.multi_cols.len + 1;
-                var row: [max_multi_keys + 1]u64 = undefined;
+                const stride = ctx.multi_cols.len + 1 + ctx.payload_words;
+                var row: [max_multi_keys + 1 + max_payload_words]u64 = undefined;
                 var rejected = false;
                 for (ctx.multi_cols, ctx.multi_desc, 0..) |col, desc, ki| {
                     const raw = if (col < field_count) fields[col] else "";
@@ -1148,7 +1371,10 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                         }
                     };
                 }
-                row[stride - 1] = (@as(u64, offset) << 24) | @as(u64, line.len);
+                row[ctx.multi_cols.len] = (@as(u64, offset) << 24) | @as(u64, line.len);
+                if (!rejected and ctx.payload_words > 0) {
+                    fillPayload(row[ctx.multi_cols.len + 1 ..][0..ctx.payload_words], fields, ctx.output_indices, ctx.delimiter);
+                }
                 if (!rejected) {
                     if (ctx.multi_topk) |cap| {
                         try multiHeapOffer(ctx.allocator, &ctx.multi, row[0..stride], cap);
