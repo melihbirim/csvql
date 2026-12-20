@@ -387,6 +387,40 @@ fn expectSameParse(s: []const u8) !void {
     }
 }
 
+/// FieldSplitter strips a quoted field's outer quotes but leaves its escaped
+/// `""` pairs, so a caller that compares or keeps the values unescapes them
+/// here. Only a field that opened with a quote is touched: a quote in the
+/// middle of an unquoted field is literal. `fields` must be slices of `line`,
+/// as FieldSplitter returns them; unescaped values come from `alloc`.
+pub fn unescapeSplitFields(alloc: std.mem.Allocator, line: []const u8, fields: [][]const u8) void {
+    if (std.mem.indexOfScalar(u8, line, '"') == null) return;
+    const base = @intFromPtr(line.ptr);
+    for (fields) |*f| {
+        if (f.len < 2) continue;
+        const at = @intFromPtr(f.ptr);
+        if (at <= base or at > base + line.len) continue;
+        if (line[at - base - 1] != '"') continue;
+        if (!hasDoubledQuote(f.*)) continue;
+        f.* = unescapeQuotes(alloc, f.*) catch f.*;
+    }
+}
+
+test "unescapeSplitFields unescapes quoted fields only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var splitter = FieldSplitter.init(std.testing.allocator);
+    defer splitter.deinit();
+    const line = "\"say \"\"hi\"\"\",ab\"\"c,\"\"\"\"\"\",plain,\"\"";
+    const fields = try splitter.split(line, ',');
+    unescapeSplitFields(arena.allocator(), line, fields);
+    try std.testing.expectEqual(@as(usize, 5), fields.len);
+    try std.testing.expectEqualStrings("say \"hi\"", fields[0]);
+    try std.testing.expectEqualStrings("ab\"\"c", fields[1]);
+    try std.testing.expectEqualStrings("\"\"", fields[2]);
+    try std.testing.expectEqualStrings("plain", fields[3]);
+    try std.testing.expectEqualStrings("", fields[4]);
+}
+
 pub fn unescapeQuotes(alloc: std.mem.Allocator, field: []const u8) ![]const u8 {
     const out = try alloc.alloc(u8, field.len);
     var w: usize = 0;
