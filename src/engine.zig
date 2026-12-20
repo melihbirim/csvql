@@ -1810,6 +1810,104 @@ const JoinCollect = struct {
     gpa: Allocator,
     hidden: []const usize,
     rows: std.ArrayListUnmanaged([]const []const u8) = .empty,
+    /// ORDER BY with LIMIT and no DISTINCT: only the first OFFSET + LIMIT
+    /// rows in sort order are kept, not every joined row.
+    top: ?*JoinTopRows = null,
+};
+
+/// The best `cap` rows of a JOIN in ORDER BY order, as a heap whose root is
+/// the worst row kept. Rows equal on every key keep join order (`seq`), so
+/// the result is what the stable full sort would give. A row is compared
+/// in place (`view` points into the merged row) and copied only if it is
+/// kept; a row pushed out is freed.
+const JoinTopRows = struct {
+    cap: usize,
+    keys: []const ResolvedOrderKey,
+    /// Output columns then hidden keys of the row being offered.
+    view: [][]const u8,
+    seq: u64 = 0,
+    heap: std.ArrayListUnmanaged(Entry) = .empty,
+
+    const Entry = struct { row: [][]const u8, seq: u64, bytes: []u8 };
+
+    fn before(self: *const JoinTopRows, a: []const []const u8, a_seq: u64, b: []const []const u8, b_seq: u64) bool {
+        const ctx = RowSortCtx{ .keys = self.keys };
+        if (RowSortCtx.lessThan(ctx, a, b)) return true;
+        if (RowSortCtx.lessThan(ctx, b, a)) return false;
+        return a_seq < b_seq;
+    }
+
+    /// `a` sorts after `b`: it belongs nearer the root.
+    fn worse(self: *const JoinTopRows, a: Entry, b: Entry) bool {
+        return self.before(b.row, b.seq, a.row, a.seq);
+    }
+
+    fn offer(self: *JoinTopRows, gpa: Allocator) !void {
+        const seq = self.seq;
+        self.seq += 1;
+        if (self.cap == 0) return;
+        const items = self.heap.items;
+        if (items.len == self.cap and !self.before(self.view, seq, items[0].row, items[0].seq)) return;
+        var total: usize = 0;
+        for (self.view) |v| total += v.len;
+        const bytes = try gpa.alloc(u8, total);
+        errdefer gpa.free(bytes);
+        const row = try gpa.alloc([]const u8, self.view.len);
+        var at: usize = 0;
+        for (self.view, row) |v, *r| {
+            @memcpy(bytes[at..][0..v.len], v);
+            r.* = bytes[at..][0..v.len];
+            at += v.len;
+        }
+        const e = Entry{ .row = row, .seq = seq, .bytes = bytes };
+        if (items.len < self.cap) {
+            self.heap.append(gpa, e) catch |err| {
+                gpa.free(row);
+                return err;
+            };
+            var i = self.heap.items.len - 1;
+            while (i > 0) {
+                const p = (i - 1) / 2;
+                if (!self.worse(self.heap.items[i], self.heap.items[p])) break;
+                std.mem.swap(Entry, &self.heap.items[i], &self.heap.items[p]);
+                i = p;
+            }
+        } else {
+            freeEntry(gpa, items[0]);
+            items[0] = e;
+            var i: usize = 0;
+            while (true) {
+                var w = i;
+                const l = 2 * i + 1;
+                const r = l + 1;
+                if (l < items.len and self.worse(items[l], items[w])) w = l;
+                if (r < items.len and self.worse(items[r], items[w])) w = r;
+                if (w == i) break;
+                std.mem.swap(Entry, &items[i], &items[w]);
+                i = w;
+            }
+        }
+    }
+
+    fn freeEntry(gpa: Allocator, e: Entry) void {
+        gpa.free(e.row);
+        gpa.free(e.bytes);
+    }
+
+    /// The kept rows in sort order.
+    fn sorted(self: *JoinTopRows) []Entry {
+        std.mem.sort(Entry, self.heap.items, self, struct {
+            fn lt(s: *JoinTopRows, a: Entry, b: Entry) bool {
+                return s.before(a.row, a.seq, b.row, b.seq);
+            }
+        }.lt);
+        return self.heap.items;
+    }
+
+    fn deinit(self: *JoinTopRows, gpa: Allocator) void {
+        for (self.heap.items) |e| freeEntry(gpa, e);
+        self.heap.deinit(gpa);
+    }
 };
 
 /// Recursively fill `merged[filled_w..]` from right-table matches for `step_idx`,
@@ -1852,8 +1950,13 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             if (ctx.max_rows > 0) {
                 if (ctx.produced.?.fetchAdd(1, .monotonic) >= ctx.max_rows) return error.JoinRowLimit;
             }
-            // Base-row slices are only valid for this row: copy every value.
             const n_out = ctx.output_indices.len;
+            if (c.top) |t| {
+                for (ctx.output_indices, 0..) |midx, oi| t.view[oi] = merged[midx];
+                for (c.hidden, 0..) |midx, hi| t.view[n_out + hi] = merged[midx];
+                return t.offer(c.gpa);
+            }
+            // Base-row slices are only valid for this row: copy every value.
             const row = try c.arena.alloc([]const u8, n_out + c.hidden.len);
             for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.arena.dupe(u8, merged[midx]);
             for (c.hidden, 0..) |midx, hi| row[n_out + hi] = try c.arena.dupe(u8, merged[midx]);
@@ -2570,6 +2673,8 @@ fn executeJoinImpl(
     var hidden = std.ArrayListUnmanaged(usize){};
     var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{} };
     defer collect.rows.deinit(allocator);
+    var top: ?JoinTopRows = null;
+    defer if (top) |*t| t.deinit(allocator);
     if (buffered) {
         if (query.order_by) |ob| {
             const n_out = output_indices.items.len;
@@ -2620,6 +2725,14 @@ fn executeJoinImpl(
         }
         collect.hidden = hidden.items;
         ctx.collect = &collect;
+        if (query.order_by != null and query.limit >= 0 and !query.distinct) {
+            top = .{
+                .cap = @as(usize, @intCast(query.limit)) + @as(usize, @intCast(@max(query.offset, 0))),
+                .keys = join_keys.items,
+                .view = try aa.alloc([]const u8, output_indices.items.len + hidden.items.len),
+            };
+            collect.top = &top.?;
+        }
     }
 
     // Headerless: base_hdr_raw is the first data row; stream the rest after it.
@@ -2637,8 +2750,11 @@ fn executeJoinImpl(
     }
 
     if (buffered) {
+        if (top) |*t| {
+            for (t.sorted()) |e| try collect.rows.append(allocator, e.row);
+        }
         const rows = collect.rows.items;
-        if (join_keys.items.len > 0) {
+        if (top == null and join_keys.items.len > 0) {
             // Stable: rows equal on every key keep join order.
             std.mem.sort([]const []const u8, rows, RowSortCtx{ .keys = join_keys.items }, RowSortCtx.lessThan);
         }
@@ -13312,6 +13428,11 @@ test "JOIN applies ORDER BY, DISTINCT, OFFSET and LIMIT" {
             .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.s, a.id LIMIT 2 OFFSET 1", "id\n5\n9\n" },
             .{ "SELECT DISTINCT b.w FROM '{s}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY b.w DESC", "w\nb\na\n\"\"\n" },
             .{ "SELECT DISTINCT a.k, b.s FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY 2", "k,s\nk1,007\nk0,10\nk2,9\n" },
+            // Ties on every key keep join order (base file order), so a
+            // top-N heap must give the stable sort's rows.
+            .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.w LIMIT 3", "id\n1\n5\n9\n" },
+            .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.w DESC LIMIT 2 OFFSET 2", "id\n8\n12\n" },
+            .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY a.id LIMIT 0", "id\n" },
             // k is in both tables; ORDER BY k names the selected a.k.
             .{ "SELECT a.k, a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY k DESC, id LIMIT 2", "k,id\nk2,2\nk2,6\n" },
         };
