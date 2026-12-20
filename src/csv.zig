@@ -589,6 +589,76 @@ pub const CsvWriter = struct {
     }
 };
 
+/// Whether DuckDB's CSV sniffer reads `s` as a number, which decides whether
+/// a column is numeric or text (a column is text when a value in its sample
+/// is neither empty nor a number). Stricter than the value parsers, which
+/// accept `1_000`, `+5` or `inf`: DuckDB casts those too, but its sniffer
+/// types such a column as text, so MIN/MAX and ORDER BY compare strings.
+///
+/// Spaces around the value are allowed. Then: `nan` in any case, with an
+/// optional `-`; `0x` + hex digits or `0b` + binary digits, unsigned; or an
+/// optional `-`, digits with an optional fraction (`5.`, `.5`) and an
+/// optional exponent. An unsigned number whose integer part has a leading
+/// zero (`00012`, `012.5`) is text, as zip codes and ids should be.
+pub fn sniffsAsNumber(raw: []const u8) bool {
+    const s = std.mem.trim(u8, raw, " ");
+    if (s.len == 0) return false;
+    const neg = s[0] == '-';
+    const body = if (neg) s[1..] else s;
+    if (std.ascii.eqlIgnoreCase(body, "nan")) return true;
+    if (!neg and body.len > 2 and body[0] == '0') {
+        const digits = body[2..];
+        if (body[1] == 'x' or body[1] == 'X') {
+            for (digits) |c| if (!std.ascii.isHex(c)) return false;
+            return true;
+        }
+        if (body[1] == 'b' or body[1] == 'B') {
+            for (digits) |c| if (c != '0' and c != '1') return false;
+            return true;
+        }
+    }
+    var i: usize = 0;
+    while (i < body.len and std.ascii.isDigit(body[i])) i += 1;
+    const int_len = i;
+    if (!neg and int_len > 1 and body[0] == '0') return false;
+    var frac_len: usize = 0;
+    if (i < body.len and body[i] == '.') {
+        i += 1;
+        while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) frac_len += 1;
+    }
+    if (int_len + frac_len == 0) return false;
+    if (i < body.len and (body[i] == 'e' or body[i] == 'E')) {
+        i += 1;
+        if (i < body.len and (body[i] == '+' or body[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < body.len and std.ascii.isDigit(body[i])) i += 1;
+        if (i == exp_start) return false;
+    }
+    return i == body.len;
+}
+
+test "sniffsAsNumber agrees with DuckDB's CSV sniffer" {
+    // Each answer is DuckDB 1.5's type for a column holding the value.
+    const numbers = [_][]const u8{
+        "0",    "7",    "-0",  "-00",    "-012",  "1e3",   "1.5E3",                "1E-3", "1.5e+2", ".5",
+        "-.5",  "5.",   "1.",  "0.5",    "0e1",   "1e400", "99999999999999999999", "nan",  "NaN",    "-nan",
+        "0x10", "0X10", "0x0", "0x00ff", "0b101", " 7",    "7 ",                   " -7 ",
+    };
+    const texts = [_][]const u8{
+        "",      "1_000", "1_0.5", "_1",    "1__0", "+5",  "+.5", "inf",      "-inf", "Infinity",
+        "00012", "00.5",  "012.5", "-0x10", "0xG",  "0b2", "0o7", "0x1p3",    "1e",   "1.2.3",
+        "--1",   "-",     ".",     "- 7",   "1d",   "1f",  "abc", "\u{0661}",
+    };
+    for (numbers) |v| std.testing.expect(sniffsAsNumber(v)) catch |e| {
+        std.debug.print("expected a number: [{s}]\n", .{v});
+        return e;
+    };
+    for (texts) |v| std.testing.expect(!sniffsAsNumber(v)) catch |e| {
+        std.debug.print("expected text: [{s}]\n", .{v});
+        return e;
+    };
+}
+
 /// Whether a field is written quoted. A field holding the delimiter, a
 /// comma, a quote or a line break must be, or it would not read back as one
 /// field. So must the only field of a one-column row when it is empty: the

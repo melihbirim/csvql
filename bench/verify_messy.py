@@ -62,6 +62,15 @@ QUERIES = [
     ("SELECT id, s FROM '{f}' ORDER BY id DESC", True),
     ("SELECT * FROM '{f}' WHERE y = -50", False),
     ("SELECT s FROM '{f}' WHERE id % 1000 = 7", False),
+    # z and m are text to DuckDB (z has leading zeros, m has n/a), though
+    # most of their values parse as numbers: they sort as strings.
+    ("SELECT z FROM '{f}' ORDER BY z LIMIT 20", True),
+    ("SELECT m FROM '{f}' ORDER BY m DESC LIMIT 20", True),
+    ("SELECT id, z FROM '{f}' ORDER BY z, id LIMIT 30", True),
+    ("SELECT m FROM '{f}' ORDER BY m", True),
+    ("SELECT id, m FROM '{f}' ORDER BY m DESC, id", True),
+    ("SELECT m, COUNT(*) FROM '{f}' GROUP BY m ORDER BY m", True),
+    ("SELECT MIN(z), MAX(z), MIN(m), MAX(m) FROM '{f}'", False),
 ]
 
 THREADS = [["--threads", "1"], ["--threads", "3"], []]
@@ -99,7 +108,7 @@ def field(s, r):
 
 def write_file(path, rows, r):
     with open(path, "w", newline="") as f:
-        f.write("id,s,k,x,y\n")
+        f.write("id,s,k,x,y,z,m\n")
         for i in range(1, rows + 1):
             fid = field(str(i), r) if r.random() < 0.02 else str(i)
             pick = r.random()
@@ -109,7 +118,9 @@ def write_file(path, rows, r):
                 s_out = literal_quote_value(r)
             else:
                 s_out = field(text_value(r), r)
-            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50))]
+            z = f"{r.randint(0, 99999):05d}" if i == 1 or r.random() < 0.3 else str(r.randint(0, 99999))
+            m = "n/a" if i == 1 or r.random() < 0.02 else str(r.randint(0, 200))
+            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50)), z, m]
             f.write(",".join(row) + "\n")
 
 
