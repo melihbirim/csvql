@@ -700,6 +700,13 @@ const OutputWorker = struct {
         const field_buf = try self.allocator.alloc([]const u8, need);
         defer self.allocator.free(field_buf);
 
+        // Every column in file order: a row that formatting would leave as
+        // it is goes out as its own bytes (see copiesVerbatim).
+        var all_columns = true;
+        for (self.output_indices, 0..) |idx, j| {
+            if (idx != j) all_columns = false;
+        }
+
         const n = self.rows.len();
         for (0..n) |r| {
             if (self.rows.inlineRecord(r)) |rec| {
@@ -717,6 +724,15 @@ const OutputWorker = struct {
                     @prefetch(ahead.ptr + ahead.len - 1, .{ .locality = 0 });
                 }
             }
+            if (all_columns) {
+                const line = self.rows.line(r);
+                if (copiesVerbatim(line, self.delimiter, self.output_indices.len)) {
+                    try self.buf.ensureUnusedCapacity(self.allocator, line.len + 1);
+                    self.buf.appendSliceAssumeCapacity(line);
+                    self.buf.appendAssumeCapacity('\n');
+                    continue;
+                }
+            }
             const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf, self.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             for (field_buf[0..field_count]) |*f| {
@@ -731,6 +747,31 @@ const OutputWorker = struct {
         }
     }
 };
+
+/// True when writing every field of `line` with csv.appendCsvRecord gives
+/// `line` itself: no quote (so no field is quoted or holds an escape), no
+/// '\r', no ',' unless it is the delimiter (appendCsvRecord quotes those),
+/// and exactly `fields` fields, since a short row is padded and a long one
+/// cut. Such a row can be copied instead of split and written again.
+fn copiesVerbatim(line: []const u8, delimiter: u8, fields: usize) bool {
+    const V = @Vector(16, u8);
+    const comma_special = delimiter != ',';
+    var delims: usize = 0;
+    var i: usize = 0;
+    while (i + 16 <= line.len) : (i += 16) {
+        const c: V = line[i..][0..16].*;
+        const bad = (c == @as(V, @splat('"'))) | (c == @as(V, @splat('\r'))) |
+            ((c == @as(V, @splat(','))) & @as(@Vector(16, bool), @splat(comma_special)));
+        if (@reduce(.Or, bad)) return false;
+        delims += std.simd.countTrues(c == @as(V, @splat(delimiter)));
+    }
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (c == '"' or c == '\r' or (comma_special and c == ',')) return false;
+        if (c == delimiter) delims += 1;
+    }
+    return delims + 1 == fields;
+}
 
 /// Rows per merge part in writeMergedParallel: big enough that a part's
 /// set-up is small next to its rows, small enough that every thread's part
@@ -1705,4 +1746,52 @@ fn processChunk(ctx: *WorkerContext) !void {
             line_start += line_end + 1;
         }
     }
+}
+
+test "copiesVerbatim only accepts rows that formatting leaves as they are" {
+    // Random rows from pieces with and without quotes, CRs, commas and
+    // delimiters. Whenever copiesVerbatim says a row can be copied, the
+    // usual path (split, unescape, csv.appendCsvRecord) must write exactly
+    // the row and a newline. Rows it must turn down are also checked.
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xC0B1);
+    const r = prng.random();
+    const pieces = [_][]const u8{ "a", "12.5", "", "x y", "\"q\"", "a\"b", "\r", ",", ";", "\t", "0123456789abcdefghij" };
+    var field_buf: [16][]const u8 = undefined;
+    var out: std.ArrayList(u8) = .{};
+    defer out.deinit(allocator);
+    var line: std.ArrayList(u8) = .{};
+    defer line.deinit(allocator);
+    var accepted: usize = 0;
+    for ([_]u8{ ',', ';', '\t' }) |delim| {
+        for (0..20_000) |_| {
+            line.clearRetainingCapacity();
+            const n_fields = r.intRangeAtMost(usize, 1, 6);
+            for (0..n_fields) |f| {
+                if (f > 0) try line.append(allocator, delim);
+                for (0..r.intRangeAtMost(usize, 0, 2)) |_| try line.appendSlice(allocator, pieces[r.uintLessThan(usize, pieces.len)]);
+            }
+            const want_fields = r.intRangeAtMost(usize, 1, 6);
+            if (!copiesVerbatim(line.items, delim, want_fields)) continue;
+            accepted += 1;
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const count = simd.parseCSVFieldsPrefix(line.items, field_buf[0..want_fields], delim);
+            var row: [16][]const u8 = undefined;
+            for (0..want_fields) |j| {
+                var f: []const u8 = if (j < count) field_buf[j] else "";
+                if (simd.hasDoubledQuote(f)) f = try simd.unescapeQuotes(arena.allocator(), f);
+                row[j] = f;
+            }
+            out.clearRetainingCapacity();
+            try csv.appendCsvRecord(&out, allocator, row[0..want_fields], delim);
+            try std.testing.expectEqualStrings(line.items, out.items[0 .. out.items.len - 1]);
+        }
+    }
+    try std.testing.expect(accepted > 1000);
+    try std.testing.expect(!copiesVerbatim("a,\"b\",c", ',', 3));
+    try std.testing.expect(!copiesVerbatim("a,b,c\r", ',', 3));
+    try std.testing.expect(!copiesVerbatim("a;b,c;d", ';', 3));
+    try std.testing.expect(!copiesVerbatim("a,b", ',', 3));
+    try std.testing.expect(copiesVerbatim("a;b;c", ';', 3));
 }
