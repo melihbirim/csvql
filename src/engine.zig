@@ -12123,6 +12123,11 @@ test "ORDER BY a text column compares strings even where values parse as numbers
         var z_last: std.ArrayList(u8) = .empty;
         try z_last.appendSlice(aa, "z\n");
         for (0..5) |k| try z_last.print(aa, "{s}\n", .{z_sorted[z_sorted.len - 1 - k]});
+        // Every z value has a number's shape, so a full sort that keys
+        // numbers into fixed-size entries would take z without falling back.
+        var z_all_desc: std.ArrayList(u8) = .empty;
+        try z_all_desc.appendSlice(aa, "z\n");
+        for (0..z_sorted.len) |k| try z_all_desc.print(aa, "{s}\n", .{z_sorted[z_sorted.len - 1 - k]});
         var m_all: std.ArrayList(u8) = .empty;
         try m_all.appendSlice(aa, "m\n");
         for (m_sorted) |v| try m_all.print(aa, "{s}\n", .{v});
@@ -12151,6 +12156,7 @@ test "ORDER BY a text column compares strings even where values parse as numbers
         const cases = [_][2][]const u8{
             .{ "SELECT z FROM '{s}' ORDER BY z LIMIT 5", z_first.items },
             .{ "SELECT z FROM '{s}' ORDER BY z DESC LIMIT 5", z_last.items },
+            .{ "SELECT z FROM '{s}' ORDER BY z DESC", z_all_desc.items },
             .{ "SELECT m FROM '{s}' ORDER BY m", m_all.items },
             .{ "SELECT m, COUNT(*) FROM '{s}' GROUP BY m ORDER BY m", m_groups.items },
             .{ "SELECT z, id FROM '{s}' ORDER BY z DESC, id LIMIT 3", zid.items },
