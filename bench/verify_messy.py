@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Differential check against DuckDB on CSV files with messy quoting.
+
+bench/verify_correctness.sh and bench/query_fuzz.sh run on the fixture from
+bench/gen_fixture.sh, which has no quotes, no embedded newlines and no empty
+fields, and is small enough to take only the sequential path. Bugs in quote
+handling never show there: a "" pair across a 16-byte SIMD block (#333),
+worker boundaries inside quoted newlines (#334), escaped quotes left in
+one-thread GROUP BY keys (#338), text MIN/MAX (#339).
+
+This script writes three files with the same messy content (quoted
+delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
+values), one per execution path (engine.zig dispatches on size: under 5 MB
+sequential, 5 to 10 MB mmap_engine, over 10 MB parallel), runs a set of
+queries on each at 1 thread, 3 threads and the default, and compares the
+parsed result with DuckDB's. Same seed, same files, same queries.
+
+usage: bench/verify_messy.py [--seed N] [--csvql PATH] [--duckdb PATH] [--keep DIR]
+Exit status 1 if any query differs or fails.
+"""
+import argparse
+import csv
+import io
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+WORDS = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "Omega", "10", "9"]
+KEYS = ["red", "green", "blue", "cyan, dark", 'say "hi"', "multi\nline", "plain", ""]
+
+# (name, rows, min bytes, max bytes): one file per execution path.
+FILES = [
+    ("seq", 20_000, 0, 5 * 1024 * 1024),
+    ("mmap", 150_000, 5 * 1024 * 1024, 10 * 1024 * 1024),
+    ("par", 330_000, 10 * 1024 * 1024, 1 << 40),
+]
+
+# (sql, ordered): unordered results are compared as sorted row lists.
+QUERIES = [
+    ("SELECT COUNT(*) FROM '{f}'", False),
+    ("SELECT SUM(y), MIN(x), MAX(x), MIN(id), MAX(id) FROM '{f}'", False),
+    ("SELECT MIN(s), MAX(s), MIN(k), MAX(k) FROM '{f}'", False),
+    ("SELECT k, COUNT(*), SUM(y) FROM '{f}' GROUP BY k", False),
+    ("SELECT k, COUNT(*), MIN(s), MAX(x) FROM '{f}' WHERE x > 0 GROUP BY k", False),
+    ("SELECT COUNT(*), SUM(y) FROM '{f}' WHERE x > 500", False),
+    ("SELECT COUNT(*), SUM(y) FROM '{f}' WHERE k = 'say \"hi\"'", False),
+    ("SELECT id, s FROM '{f}' WHERE x > 990", False),
+    ("SELECT id, s, k FROM '{f}' WHERE k = 'multi\nline' AND y > 45", False),
+    ("SELECT id, k FROM '{f}' WHERE s LIKE '%\"q\"%' AND y = 7", False),
+    ("SELECT DISTINCT k FROM '{f}'", False),
+    ("SELECT id, x FROM '{f}' ORDER BY x DESC, id LIMIT 50", True),
+    ("SELECT * FROM '{f}' ORDER BY x, id LIMIT 30", True),
+    ("SELECT * FROM '{f}' ORDER BY x DESC, id", True),
+    ("SELECT id, s FROM '{f}' ORDER BY id DESC", True),
+    ("SELECT * FROM '{f}' WHERE y = -50", False),
+    ("SELECT s FROM '{f}' WHERE id % 1000 = 7", False),
+]
+
+THREADS = [["--threads", "1"], ["--threads", "3"], []]
+
+
+def text_value(r):
+    w = " ".join(r.choice(WORDS) for _ in range(r.randint(1, 4)))
+    kind = r.random()
+    if kind < 0.10:
+        w += ", " + r.choice(WORDS)  # delimiter inside
+    elif kind < 0.20:
+        w = r.choice(WORDS) + ' "q" ' + w  # escaped quotes
+    elif kind < 0.27:
+        w += "\n" + r.choice(WORDS)  # newline inside
+    elif kind < 0.30:
+        w = '"' + w + '"'  # starts and ends with a quote
+    elif kind < 0.32:
+        w = "x" * r.randint(1, 40) + '""'  # "" pairs at every offset of a 16-byte block
+    return w
+
+
+def field(s, r):
+    """Quote when needed, and sometimes when not."""
+    if any(c in s for c in ',"\n\r') or (s and r.random() < 0.15):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+def write_file(path, rows, r):
+    with open(path, "w", newline="") as f:
+        f.write("id,s,k,x,y\n")
+        for i in range(1, rows + 1):
+            fid = field(str(i), r) if r.random() < 0.02 else str(i)
+            s = "" if r.random() < 0.02 else text_value(r)
+            row = [fid, field(s, r), field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50))]
+            f.write(",".join(row) + "\n")
+
+
+def norm(v):
+    # DuckDB's CLI prints NULL; csvql writes an empty field. The generator
+    # never writes the text NULL, so the two can be folded together.
+    if v == "NULL":
+        return ""
+    try:
+        fv = float(v)
+    except ValueError:
+        return v
+    return f"{fv:.6g}" if ("." in v or "e" in v.lower()) else v
+
+
+def rows_of(out):
+    # csvql writes a one-column row whose value is empty as a blank line,
+    # which the csv module reads as no fields; DuckDB writes NULL.
+    return [tuple(norm(v) for v in row) or ("",) for row in csv.reader(io.StringIO(out))]
+
+
+def run(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def main():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--csvql", default=os.environ.get("CSVQL_BIN", os.path.join(root, "zig-out", "bin", "csvql")))
+    ap.add_argument("--duckdb", default=os.environ.get("DUCKDB", "duckdb"))
+    ap.add_argument("--keep", help="write the files here and keep them, to reproduce a failure")
+    args = ap.parse_args()
+
+    work = args.keep or tempfile.mkdtemp(prefix="verify_messy_")
+    os.makedirs(work, exist_ok=True)
+    r = random.Random(args.seed)
+    total = fails = 0
+    try:
+        for name, rows, lo, hi in FILES:
+            path = os.path.join(work, f"{name}.csv")
+            write_file(path, rows, r)
+            size = os.path.getsize(path)
+            if not lo <= size < hi:
+                print(f"FAIL {name}.csv is {size} bytes, outside [{lo}, {hi}): it would not take the {name} path")
+                return 1
+            for sql_t, ordered in QUERIES:
+                sql = sql_t.format(f=path)
+                for threads in THREADS:
+                    total += 1
+                    label = f"{name}.csv {' '.join(threads) or 'default threads'}: {sql_t}"
+                    rc1, o1, e1 = run([args.csvql] + threads + [sql])
+                    rc2, o2, e2 = run([args.duckdb, "-csv", "-c", sql])
+                    if rc1 or rc2:
+                        fails += 1
+                        print(f"FAIL {label}\n  csvql exit {rc1}: {e1.strip()[:300]}\n  duckdb exit {rc2}: {e2.strip()[:300]}")
+                        continue
+                    # Data rows only: the two engines name expression columns differently.
+                    a, b = rows_of(o1)[1:], rows_of(o2)[1:]
+                    if not ordered:
+                        a, b = sorted(a), sorted(b)
+                    if a != b:
+                        fails += 1
+                        print(f"FAIL {label}  ({len(a)} rows from csvql, {len(b)} from DuckDB)")
+                        for x, y in zip(a, b):
+                            if x != y:
+                                print(f"  csvql  {x!r}\n  duckdb {y!r}")
+                                break
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+    print(f"SUMMARY {total - fails}/{total} passed (seed {args.seed})")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
