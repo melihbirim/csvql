@@ -1275,6 +1275,8 @@ const ScalarWorkerCtx = struct {
     output_buf: std.ArrayList(u8),
     allocator: Allocator,
     err: ?anyerror = null,
+    /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
+    stop: usize = 0,
 };
 
 fn scalarWorkerThread(ctx: *ScalarWorkerCtx) void {
@@ -1441,6 +1443,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
         }
     }
     // Flush any partial line remaining in the seam buffer
+    ctx.stop = ctx.chunk_end - seam_buf.items.len;
     if (seam_buf.items.len > 0) flush: {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
@@ -1555,52 +1558,50 @@ fn executeParallelScalar(
     const num_cores = options_mod.effectiveThreadCount(opts);
     const n_threads = num_cores;
     const data_start = hinfo.data_start;
-    const data_len = data.len - data_start;
-    const chunk_size = data_len / n_threads;
 
     var worker_ctxs = try allocator.alloc(ScalarWorkerCtx, n_threads);
     defer allocator.free(worker_ctxs);
     var threads = try allocator.alloc(std.Thread, n_threads);
     defer allocator.free(threads);
 
-    for (0..n_threads) |i| {
-        var start = data_start + i * chunk_size;
-        var end = if (i == n_threads - 1) data.len else data_start + (i + 1) * chunk_size;
-        // Align to line boundaries
-        if (i > 0) {
-            if (csv.findRecordEnd(data, start, opts.delimiter)) |nl| start = nl + 1;
+    var plan = try csv.ChunkPlan.init(allocator, data, data_start, n_threads, opts.delimiter);
+    defer plan.deinit();
+    retry: while (true) {
+        for (0..n_threads) |i| {
+            worker_ctxs[i] = ScalarWorkerCtx{
+                .file_path = query.file_path,
+                .chunk_start = plan.start(i),
+                .chunk_end = plan.end(i),
+                .output_specs = output_specs,
+                .lower_header = lower_header,
+                .where_column_idx = where_column_idx,
+                .where_expr = query.where_expr,
+                .delimiter = opts.delimiter,
+                .output_buf = std.ArrayList(u8){},
+                .allocator = allocator,
+            };
+            threads[i] = try std.Thread.spawn(.{}, scalarWorkerThread, .{&worker_ctxs[i]});
         }
-        if (i < n_threads - 1) {
-            if (csv.findRecordEnd(data, end, opts.delimiter)) |nl| end = nl + 1;
+
+        for (threads) |t| t.join();
+
+        // Propagate errors and stitch buffers
+        for (worker_ctxs) |*ctx| {
+            if (ctx.err) |e| {
+                for (worker_ctxs) |*c| c.output_buf.deinit(allocator);
+                return e;
+            }
         }
-        worker_ctxs[i] = ScalarWorkerCtx{
-            .file_path = query.file_path,
-            .chunk_start = start,
-            .chunk_end = end,
-            .output_specs = output_specs,
-            .lower_header = lower_header,
-            .where_column_idx = where_column_idx,
-            .where_expr = query.where_expr,
-            .delimiter = opts.delimiter,
-            .output_buf = std.ArrayList(u8){},
-            .allocator = allocator,
-        };
-        threads[i] = try std.Thread.spawn(.{}, scalarWorkerThread, .{&worker_ctxs[i]});
-    }
-
-    for (threads) |t| t.join();
-
-    // Propagate errors and stitch buffers
-    for (worker_ctxs) |*ctx| {
-        if (ctx.err) |e| {
+        if (!try plan.acceptWorkers(worker_ctxs)) {
             for (worker_ctxs) |*c| c.output_buf.deinit(allocator);
-            return e;
+            continue :retry;
         }
-    }
-    for (worker_ctxs) |*ctx| {
-        if (ctx.output_buf.items.len > 0)
-            try output_file.writeAll(ctx.output_buf.items);
-        ctx.output_buf.deinit(allocator);
+        for (worker_ctxs) |*ctx| {
+            if (ctx.output_buf.items.len > 0)
+                try output_file.writeAll(ctx.output_buf.items);
+            ctx.output_buf.deinit(allocator);
+        }
+        break :retry;
     }
 }
 
@@ -1841,6 +1842,8 @@ const JoinWorkerCtx = struct {
     parent_allocator: Allocator,
     produced: *std.atomic.Value(u64),
     err: ?anyerror = null,
+    /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
+    stop: usize = 0,
 };
 
 fn joinWorker(w: *JoinWorkerCtx) void {
@@ -1912,6 +1915,8 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         for (0..w.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
         try expandAndEmit(merged, w.base_w, 0, &ctx);
     }
+    // This loop reads past chunk_end to finish its last record.
+    w.stop = @min(pos, w.data.len);
     try writer.finish();
     try writer.flush();
 }
@@ -2400,53 +2405,60 @@ fn executeJoinImpl(
         const base_data = file_map.map(base_file, base_size) catch break :parallel;
         defer file_map.unmap(base_data);
         const header_nl = std.mem.indexOfScalar(u8, base_data, '\n') orelse break :parallel;
-        const chunks = try splitLineChunks(base_data, header_nl + 1, nthreads, aa, opts.delimiter);
+        var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, nthreads, opts.delimiter);
 
         const workers = try aa.alloc(JoinWorkerCtx, nthreads);
         const threads = try aa.alloc(std.Thread, nthreads);
-        for (0..nthreads) |i| {
-            const wfile = try memfile.createMemoryBackedFile(aa, "join");
-            workers[i] = .{
-                .data = base_data,
-                .chunk_start = chunks[i][0],
-                .chunk_end = chunks[i][1],
-                .delimiter = opts.delimiter,
-                .base_w = base_w,
-                .total_w = total_w,
-                .right_maps = right_maps,
-                .left_key_idxs = left_key_idxs,
-                .right_ws = right_ws,
-                .left_outer = left_outer,
-                .n_steps = joins.len,
-                .final_headers = final_headers,
-                .output_indices = output_indices.items,
-                .where_merged_idx = where_merged_idx,
-                .where_expr = query.where_expr,
-                .col_map = &col_map,
-                .file = wfile,
-                .opts = opts,
-                .parent_allocator = allocator,
-                .produced = &join_rows_produced,
-            };
-        }
-        for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
-        for (threads) |t| t.join();
-        for (workers) |wk| if (wk.err) |e| return e;
-
-        // Header is already buffered above; flush it, then append each worker's rows.
-        try writer.flush();
-        var copy_buf: [64 * 1024]u8 = undefined;
-        for (workers) |wk| {
-            const tf = wk.file;
-            defer tf.close();
-            try tf.seekTo(0);
-            while (true) {
-                const n = try tf.read(&copy_buf);
-                if (n == 0) break;
-                try output_file.writeAll(copy_buf[0..n]);
+        retry: while (true) {
+            join_rows_produced.store(0, .monotonic);
+            for (0..nthreads) |i| {
+                const wfile = try memfile.createMemoryBackedFile(aa, "join");
+                workers[i] = .{
+                    .data = base_data,
+                    .chunk_start = plan.start(i),
+                    .chunk_end = plan.end(i),
+                    .delimiter = opts.delimiter,
+                    .base_w = base_w,
+                    .total_w = total_w,
+                    .right_maps = right_maps,
+                    .left_key_idxs = left_key_idxs,
+                    .right_ws = right_ws,
+                    .left_outer = left_outer,
+                    .n_steps = joins.len,
+                    .final_headers = final_headers,
+                    .output_indices = output_indices.items,
+                    .where_merged_idx = where_merged_idx,
+                    .where_expr = query.where_expr,
+                    .col_map = &col_map,
+                    .file = wfile,
+                    .opts = opts,
+                    .parent_allocator = allocator,
+                    .produced = &join_rows_produced,
+                };
             }
+            for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
+            for (threads) |t| t.join();
+            for (workers) |wk| if (wk.err) |e| return e;
+            if (!try plan.acceptWorkers(workers)) {
+                for (workers) |wk| wk.file.close();
+                continue :retry;
+            }
+
+            // Header is already buffered above; flush it, then append each worker's rows.
+            try writer.flush();
+            var copy_buf: [64 * 1024]u8 = undefined;
+            for (workers) |wk| {
+                const tf = wk.file;
+                defer tf.close();
+                try tf.seekTo(0);
+                while (true) {
+                    const n = try tf.read(&copy_buf);
+                    if (n == 0) break;
+                    try output_file.writeAll(copy_buf[0..n]);
+                }
+            }
+            return;
         }
-        return;
     }
 
     var merged_row = try aa.alloc([]const u8, total_w);
@@ -4682,99 +4694,105 @@ fn executeScalarAgg(
         ));
     } else if (num_cores_sa > 1 and file_size > 10 * 1024 * 1024) {
         const n_threads = num_cores_sa;
-        const chunks = try splitLineChunks(data, hinfo.data_start, n_threads, allocator, opts.delimiter);
-        defer allocator.free(chunks);
-
-        const shared_sets = try allocator.alloc(?*ShardedDistinctSet, n_aggs);
-        defer allocator.free(shared_sets);
-        for (shared_sets) |*sp| sp.* = null;
-        defer for (shared_sets) |sp| if (sp) |set| {
-            set.deinit();
-            allocator.destroy(set);
-        };
-        for (agg_specs.items, 0..) |spec, i| {
-            if (spec.func_type == .count_distinct) {
-                const set = try allocator.create(ShardedDistinctSet);
-                set.* = try ShardedDistinctSet.init(allocator);
-                shared_sets[i] = set;
-            }
-        }
-
-        var thread_ctxs = try allocator.alloc(ScalarAggWorkerCtx, n_threads);
-        defer allocator.free(thread_ctxs);
-        var threads = try allocator.alloc(std.Thread, n_threads);
-        defer allocator.free(threads);
-
-        for (0..n_threads) |i| {
-            thread_ctxs[i] = .{
-                .file_path = query.file_path,
-                .preopened = preopened,
-                .chunk_start = chunks[i][0],
-                .chunk_end = chunks[i][1],
-                .lower_header = lower_header,
-                .agg_specs = agg_specs.items,
-                .where_col_idx = where_col_idx,
-                .where_expr = query.where_expr,
-                .n_aggs = n_aggs,
-                .delimiter = opts.delimiter,
-                .strict = opts.strict,
-                .arena = std.heap.ArenaAllocator.init(allocator),
-                .partial_accum = undefined,
-                .shared_distinct = shared_sets,
-                .err = null,
+        var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
+        defer plan.deinit();
+        retry: while (true) {
+            const shared_sets = try allocator.alloc(?*ShardedDistinctSet, n_aggs);
+            defer allocator.free(shared_sets);
+            for (shared_sets) |*sp| sp.* = null;
+            defer for (shared_sets) |sp| if (sp) |set| {
+                set.deinit();
+                allocator.destroy(set);
             };
-            threads[i] = try std.Thread.spawn(.{}, scalarAggWorkerThread, .{&thread_ctxs[i]});
-        }
-        for (threads) |t| t.join();
-
-        for (thread_ctxs) |ctx| {
-            if (ctx.err) |e| {
-                for (thread_ctxs) |*c| c.arena.deinit();
-                return e;
+            for (agg_specs.items, 0..) |spec, i| {
+                if (spec.func_type == .count_distinct) {
+                    const set = try allocator.create(ShardedDistinctSet);
+                    set.* = try ShardedDistinctSet.init(allocator);
+                    shared_sets[i] = set;
+                }
             }
-        }
 
-        // Shared distinct sets need no merge — every worker inserted into the
-        // same shards, so the count is final the moment the last worker joins.
-        for (shared_sets, 0..) |sp, i| {
-            if (sp) |set| distinct_counts[i] = set.count();
-        }
+            var thread_ctxs = try allocator.alloc(ScalarAggWorkerCtx, n_threads);
+            defer allocator.free(thread_ctxs);
+            var threads = try allocator.alloc(std.Thread, n_threads);
+            defer allocator.free(threads);
 
-        // Merge partial accumulators into the single `accum`
-        for (thread_ctxs) |*ctx| {
-            defer ctx.arena.deinit();
-            const partial = &ctx.partial_accum;
-            accum.count += partial.count;
-            for (0..n_aggs) |i| {
-                sumMerge(accum.sums, accum.sum_comps, partial.sums[i], partial.sum_comps[i], i);
-                welfordMerge(&accum.means[i], &accum.sum_sqs[i], accum.sum_counts[i], partial.means[i], partial.sum_sqs[i], partial.sum_counts[i]);
-                accum.sum_counts[i] += partial.sum_counts[i];
-                if (partial.mins[i] < accum.mins[i]) accum.mins[i] = partial.mins[i];
-                if (partial.maxs[i] > accum.maxs[i]) accum.maxs[i] = partial.maxs[i];
-                // Union distinct sets for COUNT(DISTINCT)
-                if (partial.distinct_sets[i] != null) {
-                    if (accum.distinct_sets[i] == null)
-                        accum.distinct_sets[i] = std.StringHashMap(void).init(ka.allocator());
-                    var partial_set = partial.distinct_sets[i].?;
-                    var it = partial_set.iterator();
-                    while (it.next()) |entry| {
-                        const gop_e = try accum.distinct_sets[i].?.getOrPut(entry.key_ptr.*);
-                        if (!gop_e.found_existing)
-                            gop_e.key_ptr.* = try ka.allocator().dupe(u8, entry.key_ptr.*);
+            for (0..n_threads) |i| {
+                thread_ctxs[i] = .{
+                    .file_path = query.file_path,
+                    .preopened = preopened,
+                    .chunk_start = plan.start(i),
+                    .chunk_end = plan.end(i),
+                    .lower_header = lower_header,
+                    .agg_specs = agg_specs.items,
+                    .where_col_idx = where_col_idx,
+                    .where_expr = query.where_expr,
+                    .n_aggs = n_aggs,
+                    .delimiter = opts.delimiter,
+                    .strict = opts.strict,
+                    .arena = std.heap.ArenaAllocator.init(allocator),
+                    .partial_accum = undefined,
+                    .shared_distinct = shared_sets,
+                    .err = null,
+                };
+                threads[i] = try std.Thread.spawn(.{}, scalarAggWorkerThread, .{&thread_ctxs[i]});
+            }
+            for (threads) |t| t.join();
+
+            for (thread_ctxs) |ctx| {
+                if (ctx.err) |e| {
+                    for (thread_ctxs) |*c| c.arena.deinit();
+                    return e;
+                }
+            }
+            if (!try plan.acceptWorkers(thread_ctxs)) {
+                for (thread_ctxs) |*c| c.arena.deinit();
+                continue :retry;
+            }
+
+            // Shared distinct sets need no merge — every worker inserted into the
+            // same shards, so the count is final the moment the last worker joins.
+            for (shared_sets, 0..) |sp, i| {
+                if (sp) |set| distinct_counts[i] = set.count();
+            }
+
+            // Merge partial accumulators into the single `accum`
+            for (thread_ctxs) |*ctx| {
+                defer ctx.arena.deinit();
+                const partial = &ctx.partial_accum;
+                accum.count += partial.count;
+                for (0..n_aggs) |i| {
+                    sumMerge(accum.sums, accum.sum_comps, partial.sums[i], partial.sum_comps[i], i);
+                    welfordMerge(&accum.means[i], &accum.sum_sqs[i], accum.sum_counts[i], partial.means[i], partial.sum_sqs[i], partial.sum_counts[i]);
+                    accum.sum_counts[i] += partial.sum_counts[i];
+                    if (partial.mins[i] < accum.mins[i]) accum.mins[i] = partial.mins[i];
+                    if (partial.maxs[i] > accum.maxs[i]) accum.maxs[i] = partial.maxs[i];
+                    // Union distinct sets for COUNT(DISTINCT)
+                    if (partial.distinct_sets[i] != null) {
+                        if (accum.distinct_sets[i] == null)
+                            accum.distinct_sets[i] = std.StringHashMap(void).init(ka.allocator());
+                        var partial_set = partial.distinct_sets[i].?;
+                        var it = partial_set.iterator();
+                        while (it.next()) |entry| {
+                            const gop_e = try accum.distinct_sets[i].?.getOrPut(entry.key_ptr.*);
+                            if (!gop_e.found_existing)
+                                gop_e.key_ptr.* = try ka.allocator().dupe(u8, entry.key_ptr.*);
+                        }
+                    }
+                    // Concatenate MEDIAN value lists
+                    if (partial.value_lists[i]) |pl| {
+                        if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
+                        try accum.value_lists[i].?.appendSlice(ka.allocator(), pl.items);
+                    }
+                    if (partial.mode_counts[i]) |pm| try mergeModeCounts(ka.allocator(), &accum.mode_counts[i], pm);
+                    // GROUP_CONCAT string lists — re-dupe (partial arena is freed after merge)
+                    if (partial.concat_lists[i]) |pl| {
+                        if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
+                        for (pl.items) |s| try accum.concat_lists[i].?.append(ka.allocator(), try ka.allocator().dupe(u8, s));
                     }
                 }
-                // Concatenate MEDIAN value lists
-                if (partial.value_lists[i]) |pl| {
-                    if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
-                    try accum.value_lists[i].?.appendSlice(ka.allocator(), pl.items);
-                }
-                if (partial.mode_counts[i]) |pm| try mergeModeCounts(ka.allocator(), &accum.mode_counts[i], pm);
-                // GROUP_CONCAT string lists — re-dupe (partial arena is freed after merge)
-                if (partial.concat_lists[i]) |pl| {
-                    if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
-                    for (pl.items) |s| try accum.concat_lists[i].?.append(ka.allocator(), try ka.allocator().dupe(u8, s));
-                }
             }
+            break :retry;
         }
     } else {
         // -- Sequential scan --
@@ -5038,32 +5056,6 @@ fn executeScalarAgg(
 // cardinality is typically tiny (6–50 groups).
 // =============================================================================
 
-/// Split [data_start, data.len) into n line-aligned byte ranges.
-/// Each boundary is snapped to the next '\n' so no line is split across chunks.
-fn splitLineChunks(
-    data: []const u8,
-    data_start: usize,
-    n: usize,
-    allocator: Allocator,
-    delimiter: u8,
-) ![][2]usize {
-    const result = try allocator.alloc([2]usize, n);
-    const body_len = data.len - data_start;
-    const chunk_size = body_len / n;
-    for (0..n) |i| {
-        var start = data_start + i * chunk_size;
-        var end = if (i + 1 == n) data.len else data_start + (i + 1) * chunk_size;
-        if (i > 0) {
-            if (csv.findRecordEnd(data, start, delimiter)) |nl| start = nl + 1;
-        }
-        if (i + 1 < n) {
-            if (csv.findRecordEnd(data, end, delimiter)) |nl| end = nl + 1;
-        }
-        result[i] = .{ start, end };
-    }
-    return result;
-}
-
 /// Per-thread context for a parallel GROUP BY chunk scan.
 /// All per-thread allocations go through `arena`; calling arena.deinit()
 /// after the merge frees everything (partial_map, keys, CompactAccum arrays).
@@ -5103,6 +5095,8 @@ const GbWorkerCtx = struct {
     local_distinct: ?std.StringHashMap(void) = null,
     partial_map: std.StringHashMap(CompactAccum),
     err: ?anyerror = null,
+    /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
+    stop: usize = 0,
 };
 
 /// WHERE filter + GROUP BY accumulation for a single parsed line.
@@ -5787,6 +5781,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
         }
     }
     // Flush any partial line remaining in the seam buffer
+    ctx.stop = ctx.chunk_end - seam_buf.items.len;
     if (seam_buf.items.len > 0) {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
@@ -5897,6 +5892,8 @@ const ScalarAggWorkerCtx = struct {
     /// COUNT(DISTINCT). Non-empty only on the parallel path.
     shared_distinct: []const ?*ShardedDistinctSet = &.{},
     err: ?anyerror = null,
+    /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
+    stop: usize = 0,
 };
 
 fn scalarAggWorkerThread(ctx: *ScalarAggWorkerCtx) void {
@@ -6209,6 +6206,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
         }
     }
     // Flush remaining seam bytes (last line without trailing newline).
+    ctx.stop = ctx.chunk_end - seam_buf.items.len;
     if (seam_buf.items.len > 0) {
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
@@ -6836,100 +6834,113 @@ fn executeGroupBy(
     const num_cores = options_mod.effectiveThreadCount(opts);
     if (num_cores > 1 and file_size > 10 * 1024 * 1024) {
         const n_threads = num_cores;
-        const chunks = try splitLineChunks(data, hinfo.data_start, n_threads, allocator, opts.delimiter);
-        defer allocator.free(chunks);
+        var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
+        defer plan.deinit();
+        retry: while (true) {
+            var thread_ctxs = try allocator.alloc(GbWorkerCtx, n_threads);
+            defer allocator.free(thread_ctxs);
+            var threads = try allocator.alloc(std.Thread, n_threads);
+            defer allocator.free(threads);
 
-        var thread_ctxs = try allocator.alloc(GbWorkerCtx, n_threads);
-        defer allocator.free(thread_ctxs);
-        var threads = try allocator.alloc(std.Thread, n_threads);
-        defer allocator.free(threads);
-
-        // A GROUP BY with no aggregates — what SELECT DISTINCT is rewritten
-        // into — still paid for a CompactAccum per group: nine empty slice
-        // headers plus a duplicated copy of each key value, measured at 441
-        // bytes a group for keys about 10 bytes long. There is nothing to
-        // accumulate, so the workers share one key set and skip both the
-        // per-group allocation and the serial merge.
-        // Shards the workers may spill into once their own maps get large, and
-        // the destination the leftover local maps fold into afterwards.
-        merge_shards = try allocator.alloc(MergeShard, @max(n_threads, min_merge_shards));
-        for (merge_shards.?) |*sh| {
-            sh.* = .{
-                .map = std.StringHashMap(CompactAccum).init(allocator),
-                .arena = std.heap.ArenaAllocator.init(allocator),
-            };
-            sh.opt_slots = try OptionalSlots.forSpecs(sh.arena.allocator(), agg_specs.items, n_aggs);
-        }
-        var shared_groups = SharedGroups{ .shards = merge_shards.? };
-
-        const distinct_only = n_aggs == 0 and
-            query.order_by == null and
-            !hasScalarSelectFunctions(query) and
-            query.columns.len == group_specs.len;
-        var key_set: ?ShardedDistinctSet = if (distinct_only)
-            try ShardedDistinctSet.init(allocator)
-        else
-            null;
-        defer if (key_set) |*ks| ks.deinit();
-
-        for (0..n_threads) |i| {
-            thread_ctxs[i] = .{
-                .file_path = query.file_path,
-                .preopened = preopened,
-                .chunk_start = chunks[i][0],
-                .chunk_end = chunks[i][1],
-                .lower_header = lower_header,
-                .group_specs = group_specs,
-                .agg_specs = agg_specs.items,
-                .where_col_idx = where_col_idx,
-                .where_expr = query.where_expr,
-                .n_aggs = n_aggs,
-                .delimiter = opts.delimiter,
-                .strict = opts.strict,
-                .arena = std.heap.ArenaAllocator.init(allocator),
-                .distinct_keys = if (key_set) |*ks| ks else null,
-                .shared_groups = if (distinct_only) null else &shared_groups,
-                .partial_map = undefined,
-                .err = null,
-            };
-            threads[i] = try std.Thread.spawn(.{}, gbWorkerThread, .{&thread_ctxs[i]});
-        }
-        for (threads) |t| t.join();
-
-        // Propagate first worker error, if any
-        for (thread_ctxs) |ctx| {
-            if (ctx.err) |e| {
-                for (thread_ctxs) |*c| c.arena.deinit();
-                return e;
+            // A GROUP BY with no aggregates — what SELECT DISTINCT is rewritten
+            // into — still paid for a CompactAccum per group: nine empty slice
+            // headers plus a duplicated copy of each key value, measured at 441
+            // bytes a group for keys about 10 bytes long. There is nothing to
+            // accumulate, so the workers share one key set and skip both the
+            // per-group allocation and the serial merge.
+            // Shards the workers may spill into once their own maps get large, and
+            // the destination the leftover local maps fold into afterwards.
+            merge_shards = try allocator.alloc(MergeShard, @max(n_threads, min_merge_shards));
+            for (merge_shards.?) |*sh| {
+                sh.* = .{
+                    .map = std.StringHashMap(CompactAccum).init(allocator),
+                    .arena = std.heap.ArenaAllocator.init(allocator),
+                };
+                sh.opt_slots = try OptionalSlots.forSpecs(sh.arena.allocator(), agg_specs.items, n_aggs);
             }
-        }
+            var shared_groups = SharedGroups{ .shards = merge_shards.? };
 
-        if (key_set) |*ks| {
-            // Fold each worker's local keys in. Bounded by n_threads *
-            // shared_groups_threshold, and for the common low-cardinality case
-            // this is the only place the shared set is touched at all.
-            for (thread_ctxs) |*ctx| {
-                if (ctx.local_distinct) |*local| {
-                    var it = local.keyIterator();
-                    while (it.next()) |k| try ks.add(k.*);
+            const distinct_only = n_aggs == 0 and
+                query.order_by == null and
+                !hasScalarSelectFunctions(query) and
+                query.columns.len == group_specs.len;
+            var key_set: ?ShardedDistinctSet = if (distinct_only)
+                try ShardedDistinctSet.init(allocator)
+            else
+                null;
+            defer if (key_set) |*ks| ks.deinit();
+
+            for (0..n_threads) |i| {
+                thread_ctxs[i] = .{
+                    .file_path = query.file_path,
+                    .preopened = preopened,
+                    .chunk_start = plan.start(i),
+                    .chunk_end = plan.end(i),
+                    .lower_header = lower_header,
+                    .group_specs = group_specs,
+                    .agg_specs = agg_specs.items,
+                    .where_col_idx = where_col_idx,
+                    .where_expr = query.where_expr,
+                    .n_aggs = n_aggs,
+                    .delimiter = opts.delimiter,
+                    .strict = opts.strict,
+                    .arena = std.heap.ArenaAllocator.init(allocator),
+                    .distinct_keys = if (key_set) |*ks| ks else null,
+                    .shared_groups = if (distinct_only) null else &shared_groups,
+                    .partial_map = undefined,
+                    .err = null,
+                };
+                threads[i] = try std.Thread.spawn(.{}, gbWorkerThread, .{&thread_ctxs[i]});
+            }
+            for (threads) |t| t.join();
+
+            // Propagate first worker error, if any
+            for (thread_ctxs) |ctx| {
+                if (ctx.err) |e| {
+                    for (thread_ctxs) |*c| c.arena.deinit();
+                    return e;
                 }
             }
-            for (thread_ctxs) |*ctx| ctx.arena.deinit();
-            try emitDistinctKeys(allocator, ks, &writer, query, opts);
-            return;
-        }
-
-        // Fold what stayed worker-local into the shared shards. Each worker
-        // holds at most shared_groups_threshold groups, so this is bounded by
-        // n_threads * 50k however large the result is — the old merge was
-        // n_threads * every group.
-        for (thread_ctxs) |*ctx| {
-            defer ctx.arena.deinit();
-            var it = ctx.partial_map.iterator();
-            while (it.next()) |entry| {
-                const sh = shared_groups.shardFor(entry.key_ptr.*);
-                try foldPartialGroup(&sh.map, sh.arena.allocator(), entry.key_ptr.*, entry.value_ptr, n_aggs);
+            if (!try plan.acceptWorkers(thread_ctxs)) {
+                // Workers may have spilled groups into the shards: start over.
+                for (thread_ctxs) |*c| c.arena.deinit();
+                for (merge_shards.?) |*sh| {
+                    sh.map.deinit();
+                    sh.arena.deinit();
+                }
+                allocator.free(merge_shards.?);
+                merge_shards = null;
+                continue :retry;
             }
+
+            if (key_set) |*ks| {
+                // Fold each worker's local keys in. Bounded by n_threads *
+                // shared_groups_threshold, and for the common low-cardinality case
+                // this is the only place the shared set is touched at all.
+                for (thread_ctxs) |*ctx| {
+                    if (ctx.local_distinct) |*local| {
+                        var it = local.keyIterator();
+                        while (it.next()) |k| try ks.add(k.*);
+                    }
+                }
+                for (thread_ctxs) |*ctx| ctx.arena.deinit();
+                try emitDistinctKeys(allocator, ks, &writer, query, opts);
+                return;
+            }
+
+            // Fold what stayed worker-local into the shared shards. Each worker
+            // holds at most shared_groups_threshold groups, so this is bounded by
+            // n_threads * 50k however large the result is — the old merge was
+            // n_threads * every group.
+            for (thread_ctxs) |*ctx| {
+                defer ctx.arena.deinit();
+                var it = ctx.partial_map.iterator();
+                while (it.next()) |entry| {
+                    const sh = shared_groups.shardFor(entry.key_ptr.*);
+                    try foldPartialGroup(&sh.map, sh.arena.allocator(), entry.key_ptr.*, entry.value_ptr, n_aggs);
+                }
+            }
+            break :retry;
         }
     } else {
         // -- Sequential mmap scan (single-core or small file) --
@@ -11772,6 +11783,63 @@ fn runLargeQueryForTest(allocator: Allocator, tmp: *std.testing.TmpDir, sql_tmpl
     try execute(allocator, query, out_file, opts);
     try out_file.seekTo(0);
     return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
+test "parallel paths split exactly when quoted fields hold newlines" {
+    // Quoted fields here hold newlines followed by text that looks like a
+    // whole record ("7,3,gX"), so a worker boundary guessed at a newline
+    // inside one starts a worker mid-record, where it reads bogus gX rows.
+    // Every boundary must be checked and moved (csv.ChunkPlan); the
+    // one-thread run, which never splits, is the reference. Over 10 MiB so
+    // the GROUP BY and aggregate paths run in parallel too.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,t,g\n");
+        var prng = std.Random.DefaultPrng.init(7);
+        const r = prng.random();
+        for (0..240_000) |i| { // about 12 MB
+            const k = r.uintLessThan(usize, 7);
+            if (k == 0) {
+                try w.print("{d},plain,g{d}\n", .{ i, i % 3 });
+                continue;
+            }
+            try w.print("{d},\"q", .{i});
+            for (0..k) |j| try w.print("\n{d},{d},gX", .{ i, j });
+            if (r.boolean()) try w.writeAll("\n\"\",x");
+            try w.print("\n\",g{d}\n", .{i % 3});
+        }
+        try w.flush();
+    }
+    // Checked by name once closed: Windows refuses stat on a write-only handle.
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
+    const queries = [_][]const u8{
+        "SELECT g, COUNT(*), SUM(id) FROM '{s}' GROUP BY g ORDER BY g",
+        "SELECT DISTINCT g FROM '{s}' ORDER BY g",
+        "SELECT COUNT(*), SUM(id), COUNT(DISTINCT g), MIN(t) FROM '{s}'",
+        "SELECT UPPER(g), id FROM '{s}'",
+        "SELECT id, t, g FROM '{s}'",
+        "SELECT id, g FROM '{s}' ORDER BY id DESC",
+        "SELECT id, t FROM '{s}' ORDER BY id DESC LIMIT 5",
+        "SELECT id, g FROM '{s}' WHERE id > 5 LIMIT 100000",
+    };
+    for (queries) |sql| {
+        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        defer allocator.free(want);
+        // The reference itself must not see the record-like text as rows.
+        if (std.mem.startsWith(u8, sql, "SELECT g,")) try std.testing.expect(std.mem.indexOf(u8, want, "gX") == null);
+        for ([_]usize{ 2, 3, 8 }) |threads| {
+            const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+            defer allocator.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
 }
 
 test "multi-column ORDER BY on the parallel path writes what the sequential engine writes" {

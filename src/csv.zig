@@ -45,6 +45,94 @@ pub fn findRecordEnd(data: []const u8, start: usize, delimiter: u8) ?usize {
     return findRecordEndScalar(data, start, delimiter);
 }
 
+/// Byte ranges for parallel workers, made exact by checking each hand-off.
+///
+/// A split point is first guessed: the byte after the next newline past an
+/// even share of the file. That guess assumes the point is outside quotes,
+/// and a quoted field holding a newline breaks it: the next worker then
+/// starts in the middle of a record. No look at the bytes near the point can
+/// tell, because every byte sequence is valid both inside and outside quotes.
+///
+/// The workers can tell. Worker 0 starts at the first record, and each worker
+/// parses its records quote-aware, so it knows where its last record really
+/// ends. If that is where the next worker started, the next start is a real
+/// record start, and by induction every start is. After the workers ran,
+/// `accept` checks each hand-off. On a mismatch it moves the next start to
+/// where the record really ends and the caller runs the workers again; each
+/// round fixes at least the first wrong start, so the rounds end.
+pub const ChunkPlan = struct {
+    /// starts[i] is worker i's first byte; starts[n] is data.len.
+    starts: []usize,
+    data: []const u8,
+    delimiter: u8,
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator, data: []const u8, data_start: usize, n: usize, delimiter: u8) !ChunkPlan {
+        const starts = try allocator.alloc(usize, n + 1);
+        const body = data.len - data_start;
+        starts[0] = data_start;
+        for (1..n) |i| {
+            const guess = data_start + body / n * i;
+            starts[i] = if (findRecordEnd(data, guess, delimiter)) |nl| nl + 1 else data.len;
+            if (starts[i] < starts[i - 1]) starts[i] = starts[i - 1];
+        }
+        starts[n] = data.len;
+        return .{ .starts = starts, .data = data, .delimiter = delimiter, .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ChunkPlan) void {
+        self.allocator.free(self.starts);
+    }
+
+    pub fn count(self: ChunkPlan) usize {
+        return self.starts.len - 1;
+    }
+
+    pub fn start(self: ChunkPlan, i: usize) usize {
+        return self.starts[i];
+    }
+
+    pub fn end(self: ChunkPlan, i: usize) usize {
+        return self.starts[i + 1];
+    }
+
+    /// `stops[i]` is what worker i reports: its end when its last record
+    /// ended exactly there, the start of its last record when that record
+    /// ran past the end, or, for a worker that reads past its end to finish
+    /// a record, the byte after that record. Returns true when every
+    /// hand-off held. Otherwise moves each start that did not hold to its
+    /// predecessor's real record end and returns false: run again.
+    /// `accept` on the `stop` field of each worker context.
+    pub fn acceptWorkers(self: *ChunkPlan, contexts: anytype) !bool {
+        const stops = try self.allocator.alloc(usize, contexts.len);
+        defer self.allocator.free(stops);
+        for (contexts, 0..) |c, i| stops[i] = c.stop;
+        return self.accept(stops);
+    }
+
+    pub fn accept(self: *ChunkPlan, stops: []const usize) bool {
+        var ok = true;
+        const n = self.count();
+        for (0..n - 1) |i| {
+            const next = self.starts[i + 1];
+            const stop = stops[i];
+            if (stop == next or self.starts[i] >= next) continue;
+            const real = if (stop > next)
+                stop
+            else if (findRecordEnd(self.data, stop, self.delimiter)) |nl| nl + 1 else self.data.len;
+            if (real == next) continue;
+            ok = false;
+            self.starts[i + 1] = real;
+        }
+        if (!ok) {
+            for (1..n) |i| {
+                if (self.starts[i] < self.starts[i - 1]) self.starts[i] = self.starts[i - 1];
+            }
+        }
+        return ok;
+    }
+};
+
 /// bit i = XOR of bits 0..i. Six shift-xor pairs; the hardware has a single
 /// PMULL that does this, but the portable form is already cheap next to a
 /// per-byte loop.
@@ -143,6 +231,61 @@ fn findRecordEndScalar(data: []const u8, start: usize, delimiter: u8) ?usize {
         i += 1;
     }
     return null;
+}
+
+test "ChunkPlan ends with every worker starting at a record" {
+    // Workers are simulated: each parses its range quote-aware and reports
+    // as the real ones do. Records hold quoted newlines followed by text
+    // that looks like records, so many guessed starts are wrong.
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    var data = std.ArrayList(u8){};
+    defer data.deinit(allocator);
+    var real = std.AutoHashMap(usize, void).init(allocator);
+    defer real.deinit();
+    for (0..200) |_| {
+        data.clearRetainingCapacity();
+        real.clearRetainingCapacity();
+        try data.appendSlice(allocator, "a,b\n");
+        const rows = 1 + r.uintLessThan(usize, 60);
+        for (0..rows) |_| {
+            try real.put(data.items.len, {});
+            try data.append(allocator, 'x');
+            if (r.boolean()) {
+                try data.appendSlice(allocator, ",\"");
+                for (0..r.uintLessThan(usize, 4)) |_| try data.appendSlice(allocator, "\n1,2\n\"\"");
+                try data.append(allocator, '"');
+            }
+            try data.append(allocator, '\n');
+        }
+        try real.put(data.items.len, {});
+        for (2..9) |n| {
+            var plan = try ChunkPlan.init(allocator, data.items, 4, n, ',');
+            defer plan.deinit();
+            var stops: [8]usize = undefined;
+            var rounds: usize = 0;
+            while (true) : (rounds += 1) {
+                try std.testing.expect(rounds <= n);
+                for (0..n) |i| {
+                    // Slice-style worker: parse inside [start, end) only.
+                    const s = plan.start(i);
+                    const e = plan.end(i);
+                    var pos = s;
+                    stops[i] = e;
+                    while (pos < e) {
+                        const nl = findRecordEnd(data.items[0..e], pos, ',') orelse {
+                            stops[i] = pos;
+                            break;
+                        };
+                        pos = nl + 1;
+                    }
+                }
+                if (plan.accept(stops[0..n])) break;
+            }
+            for (0..n) |i| try std.testing.expect(real.contains(plan.start(i)));
+        }
+    }
 }
 
 test "findRecordEndPrefixXor agrees with the scalar path or declines" {
