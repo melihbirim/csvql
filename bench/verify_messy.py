@@ -14,7 +14,8 @@ with one, where csvql's paths disagreed with it and with each other. And
 columns DuckDB's sniffer types as text (a zero-padded value, an `n/a`) though
 most values parse as numbers: csvql sorted them as numbers. And empty values
 in ORDER BY, which DuckDB reads as NULL and sorts last (csvql sorted them
-first), and text top-N, which csvql ordered by the first 8 bytes only.
+first), and text top-N, which csvql ordered by the first 8 bytes only. And
+JOIN, which ignored ORDER BY and DISTINCT.
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
@@ -90,6 +91,26 @@ QUERIES = [
     ("SELECT id, s FROM '{f}' ORDER BY s DESC NULLS FIRST, id LIMIT 40", True),
     # Text top-N: s values share long prefixes.
     ("SELECT s FROM '{f}' ORDER BY s LIMIT 25", True),
+    # JOIN with ORDER BY / DISTINCT ({r} is RIGHT_ROWS, keyed by k; no empty
+    # key, so a row with an empty k only survives the LEFT JOIN).
+    ("SELECT a.id, b.label FROM '{f}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.label, a.id DESC LIMIT 50", True),
+    ("SELECT a.id, b.score FROM '{f}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY b.score NULLS FIRST, a.id LIMIT 60", True),
+    ("SELECT a.id, a.n FROM '{f}' a JOIN '{r}' b ON a.k = b.k ORDER BY a.n DESC, a.id", True),
+    ("SELECT a.id FROM '{f}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.score, a.id LIMIT 20 OFFSET 10", True),
+    ("SELECT DISTINCT b.label, a.y FROM '{f}' a JOIN '{r}' b ON a.k = b.k", False),
+    ("SELECT DISTINCT a.k FROM '{f}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY a.k", True),
+]
+
+# The right side of the JOIN queries: one row per non-empty key of KEYS,
+# some labels and scores empty (NULL).
+RIGHT_ROWS = [
+    ("red", "warm", "3"),
+    ("green", "", "1"),
+    ("blue", "cool", ""),
+    ("cyan, dark", "cool", "7"),
+    ('say "hi"', "", ""),
+    ("multi\nline", "odd", "-2"),
+    ("plain", "warm", "10"),
 ]
 
 # A file with one column, where DuckDB reads a blank line as a row whose
@@ -222,6 +243,11 @@ def main():
     r = random.Random(args.seed)
     total = fails = 0
     try:
+        rpath = os.path.join(work, "right.csv")
+        with open(rpath, "w", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            w.writerow(["k", "label", "score"])
+            w.writerows(RIGHT_ROWS)
         jobs = [(n, rows, lo, hi, write_file, QUERIES) for n, rows, lo, hi in FILES]
         jobs += [(n, rows, lo, hi, write_file1, QUERIES1) for n, rows, lo, hi in FILES1]
         for name, rows, lo, hi, writer, queries in jobs:
@@ -232,7 +258,7 @@ def main():
                 print(f"FAIL {name}.csv is {size} bytes, outside [{lo}, {hi}): it would not take the {name} path")
                 return 1
             for sql_t, ordered in queries:
-                sql = sql_t.format(f=path)
+                sql = sql_t.format(f=path, r=rpath)
                 for threads in THREADS:
                     total += 1
                     label = f"{name}.csv {' '.join(threads) or 'default threads'}: {sql_t}"
