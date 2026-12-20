@@ -300,12 +300,19 @@ pub fn executeMapped(
         var fields: [][]const u8 = field_buf[0..0];
 
         if (scan.had_quote) {
-            line_end = (csv.findRecordEnd(data, line_start, opts.delimiter) orelse data.len) - line_start;
+            // The scan is quote-aware: its end and delimiters hold for a
+            // quoted record too, so only the fields need unwrapping.
+            line_end = (scan.end orelse data.len) - line_start;
             var line = data[line_start..][0..line_end];
             if (line.len > 0 and line[line.len - 1] == '\r') {
                 line = line[0 .. line.len - 1];
             }
-            if (line.len > 0) fields = try splitter.split(line, opts.delimiter);
+            if (line.len > 0) {
+                fields = if (scan.comma_count == comma_positions.len)
+                    try splitter.splitWide(line, opts.delimiter)
+                else
+                    simd.fieldsFromPositions(line, line_start, comma_positions[0..scan.comma_count], &field_buf);
+            }
         } else {
             const abs_end = scan.end orelse data.len;
             line_end = abs_end - line_start;

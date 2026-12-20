@@ -1216,14 +1216,14 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
         // the plain scan path does. Before, findRecordEnd scanned each line
         // for its newline and for a quote, then parseCSVFieldsStatic scanned
         // it for a quote again and for delimiters: about 60% of a top-K
-        // ORDER BY. A record with a quote takes the original two-step path.
+        // ORDER BY. The scan is quote-aware, so a record with quotes uses its
+        // result too; only its quoted fields need unwrapping
+        // (fieldsFromPositions). It used to be scanned again by findRecordEnd
+        // and then by the splitter.
         var field_buf: [256][]const u8 = undefined;
         var comma_positions: [256]usize = undefined;
         const fused = simd.scanRecordFused(chunk_data, line_start, ctx.delimiter, &comma_positions);
-        const line_end = if (fused.had_quote)
-            (csv.findRecordEnd(chunk_data, line_start, ctx.delimiter) orelse chunk_data.len) - line_start
-        else
-            (fused.end orelse chunk_data.len) - line_start;
+        const line_end = (fused.end orelse chunk_data.len) - line_start;
 
         var line = chunk_data[line_start..][0..line_end];
         if (line.len > 0 and line[line.len - 1] == '\r') {
@@ -1231,12 +1231,12 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
         }
 
         if (line.len > 0) {
-            const fields: [][]const u8 = if (fused.had_quote)
-                try splitter.split(line, ctx.delimiter)
-            else if (fused.comma_count == comma_positions.len)
+            const fields: [][]const u8 = if (fused.comma_count == comma_positions.len)
                 // All 256 position slots filled means 256 or more
                 // delimiters: the row goes to the splitter's growable list.
                 try splitter.splitWide(line, ctx.delimiter)
+            else if (fused.had_quote)
+                simd.fieldsFromPositions(line, line_start, comma_positions[0..fused.comma_count], &field_buf)
             else blk: {
                 var s: usize = 0;
                 for (comma_positions[0..fused.comma_count], 0..) |p, k| {
@@ -1600,15 +1600,22 @@ fn processChunk(ctx: *WorkerContext) !void {
                 const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
 
                 if (fused.had_quote) {
-                    const nl = csv.findRecordEnd(work, scan, ctx.delimiter) orelse {
+                    // The scan is quote-aware: its end and delimiters hold for
+                    // a quoted record too, so only the fields need unwrapping.
+                    const nl = fused.end orelse {
                         try seam_buf.appendSlice(arena_alloc, work[scan..]);
                         break;
                     };
                     var line: []const u8 = work[scan..nl];
                     if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                    const row_start = scan;
                     scan = nl + 1;
                     if (line.len == 0) continue;
-                    try processOneLine(ctx, arena_alloc, &fields, line);
+                    if (fused.comma_count == comma_positions.len) {
+                        try processOneLine(ctx, arena_alloc, &fields, line);
+                    } else {
+                        try processFields(ctx, try simd.fieldsFromPositionsUnescaped(line, row_start, comma_positions[0..fused.comma_count], &field_stk, arena_alloc));
+                    }
                     continue;
                 }
 

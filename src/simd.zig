@@ -139,8 +139,15 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
                 const pos = i + bit;
                 if (pos + 1 < data.len and data[pos + 1] == '"') {
                     // "" escape: stays inside the field, skip the pair.
+                    if (bit + 1 >= VecSize) {
+                        // The pair's second quote opens the next chunk:
+                        // resume after it, or that chunk would read it as
+                        // the closing quote.
+                        i = pos + 2;
+                        break;
+                    }
                     m &= ~(@as(u16, 1) << @intCast(bit));
-                    if (bit + 1 < VecSize) m &= ~(@as(u16, 1) << @intCast(bit + 1));
+                    m &= ~(@as(u16, 1) << @intCast(bit + 1));
                     continue;
                 }
                 in_quote = false;
@@ -219,6 +226,56 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
         }
     }
     return .{ .end = null, .comma_count = comma_count, .had_quote = saw_quote };
+}
+
+/// A field as FieldIterator returns it, from its raw bytes between two
+/// delimiters: a field that opens with a quote loses it and everything from
+/// its closing quote on (a `""` pair inside stays doubled); any other field
+/// is returned as it is.
+pub inline fn unquoteRawField(f: []const u8) []const u8 {
+    if (f.len == 0 or f[0] != '"') return f;
+    var i: usize = 1;
+    while (i < f.len) {
+        if (f[i] == '"') {
+            if (i + 1 < f.len and f[i + 1] == '"') {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    return f[1..@min(i, f.len)];
+}
+
+/// The fields of a record from the delimiter positions scanRecordFused
+/// found in it, the same slices FieldIterator gives for `line`. `line`
+/// starts at absolute index `line_abs`, where the scan started, and ends
+/// before the record's newline (and a '\r' before it). `out` holds at
+/// least positions.len + 1 slices.
+pub fn fieldsFromPositions(line: []const u8, line_abs: usize, positions: []const usize, out: [][]const u8) [][]const u8 {
+    var s: usize = 0;
+    for (positions, 0..) |p, k| {
+        out[k] = unquoteRawField(line[s .. p - line_abs]);
+        s = p - line_abs + 1;
+    }
+    out[positions.len] = unquoteRawField(line[s..]);
+    return out[0 .. positions.len + 1];
+}
+
+/// fieldsFromPositions, then each quoted field with a `""` pair unescaped
+/// into `allocator`: the fields parseCSVFields gives for `line`.
+pub fn fieldsFromPositionsUnescaped(line: []const u8, line_abs: usize, positions: []const usize, out: [][]const u8, allocator: std.mem.Allocator) ![][]const u8 {
+    var s: usize = 0;
+    for (0..positions.len + 1) |k| {
+        const e = if (k < positions.len) positions[k] - line_abs else line.len;
+        const raw = line[s..e];
+        var f = unquoteRawField(raw);
+        if (raw.len > 0 and raw[0] == '"' and hasDoubledQuote(f)) f = try unescapeQuotes(allocator, f);
+        out[k] = f;
+        s = e + 1;
+    }
+    return out[0 .. positions.len + 1];
 }
 
 /// Collapse `""` escape pairs to `"` within an already quote-stripped field.

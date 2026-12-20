@@ -468,6 +468,63 @@ pub fn appendCsvRecord(out: *std.ArrayList(u8), allocator: Allocator, fields: []
     try out.append(allocator, '\n');
 }
 
+test "scanRecordFused end and fieldsFromPositions match findRecordEnd and the splitter on quoted text" {
+    // Random records built from pieces that exercise every quote rule: a
+    // quote opening a field, a "" pair inside one, a quote mid-field (a
+    // plain byte), text after a closing quote, delimiters and newlines
+    // inside quotes, an unclosed quote, CRLF, and long runs that cross the
+    // scanner's 16-byte chunks.
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xC5F);
+    const r = prng.random();
+    const pieces = [_][]const u8{ "a", "bc", "12.5", "\"", "\"\"", "\"x,y\"", "\"multi\nline\"", "\"say \"\"hi\"\"\"", "q\"q", "\"c\"tail", "", "0123456789abcdef0123", "\"\"\"", "\"open" };
+    var splitter = simd.FieldSplitter.init(allocator);
+    defer splitter.deinit();
+    for ([_]u8{ ',', ';', '\t' }) |delim| {
+        var data: std.ArrayList(u8) = .{};
+        defer data.deinit(allocator);
+        for (0..3000) |_| {
+            const n_fields = r.intRangeAtMost(usize, 1, 6);
+            for (0..n_fields) |f| {
+                if (f > 0) try data.append(allocator, delim);
+                for (0..r.intRangeAtMost(usize, 0, 2)) |_| try data.appendSlice(allocator, pieces[r.uintLessThan(usize, pieces.len)]);
+            }
+            try data.appendSlice(allocator, if (r.boolean()) "\n" else "\r\n");
+        }
+        var pos: usize = 0;
+        var positions: [256]usize = undefined;
+        var out: [257][]const u8 = undefined;
+        while (pos < data.items.len) {
+            const fused = simd.scanRecordFused(data.items, pos, delim, &positions);
+            const want_end = findRecordEnd(data.items, pos, delim);
+            try std.testing.expectEqual(want_end, fused.end);
+            const end = fused.end orelse data.items.len;
+            var line = data.items[pos..end];
+            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+            const want = try splitter.split(line, delim);
+            const got = simd.fieldsFromPositions(line, pos, positions[0..fused.comma_count], &out);
+            try std.testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+
+            // The unescaping variant against parseCSVFields.
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            var want2: std.ArrayList([]const u8) = .{};
+            simd.parseCSVFields(line, &want2, arena.allocator(), delim) catch |err| switch (err) {
+                error.TooManyColumns => {},
+                else => return err,
+            };
+            if (line.len > 0 and want2.items.len > 0) {
+                var out2: [257][]const u8 = undefined;
+                const got2 = try simd.fieldsFromPositionsUnescaped(line, pos, positions[0..fused.comma_count], &out2, arena.allocator());
+                try std.testing.expectEqual(want2.items.len, got2.len);
+                for (want2.items, got2) |w, g| try std.testing.expectEqualStrings(w, g);
+            }
+            pos = end + 1;
+        }
+    }
+}
+
 test "appendCsvRecord writes the same bytes as CsvWriter.writeRecord" {
     const allocator = std.testing.allocator;
     const rows = [_][]const []const u8{
