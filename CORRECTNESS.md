@@ -199,7 +199,7 @@ above:
 | `LEFT(col, n)` / `RIGHT(col, n)` on a unicode string | `n` counts bytes; a character that would be split is dropped, so the result may be shorter than `n` | `n` counts codepoints |
 | `POSITION` / `INSTR` after a unicode character | The index counts bytes | The index counts codepoints |
 | Empty CSV field, compared as a **value** (`col = ''`) | Matches the empty field | No match (`NULL = ''` is not true) |
-| How a `NULL` result is written to CSV output | An empty field (RFC 4180 — survives a round-trip back into csvql as `NULL`) | The DuckDB CLI's CSV mode writes the literal text `NULL` |
+| How a `NULL` result is written to CSV output | An empty field (RFC 4180 — survives a round-trip back into csvql as `NULL`); in a one-column result, `""`, since a blank line is skipped by CSV readers | The DuckDB CLI's CSV mode writes the literal text `NULL` |
 | `DATEDIFF('hour'/'minute'/etc, a, b)` on a non-exact interval | Fractional (e.g. `8.5`) | Truncated (e.g. `8`) |
 | Numeric literal with a leading `0` (`007`) or `+` (`+5`) | Parses as a number (`SUM` works) | CSV sniffer infers `VARCHAR` for the whole column, `SUM`/etc then error |
 | An integer literal **too large for `BIGINT`** (e.g. `9223372036854775808`) in a plain (non-aggregate) `SELECT` | Passed through unchanged, exact text preserved | CSV sniffer infers `DOUBLE`, reformats via IEEE-754 rounding + scientific notation even with no computation — and reformats the column's *other* values too (`123` → `123.0`) |

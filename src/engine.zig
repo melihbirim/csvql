@@ -277,7 +277,27 @@ fn resolveGroupOrderIdx(col: []const u8, out_hdr: []const []const u8, raw_column
     return null;
 }
 
-/// Append a CSV-escaped field to an ArenaBuffer.
+/// Append one output field to an ArenaBuffer, quoted exactly when
+/// CsvWriter.writeRecord would quote it (csv.fieldNeedsQuotes).
+fn appendCsvOutputFieldToArena(arena: *ArenaBuffer, field: []const u8, delimiter: u8, n_fields: usize) !void {
+    if (!csv.fieldNeedsQuotes(field, delimiter, n_fields)) {
+        _ = try arena.append(field);
+        return;
+    }
+    _ = try arena.append("\"");
+    var rest = field;
+    while (std.mem.indexOfScalar(u8, rest, '"')) |q| {
+        _ = try arena.append(rest[0 .. q + 1]);
+        _ = try arena.append("\"");
+        rest = rest[q + 1 ..];
+    }
+    _ = try arena.append(rest);
+    _ = try arena.append("\"");
+}
+
+/// Append a CSV-escaped field to an ArenaBuffer. Used for multi-column sort
+/// keys, whose bytes decide the order: output fields go through
+/// appendCsvOutputFieldToArena.
 /// Fields containing the delimiter, `"`, `\r`, or `\n` are wrapped in
 /// double-quotes with any internal `"` doubled (RFC 4180).
 fn appendCsvFieldToArena(arena: *ArenaBuffer, field: []const u8, delimiter: u8) !void {
@@ -1137,7 +1157,7 @@ fn executeSequential(
                 .csv => {
                     for (output_row, 0..) |field, i| {
                         if (i > 0) _ = try a.append(&[_]u8{opts.delimiter});
-                        try appendCsvFieldToArena(a, field, opts.delimiter);
+                        try appendCsvOutputFieldToArena(a, field, opts.delimiter, output_row.len);
                     }
                 },
                 .json, .jsonl => {
@@ -1325,15 +1345,7 @@ fn scalarProcessRecord(ctx: *ScalarWorkerCtx, row_arena: *std.heap.ArenaAllocato
     for (ctx.output_specs, 0..) |spec, j| {
         if (j > 0) try ctx.output_buf.append(ctx.allocator, ctx.delimiter);
         const value = scalar.evalOutputCol(spec, fields, row_arena.allocator());
-        // Minimal CSV quoting
-        var needs_quote = false;
-        for (value) |c| {
-            if (c == ctx.delimiter or c == '"' or c == '\r' or c == '\n') {
-                needs_quote = true;
-                break;
-            }
-        }
-        if (needs_quote) {
+        if (csv.fieldNeedsQuotes(value, ctx.delimiter, ctx.output_specs.len)) {
             try ctx.output_buf.append(ctx.allocator, '"');
             for (value) |c| {
                 if (c == '"') try ctx.output_buf.append(ctx.allocator, '"');
@@ -7929,7 +7941,9 @@ test "VARIANCE / STDDEV: sample is undefined (empty) for a single-row group" {
     const data = "g,v\nA,5\n";
     const out = try runQueryForTest(allocator, &tmp, data, "SELECT STDDEV(v) AS s FROM '{s}'");
     defer allocator.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "s\n\n") != null or std.mem.endsWith(u8, std.mem.trim(u8, out, "\n"), "s"));
+    // An empty value, written "" because it is the only column (a blank
+    // line would be skipped by CSV readers).
+    try std.testing.expectEqualStrings("s\n\"\"\n", out);
 }
 
 test "SUM / AVG: result does not depend on --threads (#185)" {
@@ -12014,7 +12028,7 @@ test "MIN and MAX of a text column compare strings, as DuckDB does" {
     const cases = [_][2][]const u8{
         .{ "SELECT MIN(t), MAX(t), MIN(n), MAX(n) FROM '{s}'", "MIN(t),MAX(t),MIN(n),MAX(n)\n10,\"x, y\",-3,10\n" },
         .{ "SELECT g, MIN(t), MAX(t), MAX(n) FROM '{s}' GROUP BY g ORDER BY g", "g,MIN(t),MAX(t),MAX(n)\na,10,pear,9\nb,9,\"x, y\",10\n" },
-        .{ "SELECT MAX(t) FROM '{s}' WHERE n > 100", "MAX(t)\n\n" },
+        .{ "SELECT MAX(t) FROM '{s}' WHERE n > 100", "MAX(t)\n\"\"\n" },
     };
     for (cases) |c| {
         const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = 1 });
@@ -12077,6 +12091,83 @@ test "MIN and MAX of a text column agree across worker merges" {
             const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
             defer allocator.free(got);
             try std.testing.expectEqualStrings(c[1], got);
+        }
+    }
+}
+
+test "CSV output quotes the delimiter and a lone empty field on every path" {
+    // Every writer must quote a field holding the output delimiter (it was
+    // only quoted for a comma, so with -d ';' the row "1;x;y" read back as
+    // three fields) and write a one-column empty value as "" rather than a
+    // blank line, which CSV readers skip. Small and over-10 MiB files at 1
+    // and 4 threads cover the sequential, sort, top-N and parallel writers.
+    // Shape 1 is mostly short plain values, so the full sort carries rows
+    // inside its entries (parallel_mmap.formatInline) and must refuse the
+    // few that need quotes.
+    const allocator = std.testing.allocator;
+    const quoted = [_][]const u8{ "\"\"", "\"x;y\"", "p", "\"say \"\"hi\"\"\"" };
+    const Shape = struct {
+        fn pick(shape: usize, i: usize) usize {
+            if (shape == 0) return i % 4;
+            return switch (i % 50) {
+                0 => 1,
+                1 => 0,
+                else => 2,
+            };
+        }
+    };
+    for ([_][2]usize{ .{ 0, 2_000 }, .{ 0, 450_000 }, .{ 1, 450_000 } }) |sn| {
+        const shape = sn[0];
+        const n_rows = sn[1];
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("a;b;pad\n");
+            for (0..n_rows) |i| try w.print("{d};{s};padding-to-make-the-file-large\n", .{ i, switch (Shape.pick(shape, i)) {
+                0 => "",
+                1 => "\"x;y\"",
+                2 => "p",
+                else => "\"say \"\"hi\"\"\"",
+            } });
+            try w.flush();
+        }
+        if (n_rows > 100_000) try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
+
+        // Expected bytes: b alone, and a;b, in file order.
+        var want_b = std.ArrayList(u8){};
+        defer want_b.deinit(allocator);
+        var want_ab = std.ArrayList(u8){};
+        defer want_ab.deinit(allocator);
+        try want_b.appendSlice(allocator, "b\n");
+        try want_ab.appendSlice(allocator, "a;b\n");
+        for (0..n_rows) |i| {
+            const k = Shape.pick(shape, i);
+            try want_b.print(allocator, "{s}\n", .{quoted[k]});
+            try want_ab.print(allocator, "{d};{s}\n", .{ i, if (k == 0) "" else quoted[k] });
+        }
+        const top = blk: {
+            var end: usize = 0;
+            var lines: usize = 0;
+            while (lines < 11) : (lines += 1) end = std.mem.indexOfScalarPos(u8, want_b.items, end, '\n').? + 1;
+            break :blk want_b.items[0..end];
+        };
+        const cases = [_][2][]const u8{
+            .{ "SELECT b FROM '{s}'", want_b.items },
+            .{ "SELECT b FROM '{s}' ORDER BY a", want_b.items },
+            .{ "SELECT b FROM '{s}' ORDER BY a LIMIT 10", top },
+            .{ "SELECT a, b FROM '{s}' ORDER BY a", want_ab.items },
+        };
+        for (cases) |c| {
+            for ([_]usize{ 1, 4 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads, .delimiter = ';' });
+                defer allocator.free(got);
+                try std.testing.expectEqualStrings(c[1], got);
+            }
         }
     }
 }

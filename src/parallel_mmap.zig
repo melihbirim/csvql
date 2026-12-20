@@ -754,6 +754,8 @@ const OutputWorker = struct {
 /// and exactly `fields` fields, since a short row is padded and a long one
 /// cut. Such a row can be copied instead of split and written again.
 fn copiesVerbatim(line: []const u8, delimiter: u8, fields: usize) bool {
+    // A lone empty field is written "" (csv.fieldNeedsQuotes), not as it is.
+    if (line.len == 0 and fields == 1) return false;
     const V = @Vector(16, u8);
     const comma_special = delimiter != ',';
     var delims: usize = 0;
@@ -1203,7 +1205,7 @@ fn formatInline(out: []u8, fields: []const []const u8, output_indices: []const u
             n += 1;
         }
         if (f.len > out.len - n) return null;
-        if (std.mem.indexOfAny(u8, f, ",\"\r\n") != null) return null;
+        if (csv.fieldNeedsQuotes(f, delimiter, output_indices.len)) return null;
         @memcpy(out[n..][0..f.len], f);
         n += f.len;
     }
@@ -1554,14 +1556,7 @@ fn processFields(
             for (ctx.output_indices, 0..) |idx, j| {
                 if (j > 0) try ctx.output_buf.append(ctx.allocator, ctx.delimiter);
                 const value = if (idx < fields.len) fields[idx] else "";
-                var needs_quote = false;
-                for (value) |c| {
-                    if (c == ctx.delimiter or c == '"' or c == '\r' or c == '\n') {
-                        needs_quote = true;
-                        break;
-                    }
-                }
-                if (needs_quote) {
+                if (csv.fieldNeedsQuotes(value, ctx.delimiter, ctx.output_indices.len)) {
                     try ctx.output_buf.append(ctx.allocator, '"');
                     for (value) |c| {
                         if (c == '"') try ctx.output_buf.append(ctx.allocator, '"');

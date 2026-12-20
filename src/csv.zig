@@ -563,9 +563,7 @@ pub const CsvWriter = struct {
                 try self.writeToBuffer(&[_]u8{self.delimiter});
             }
 
-            // Check if field needs quoting
-            const needs_quotes = std.mem.indexOfAny(u8, field, ",\"\r\n") != null;
-            if (needs_quotes) {
+            if (fieldNeedsQuotes(field, self.delimiter, fields.len)) {
                 try self.writeToBuffer("\"");
                 // Escape quotes
                 for (field) |c| {
@@ -591,13 +589,23 @@ pub const CsvWriter = struct {
     }
 };
 
+/// Whether a field is written quoted. A field holding the delimiter, a
+/// comma, a quote or a line break must be, or it would not read back as one
+/// field. So must the only field of a one-column row when it is empty: the
+/// row would otherwise be a blank line, which CSV readers skip.
+pub fn fieldNeedsQuotes(field: []const u8, delimiter: u8, n_fields: usize) bool {
+    if (field.len == 0) return n_fields == 1;
+    if (std.mem.indexOfAny(u8, field, ",\"\r\n") != null) return true;
+    return delimiter != ',' and std.mem.indexOfScalar(u8, field, delimiter) != null;
+}
+
 /// Appends one CSV record to `out`, byte-for-byte as CsvWriter.writeRecord
 /// writes it, so threads can format rows in parallel and concatenate the
 /// buffers in order. Keep the two in step.
 pub fn appendCsvRecord(out: *std.ArrayList(u8), allocator: Allocator, fields: []const []const u8, delimiter: u8) !void {
     for (fields, 0..) |field, i| {
         if (i > 0) try out.append(allocator, delimiter);
-        if (std.mem.indexOfAny(u8, field, ",\"\r\n") != null) {
+        if (fieldNeedsQuotes(field, delimiter, fields.len)) {
             try out.append(allocator, '"');
             for (field) |c| {
                 if (c == '"') try out.append(allocator, '"');
@@ -674,6 +682,8 @@ test "appendCsvRecord writes the same bytes as CsvWriter.writeRecord" {
         &.{ "plain", "a,b", "say \"hi\"", "line\nbreak", "cr\rx", "" },
         &.{"tab\tonly"},
         &.{ "", "" },
+        &.{""},
+        &.{ "x;y", "p" },
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -694,6 +704,19 @@ test "appendCsvRecord writes the same bytes as CsvWriter.writeRecord" {
         defer allocator.free(written);
         try std.testing.expectEqualStrings(written, list.items);
     }
+}
+
+test "fieldNeedsQuotes quotes the delimiter and a lone empty field" {
+    // A one-column row whose value is empty would otherwise be a blank
+    // line, which readers skip; a field with the delimiter in it would
+    // otherwise read back as two fields.
+    try std.testing.expect(fieldNeedsQuotes("", ',', 1));
+    try std.testing.expect(!fieldNeedsQuotes("", ',', 2));
+    try std.testing.expect(fieldNeedsQuotes("x;y", ';', 2));
+    try std.testing.expect(!fieldNeedsQuotes("x;y", ',', 2));
+    try std.testing.expect(fieldNeedsQuotes("x\ty", '\t', 2));
+    try std.testing.expect(fieldNeedsQuotes("x,y", ';', 2));
+    try std.testing.expect(!fieldNeedsQuotes("plain", ';', 1));
 }
 
 /// Returns true if `s` is a valid JSON number literal (integer or float).
