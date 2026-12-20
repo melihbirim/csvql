@@ -6,11 +6,13 @@ bench/gen_fixture.sh, which has no quotes, no embedded newlines and no empty
 fields, and is small enough to take only the sequential path. Bugs in quote
 handling never show there: a "" pair across a 16-byte SIMD block (#333),
 worker boundaries inside quoted newlines (#334), escaped quotes left in
-one-thread GROUP BY keys (#338), text MIN/MAX (#339).
+one-thread GROUP BY keys (#338), text MIN/MAX (#339), and literal quotes
+inside unquoted fields (`ab""c` unescaped to `ab"c`, and COUNT(*)'s quote
+parity reading `x"y` as opening a quoted field).
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
-values), one per execution path (engine.zig dispatches on size: under 5 MB
+values, literal quotes in unquoted fields), one per execution path (engine.zig dispatches on size: under 5 MB
 sequential, 5 to 10 MB mmap_engine, over 10 MB parallel), runs a set of
 queries on each at 1 thread, 3 threads and the default, and compares the
 parsed result with DuckDB's. Same seed, same files, same queries.
@@ -51,6 +53,9 @@ QUERIES = [
     ("SELECT id, s, k FROM '{f}' WHERE k = 'multi\nline' AND y > 45", False),
     ("SELECT id, k FROM '{f}' WHERE s LIKE '%\"q\"%' AND y = 7", False),
     ("SELECT DISTINCT k FROM '{f}'", False),
+    ("SELECT s, COUNT(*), SUM(y) FROM '{f}' WHERE s LIKE 'mid%' GROUP BY s", False),
+    ("SELECT COUNT(*) FROM '{f}' WHERE s = 'midalpha\"\"beta'", False),
+    ("SELECT id, s FROM '{f}' WHERE s LIKE 'mid%' ORDER BY s, id LIMIT 40", True),
     ("SELECT id, x FROM '{f}' ORDER BY x DESC, id LIMIT 50", True),
     ("SELECT * FROM '{f}' ORDER BY x, id LIMIT 30", True),
     ("SELECT * FROM '{f}' ORDER BY x DESC, id", True),
@@ -78,6 +83,13 @@ def text_value(r):
     return w
 
 
+def literal_quote_value(r):
+    """An unquoted value with a quote inside it, which is literal: ab""c
+    stays ab""c, as DuckDB reads it. Never starts with a quote, never holds
+    a delimiter or line break, so it is written bare."""
+    return "mid" + r.choice(WORDS) + r.choice(['""', '"', 'x""y']) + r.choice(WORDS)
+
+
 def field(s, r):
     """Quote when needed, and sometimes when not."""
     if any(c in s for c in ',"\n\r') or (s and r.random() < 0.15):
@@ -90,8 +102,14 @@ def write_file(path, rows, r):
         f.write("id,s,k,x,y\n")
         for i in range(1, rows + 1):
             fid = field(str(i), r) if r.random() < 0.02 else str(i)
-            s = "" if r.random() < 0.02 else text_value(r)
-            row = [fid, field(s, r), field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50))]
+            pick = r.random()
+            if pick < 0.02:
+                s_out = ""
+            elif pick < 0.05:
+                s_out = literal_quote_value(r)
+            else:
+                s_out = field(text_value(r), r)
+            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50))]
             f.write(",".join(row) + "\n")
 
 

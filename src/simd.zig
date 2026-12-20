@@ -394,15 +394,27 @@ fn expectSameParse(s: []const u8) !void {
 /// as FieldSplitter returns them; unescaped values come from `alloc`.
 pub fn unescapeSplitFields(alloc: std.mem.Allocator, line: []const u8, fields: [][]const u8) void {
     if (std.mem.indexOfScalar(u8, line, '"') == null) return;
-    const base = @intFromPtr(line.ptr);
-    for (fields) |*f| {
-        if (f.len < 2) continue;
-        const at = @intFromPtr(f.ptr);
-        if (at <= base or at > base + line.len) continue;
-        if (line[at - base - 1] != '"') continue;
-        if (!hasDoubledQuote(f.*)) continue;
-        f.* = unescapeQuotes(alloc, f.*) catch f.*;
-    }
+    unescapeQuotedFields(alloc, line, fields);
+}
+
+/// unescapeSplitFields without its look for a quote in `base` first, for a
+/// caller that already knows the row has one, or whose `base` is a whole
+/// chunk the fields were cut from (searching that on every row would cost
+/// more than the fields themselves). Each field must be a slice of `base`.
+pub fn unescapeQuotedFields(alloc: std.mem.Allocator, base: []const u8, fields: [][]const u8) void {
+    for (fields) |*f| f.* = unescapeQuotedField(alloc, base, f.*);
+}
+
+/// One field of unescapeQuotedFields: `f` unescaped if it opened with a
+/// quote and holds a "" pair, else `f` itself. `f` must be a slice of `base`.
+pub fn unescapeQuotedField(alloc: std.mem.Allocator, base: []const u8, f: []const u8) []const u8 {
+    if (f.len < 2) return f;
+    const b = @intFromPtr(base.ptr);
+    const at = @intFromPtr(f.ptr);
+    if (at <= b or at > b + base.len) return f;
+    if (base[at - b - 1] != '"') return f;
+    if (!hasDoubledQuote(f)) return f;
+    return unescapeQuotes(alloc, f) catch f;
 }
 
 test "unescapeSplitFields unescapes quoted fields only" {

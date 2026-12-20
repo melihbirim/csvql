@@ -337,11 +337,7 @@ pub fn executeMapped(
 
         if (fields.len > 0) {
             _ = unescape_arena.reset(.retain_capacity);
-            for (fields) |*field| {
-                if (simd.hasDoubledQuote(field.*)) {
-                    field.* = simd.unescapeQuotes(unescape_arena.allocator(), field.*) catch field.*;
-                }
-            }
+            simd.unescapeQuotedFields(unescape_arena.allocator(), data, fields);
 
             // Fast WHERE evaluation
             if (query.where_expr) |expr| {
