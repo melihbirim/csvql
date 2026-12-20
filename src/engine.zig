@@ -1809,11 +1809,115 @@ const JoinCollect = struct {
     arena: Allocator,
     gpa: Allocator,
     hidden: []const usize,
-    rows: std.ArrayListUnmanaged([]const []const u8) = .empty,
+    /// ORDER BY keys: each kept row carries their values parsed once.
+    keys: []const ResolvedOrderKey = &.{},
+    rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
     /// ORDER BY with LIMIT and no DISTINCT: only the first OFFSET + LIMIT
     /// rows in sort order are kept, not every joined row.
     top: ?*JoinTopRows = null,
 };
+
+/// A collected JOIN row: output columns then hidden keys (`vals`), each
+/// ORDER BY key's value as a number (`nums`; NaN for a text column, an
+/// empty value or text), and its place in join order (`seq`). Parsing once
+/// here, not in every comparison, was most of a full sort's time.
+const JoinSortRow = struct {
+    vals: []const []const u8,
+    nums: []const f64,
+    seq: u64,
+
+    /// RowSortCtx's order on precomputed numbers: NULLs (empty) first or
+    /// last as the key says, numbers by value when both are, else bytes.
+    fn keyOrder(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) std.math.Order {
+        for (keys, 0..) |k, ki| {
+            const av = a.vals[k.col_idx];
+            const bv = b.vals[k.col_idx];
+            if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
+            if (av.len == 0) continue;
+            const an = a.nums[ki];
+            const bn = b.nums[ki];
+            const o: std.math.Order = if (!std.math.isNan(an) and !std.math.isNan(bn))
+                std.math.order(an, bn)
+            else
+                std.mem.order(u8, av, bv);
+            if (o != .eq) return if (k.order == .desc) o.invert() else o;
+        }
+        return .eq;
+    }
+
+    /// keyOrder, then join order: a total order, so an unstable sort gives
+    /// the stable sort's result.
+    fn before(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) bool {
+        return switch (keyOrder(keys, a, b)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.seq < b.seq,
+        };
+    }
+
+    fn sort(keys: []const ResolvedOrderKey, rows: []JoinSortRow) void {
+        std.sort.pdq(JoinSortRow, rows, keys, before);
+    }
+};
+
+/// Write sorted runs of JOIN rows in merged order: a heap of each run's next
+/// row, a lower run first on ties, so rows equal on every key keep the
+/// order of the chunks (file order), as the sequential stable sort does.
+fn writeMergedJoinRuns(
+    allocator: Allocator,
+    runs: []const []const JoinSortRow,
+    keys: []const ResolvedOrderKey,
+    n_out: usize,
+    writer: *csv.RecordWriter,
+) !void {
+    const Head = struct { run: usize, at: usize };
+    const Ctx = struct {
+        runs: []const []const JoinSortRow,
+        keys: []const ResolvedOrderKey,
+        fn first(c: @This(), a: Head, b: Head) bool {
+            return switch (JoinSortRow.keyOrder(c.keys, c.runs[a.run][a.at], c.runs[b.run][b.at])) {
+                .lt => true,
+                .gt => false,
+                .eq => a.run < b.run,
+            };
+        }
+    };
+    const c = Ctx{ .runs = runs, .keys = keys };
+    var heap = std.ArrayListUnmanaged(Head){};
+    defer heap.deinit(allocator);
+    for (runs, 0..) |r, ri| if (r.len > 0) try heap.append(allocator, .{ .run = ri, .at = 0 });
+    // Min-heap on `first`.
+    const siftDown = struct {
+        fn f(h: []Head, ctx: Ctx, start: usize) void {
+            var i = start;
+            while (true) {
+                var m = i;
+                const l = 2 * i + 1;
+                const r = l + 1;
+                if (l < h.len and ctx.first(h[l], h[m])) m = l;
+                if (r < h.len and ctx.first(h[r], h[m])) m = r;
+                if (m == i) return;
+                std.mem.swap(Head, &h[i], &h[m]);
+                i = m;
+            }
+        }
+    }.f;
+    var i = heap.items.len / 2;
+    while (i > 0) {
+        i -= 1;
+        siftDown(heap.items, c, i);
+    }
+    while (heap.items.len > 0) {
+        const top = &heap.items[0];
+        try writer.writeRecord(runs[top.run][top.at].vals[0..n_out]);
+        top.at += 1;
+        if (top.at == runs[top.run].len) {
+            heap.items[0] = heap.items[heap.items.len - 1];
+            heap.items.len -= 1;
+        }
+        siftDown(heap.items, c, 0);
+    }
+}
 
 /// The best `cap` rows of a JOIN in ORDER BY order, as a heap whose root is
 /// the worst row kept. Rows equal on every key keep join order (`seq`), so
@@ -1960,7 +2064,9 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             const row = try c.arena.alloc([]const u8, n_out + c.hidden.len);
             for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.arena.dupe(u8, merged[midx]);
             for (c.hidden, 0..) |midx, hi| row[n_out + hi] = try c.arena.dupe(u8, merged[midx]);
-            try c.rows.append(c.gpa, row);
+            const nums = try c.arena.alloc(f64, c.keys.len);
+            for (c.keys, nums) |k, *n| n.* = if (k.text) std.math.nan(f64) else simd.parseFloatFast(row[k.col_idx]) catch std.math.nan(f64);
+            try c.rows.append(c.gpa, .{ .vals = row, .nums = nums, .seq = c.rows.items.len });
             return;
         }
         if (ctx.limit == 0) return error.LimitReached; // stop before the first write (#111)
@@ -2021,6 +2127,20 @@ const JoinWorkerCtx = struct {
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// ORDER BY without LIMIT: keep this chunk's rows (output columns, then
+    /// the merged-row values at `hidden`) in `rows`, sorted by `sort_keys`,
+    /// for the main thread to merge. Nothing is written to `file`.
+    sort_keys: ?[]const ResolvedOrderKey = null,
+    hidden: []const usize = &.{},
+    rows_arena: ?std.heap.ArenaAllocator = null,
+    rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
+
+    fn freeRows(self: *JoinWorkerCtx) void {
+        self.rows.deinit(self.parent_allocator);
+        self.rows = .empty;
+        if (self.rows_arena) |*a| a.deinit();
+        self.rows_arena = null;
+    }
 };
 
 fn joinWorker(w: *JoinWorkerCtx) void {
@@ -2066,6 +2186,12 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         .max_rows = w.opts.max_join_rows,
         .produced = w.produced,
     };
+    var collect: JoinCollect = undefined;
+    if (w.sort_keys != null) {
+        w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
+        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.? };
+        ctx.collect = &collect;
+    }
 
     var splitter = simd.FieldSplitter.init(w.parent_allocator);
     defer splitter.deinit();
@@ -2092,6 +2218,11 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     }
     // This loop reads past chunk_end to finish its last record.
     w.stop = @min(pos, w.data.len);
+    if (w.sort_keys) |keys| {
+        w.rows = collect.rows;
+        // Rows equal on every key keep file order in the chunk (seq).
+        JoinSortRow.sort(keys, w.rows.items);
+    }
     try writer.finish();
     try writer.flush();
 }
@@ -2572,100 +2703,6 @@ fn executeJoinImpl(
     // header (headerless base row 0 is handled by the sequential path).
     // ORDER BY and DISTINCT need every row before the first is written.
     const buffered = query.order_by != null or query.distinct;
-    parallel: {
-        if (buffered) break :parallel;
-        if (opts.format != .csv) break :parallel;
-        if (opts.no_input_header) break :parallel;
-        if (query.limit >= 0) break :parallel;
-        if (query.offset > 0) break :parallel;
-        const nthreads = options_mod.effectiveThreadCount(opts);
-        if (nthreads <= 1) break :parallel;
-        const base_size = (base_file.stat() catch break :parallel).size;
-        if (base_size < 8 * 1024 * 1024) break :parallel; // small base: sequential is fine
-
-        const base_data = file_map.map(base_file, base_size) catch break :parallel;
-        defer file_map.unmap(base_data);
-        const header_nl = std.mem.indexOfScalar(u8, base_data, '\n') orelse break :parallel;
-        var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, nthreads, opts.delimiter);
-
-        const workers = try aa.alloc(JoinWorkerCtx, nthreads);
-        const threads = try aa.alloc(std.Thread, nthreads);
-        retry: while (true) {
-            join_rows_produced.store(0, .monotonic);
-            for (0..nthreads) |i| {
-                const wfile = try memfile.createMemoryBackedFile(aa, "join");
-                workers[i] = .{
-                    .data = base_data,
-                    .chunk_start = plan.start(i),
-                    .chunk_end = plan.end(i),
-                    .delimiter = opts.delimiter,
-                    .base_w = base_w,
-                    .total_w = total_w,
-                    .right_maps = right_maps,
-                    .left_key_idxs = left_key_idxs,
-                    .right_ws = right_ws,
-                    .left_outer = left_outer,
-                    .n_steps = joins.len,
-                    .final_headers = final_headers,
-                    .output_indices = output_indices.items,
-                    .where_merged_idx = where_merged_idx,
-                    .where_expr = query.where_expr,
-                    .col_map = &col_map,
-                    .file = wfile,
-                    .opts = opts,
-                    .parent_allocator = allocator,
-                    .produced = &join_rows_produced,
-                };
-            }
-            for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
-            for (threads) |t| t.join();
-            for (workers) |wk| if (wk.err) |e| return e;
-            if (!try plan.acceptWorkers(workers)) {
-                for (workers) |wk| wk.file.close();
-                continue :retry;
-            }
-
-            // Header is already buffered above; flush it, then append each worker's rows.
-            try writer.flush();
-            var copy_buf: [64 * 1024]u8 = undefined;
-            for (workers) |wk| {
-                const tf = wk.file;
-                defer tf.close();
-                try tf.seekTo(0);
-                while (true) {
-                    const n = try tf.read(&copy_buf);
-                    if (n == 0) break;
-                    try output_file.writeAll(copy_buf[0..n]);
-                }
-            }
-            return;
-        }
-    }
-
-    var merged_row = try aa.alloc([]const u8, total_w);
-    const output_row = try aa.alloc([]const u8, output_indices.items.len);
-
-    var ctx = JoinCtx{
-        .right_maps = right_maps,
-        .left_key_idxs = left_key_idxs,
-        .right_ws = right_ws,
-        .left_outer = left_outer,
-        .n_steps = joins.len,
-        .final_headers = final_headers,
-        .output_indices = output_indices.items,
-        .output_row = output_row,
-        .where_merged_idx = where_merged_idx,
-        .where_expr = query.where_expr,
-        .col_map = &col_map,
-        .writer = &writer,
-        .rows_written = 0,
-        .rows_skipped = 0,
-        .limit = query.limit,
-        .offset = query.offset,
-        .allocator = allocator,
-        .max_rows = opts.max_join_rows,
-        .produced = &join_rows_produced,
-    };
 
     // ORDER BY keys over the collected rows, and the merged-row values the
     // keys need that SELECT leaves out.
@@ -2724,6 +2761,127 @@ fn executeJoinImpl(
             }
         }
         collect.hidden = hidden.items;
+        collect.keys = join_keys.items;
+    }
+
+    // ORDER BY without LIMIT or DISTINCT sorts on the workers and merges.
+    const parallel_sort = query.order_by != null and query.limit < 0 and !query.distinct;
+    parallel: {
+        if (buffered and !parallel_sort) break :parallel;
+        if (opts.format != .csv) break :parallel;
+        if (opts.no_input_header) break :parallel;
+        if (query.limit >= 0) break :parallel;
+        if (query.offset > 0) break :parallel;
+        const nthreads = options_mod.effectiveThreadCount(opts);
+        if (nthreads <= 1) break :parallel;
+        const base_size = (base_file.stat() catch break :parallel).size;
+        if (base_size < 8 * 1024 * 1024) break :parallel; // small base: sequential is fine
+
+        const base_data = file_map.map(base_file, base_size) catch break :parallel;
+        defer file_map.unmap(base_data);
+        const header_nl = std.mem.indexOfScalar(u8, base_data, '\n') orelse break :parallel;
+        var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, nthreads, opts.delimiter);
+
+        const workers = try aa.alloc(JoinWorkerCtx, nthreads);
+        const threads = try aa.alloc(std.Thread, nthreads);
+        retry: while (true) {
+            join_rows_produced.store(0, .monotonic);
+            for (0..nthreads) |i| {
+                const wfile = try memfile.createMemoryBackedFile(aa, "join");
+                workers[i] = .{
+                    .data = base_data,
+                    .chunk_start = plan.start(i),
+                    .chunk_end = plan.end(i),
+                    .delimiter = opts.delimiter,
+                    .base_w = base_w,
+                    .total_w = total_w,
+                    .right_maps = right_maps,
+                    .left_key_idxs = left_key_idxs,
+                    .right_ws = right_ws,
+                    .left_outer = left_outer,
+                    .n_steps = joins.len,
+                    .final_headers = final_headers,
+                    .output_indices = output_indices.items,
+                    .where_merged_idx = where_merged_idx,
+                    .where_expr = query.where_expr,
+                    .col_map = &col_map,
+                    .file = wfile,
+                    .opts = opts,
+                    .parent_allocator = allocator,
+                    .produced = &join_rows_produced,
+                    .sort_keys = if (parallel_sort) join_keys.items else null,
+                    .hidden = hidden.items,
+                };
+            }
+            for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
+            for (threads) |t| t.join();
+            for (workers) |wk| if (wk.err) |e| {
+                for (workers) |*x| x.freeRows();
+                return e;
+            };
+            if (!try plan.acceptWorkers(workers)) {
+                for (workers) |*wk| {
+                    wk.file.close();
+                    wk.freeRows();
+                }
+                continue :retry;
+            }
+            if (parallel_sort) {
+                defer for (workers) |*wk| {
+                    wk.file.close();
+                    wk.freeRows();
+                };
+                const runs = try aa.alloc([]const JoinSortRow, nthreads);
+                for (workers, runs) |wk, *r| r.* = wk.rows.items;
+                try writeMergedJoinRuns(allocator, runs, join_keys.items, output_indices.items.len, &writer);
+                try writer.finish();
+                try writer.flush();
+                return;
+            }
+
+            // Header is already buffered above; flush it, then append each worker's rows.
+            try writer.flush();
+            var copy_buf: [64 * 1024]u8 = undefined;
+            for (workers) |wk| {
+                const tf = wk.file;
+                defer tf.close();
+                try tf.seekTo(0);
+                while (true) {
+                    const n = try tf.read(&copy_buf);
+                    if (n == 0) break;
+                    try output_file.writeAll(copy_buf[0..n]);
+                }
+            }
+            return;
+        }
+    }
+
+    var merged_row = try aa.alloc([]const u8, total_w);
+    const output_row = try aa.alloc([]const u8, output_indices.items.len);
+
+    var ctx = JoinCtx{
+        .right_maps = right_maps,
+        .left_key_idxs = left_key_idxs,
+        .right_ws = right_ws,
+        .left_outer = left_outer,
+        .n_steps = joins.len,
+        .final_headers = final_headers,
+        .output_indices = output_indices.items,
+        .output_row = output_row,
+        .where_merged_idx = where_merged_idx,
+        .where_expr = query.where_expr,
+        .col_map = &col_map,
+        .writer = &writer,
+        .rows_written = 0,
+        .rows_skipped = 0,
+        .limit = query.limit,
+        .offset = query.offset,
+        .allocator = allocator,
+        .max_rows = opts.max_join_rows,
+        .produced = &join_rows_produced,
+    };
+
+    if (buffered) {
         ctx.collect = &collect;
         if (query.order_by != null and query.limit >= 0 and !query.distinct) {
             top = .{
@@ -2751,13 +2909,10 @@ fn executeJoinImpl(
 
     if (buffered) {
         if (top) |*t| {
-            for (t.sorted()) |e| try collect.rows.append(allocator, e.row);
+            for (t.sorted()) |e| try collect.rows.append(allocator, .{ .vals = e.row, .nums = &.{}, .seq = e.seq });
         }
         const rows = collect.rows.items;
-        if (top == null and join_keys.items.len > 0) {
-            // Stable: rows equal on every key keep join order.
-            std.mem.sort([]const []const u8, rows, RowSortCtx{ .keys = join_keys.items }, RowSortCtx.lessThan);
-        }
+        if (top == null and join_keys.items.len > 0) JoinSortRow.sort(join_keys.items, rows);
         const n_out = output_indices.items.len;
         var seen = std.StringHashMap(void).init(allocator);
         defer seen.deinit();
@@ -2765,7 +2920,8 @@ fn executeJoinImpl(
         defer key_buf.deinit(allocator);
         var skipped: i64 = 0;
         var written: i64 = 0;
-        for (rows) |row| {
+        for (rows) |r| {
+            const row = r.vals;
             if (query.limit >= 0 and written >= query.limit) break;
             if (query.distinct) {
                 // Distinct on the output columns; length-prefixed so no
@@ -13422,8 +13578,30 @@ test "JOIN applies ORDER BY, DISTINCT, OFFSET and LIMIT" {
         const last = rows - 1; // k = last % 4 = 3: unmatched
         const top_desc = try std.fmt.allocPrint(allocator, "id,w\n{d},\n{d},a\n{d},b\n", .{ last - 1, last - 2, last - 3 });
         defer allocator.free(top_desc);
+        // Full sorts (no LIMIT: the parallel probe sorts per chunk and
+        // merges). By w: a (k1), b (k0), then NULL (k2), each in file order.
+        var by_w: std.ArrayList(u8) = .empty;
+        defer by_w.deinit(allocator);
+        try by_w.appendSlice(allocator, "id,w\n");
+        for ([_]struct { k: usize, w: []const u8 }{ .{ .k = 1, .w = "a" }, .{ .k = 0, .w = "b" }, .{ .k = 2, .w = "" } }) |g| {
+            var id = g.k;
+            while (id < rows) : (id += 4) try by_w.print(allocator, "{d},{s}\n", .{ id, g.w });
+        }
+        // By s DESC as text ("9" > "10" > "007"), id DESC; s not selected.
+        var by_s: std.ArrayList(u8) = .empty;
+        defer by_s.deinit(allocator);
+        try by_s.appendSlice(allocator, "id\n");
+        for ([_]usize{ 2, 0, 1 }) |k| {
+            var id = (rows - 4) + k;
+            while (true) : (id -= 4) {
+                try by_s.print(allocator, "{d}\n", .{id});
+                if (id < 4) break;
+            }
+        }
         const cases = [_][2][]const u8{
             .{ "SELECT a.id, b.w FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY a.id DESC LIMIT 3", top_desc },
+            .{ "SELECT a.id, b.w FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.w", by_w.items },
+            .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.s DESC, a.id DESC", by_s.items },
             .{ "SELECT a.id FROM '{s}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY b.w NULLS FIRST, a.id LIMIT 3", "id\n2\n3\n6\n" },
             .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.s, a.id LIMIT 2 OFFSET 1", "id\n5\n9\n" },
             .{ "SELECT DISTINCT b.w FROM '{s}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY b.w DESC", "w\nb\na\n\"\"\n" },
