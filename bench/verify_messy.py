@@ -8,13 +8,16 @@ handling never show there: a "" pair across a 16-byte SIMD block (#333),
 worker boundaries inside quoted newlines (#334), escaped quotes left in
 one-thread GROUP BY keys (#338), text MIN/MAX (#339), and literal quotes
 inside unquoted fields (`ab""c` unescaped to `ab"c`, and COUNT(*)'s quote
-parity reading `x"y` as opening a quoted field).
+parity reading `x"y` as opening a quoted field), and blank lines: DuckDB skips
+them in a file with several columns and reads them as a NULL row in a file
+with one, where csvql's paths disagreed with it and with each other.
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
-values, literal quotes in unquoted fields), one per execution path (engine.zig dispatches on size: under 5 MB
-sequential, 5 to 10 MB mmap_engine, over 10 MB parallel), runs a set of
-queries on each at 1 thread, 3 threads and the default, and compares the
+values, literal quotes in unquoted fields, blank lines), one per execution
+path (engine.zig dispatches on size: under 5 MB sequential, 5 to 10 MB
+mmap_engine, over 10 MB parallel), plus three one-column files with blank
+lines, runs a set of queries on each at 1 thread, 3 threads and the default, and compares the
 parsed result with DuckDB's. Same seed, same files, same queries.
 
 usage: bench/verify_messy.py [--seed N] [--csvql PATH] [--duckdb PATH] [--keep DIR]
@@ -62,6 +65,26 @@ QUERIES = [
     ("SELECT id, s FROM '{f}' ORDER BY id DESC", True),
     ("SELECT * FROM '{f}' WHERE y = -50", False),
     ("SELECT s FROM '{f}' WHERE id % 1000 = 7", False),
+    ("SELECT id, y FROM '{f}'", False),
+]
+
+# A file with one column, where DuckDB reads a blank line as a row whose
+# value is NULL (with two or more columns it skips the line). Same three
+# sizes, so each path meets blank lines either way.
+FILES1 = [
+    ("seq1", 60_000, 0, 5 * 1024 * 1024),
+    ("mmap1", 900_000, 5 * 1024 * 1024, 10 * 1024 * 1024),
+    ("par1", 1_800_000, 10 * 1024 * 1024, 1 << 40),
+]
+
+QUERIES1 = [
+    ("SELECT COUNT(*) FROM '{f}'", False),
+    ("SELECT COUNT(v) FROM '{f}'", False),
+    ("SELECT v, COUNT(*) FROM '{f}' GROUP BY v", False),
+    ("SELECT DISTINCT v FROM '{f}'", False),
+    ("SELECT * FROM '{f}'", False),
+    ("SELECT COUNT(*) FROM '{f}' WHERE v LIKE 'a%'", False),
+    ("SELECT v FROM '{f}' ORDER BY v DESC LIMIT 20", True),
 ]
 
 THREADS = [["--threads", "1"], ["--threads", "3"], []]
@@ -101,6 +124,10 @@ def write_file(path, rows, r):
     with open(path, "w", newline="") as f:
         f.write("id,s,k,x,y\n")
         for i in range(1, rows + 1):
+            # Blank lines, which a file with several columns skips: one
+            # right after the header, runs of them, and some at the end.
+            if i == 1 or r.random() < 0.01:
+                f.write("\n" * r.choice([1, 1, 1, 2, 3]))
             fid = field(str(i), r) if r.random() < 0.02 else str(i)
             pick = r.random()
             if pick < 0.02:
@@ -111,6 +138,21 @@ def write_file(path, rows, r):
                 s_out = field(text_value(r), r)
             row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50))]
             f.write(",".join(row) + "\n")
+        f.write("\n\n")
+
+
+def write_file1(path, rows, r):
+    with open(path, "w", newline="") as f:
+        f.write("v\n")
+        for i in range(1, rows + 1):
+            pick = r.random()
+            if i == 1 or pick < 0.02:
+                f.write("\n")  # a row whose value is NULL
+            elif pick < 0.03:
+                f.write("\"\"\n")  # quoted empty
+            else:
+                f.write(field(r.choice(WORDS) + "-" + str(i % 97), r) + "\n")
+        f.write("\n")
 
 
 def norm(v):
@@ -150,14 +192,16 @@ def main():
     r = random.Random(args.seed)
     total = fails = 0
     try:
-        for name, rows, lo, hi in FILES:
+        jobs = [(n, rows, lo, hi, write_file, QUERIES) for n, rows, lo, hi in FILES]
+        jobs += [(n, rows, lo, hi, write_file1, QUERIES1) for n, rows, lo, hi in FILES1]
+        for name, rows, lo, hi, writer, queries in jobs:
             path = os.path.join(work, f"{name}.csv")
-            write_file(path, rows, r)
+            writer(path, rows, r)
             size = os.path.getsize(path)
             if not lo <= size < hi:
                 print(f"FAIL {name}.csv is {size} bytes, outside [{lo}, {hi}): it would not take the {name} path")
                 return 1
-            for sql_t, ordered in QUERIES:
+            for sql_t, ordered in queries:
                 sql = sql_t.format(f=path)
                 for threads in THREADS:
                     total += 1

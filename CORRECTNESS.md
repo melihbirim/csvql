@@ -62,11 +62,14 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
 - **Messy-quoting differential** (`bench/verify_messy.py`, per PR): the fixture above
   has no quotes, embedded newlines or empty fields. This script writes three files
   with quoted delimiters, `""` escapes, quoted newlines, empty fields, needlessly
-  quoted values and literal quotes inside unquoted fields (`ab""c`), sized for each execution path (under 5 MB, 5 to 10 MB, over 10 MB),
-  and compares 20 queries (scalar and `GROUP BY` aggregates, text `MIN`/`MAX`,
-  `DISTINCT`, filters on quoted values, full and top-N sorts) at `--threads 1`, `3`
-  and the default against DuckDB: 180 comparisons per seed. Run against the builds
-  before #334, #338, #339 and the literal-quote fix it fails on each of those bugs.
+  quoted values, literal quotes inside unquoted fields (`ab""c`) and blank lines,
+  sized for each execution path (under 5 MB, 5 to 10 MB, over 10 MB), and compares
+  21 queries (scalar and `GROUP BY` aggregates, text `MIN`/`MAX`, `DISTINCT`, filters
+  on quoted values, projections, full and top-N sorts). Three one-column files with
+  blank lines get 7 more, since a blank line is a row there. All at `--threads 1`,
+  `3` and the default against DuckDB: 252 comparisons per seed. Run against the
+  builds before #334, #338, #339, #342 and the blank-line fix it fails on each of
+  those bugs.
   `python3 bench/verify_messy.py --seed N --keep DIR` keeps the files to reproduce.
 
 ## Oracle methodology
