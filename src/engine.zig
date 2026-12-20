@@ -1798,6 +1798,18 @@ const JoinCtx = struct {
     /// workers. 0 = no cap; then `produced` is never touched.
     max_rows: u64 = 0,
     produced: ?*std.atomic.Value(u64) = null,
+    /// ORDER BY or DISTINCT: rows are kept here, not written, and sorted,
+    /// deduplicated and cut to OFFSET/LIMIT once the join is done.
+    collect: ?*JoinCollect = null,
+};
+
+/// The rows of a JOIN with ORDER BY or DISTINCT: each the output columns,
+/// then the merged-row values of ORDER BY keys not in SELECT (`hidden`).
+const JoinCollect = struct {
+    arena: Allocator,
+    gpa: Allocator,
+    hidden: []const usize,
+    rows: std.ArrayListUnmanaged([]const []const u8) = .empty,
 };
 
 /// Recursively fill `merged[filled_w..]` from right-table matches for `step_idx`,
@@ -1835,6 +1847,18 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 while (it.next()) |e| try row_map.put(e.key_ptr.*, merged[e.value_ptr.*]);
                 if (!parser.evaluate(expr, row_map)) return;
             }
+        }
+        if (ctx.collect) |c| {
+            if (ctx.max_rows > 0) {
+                if (ctx.produced.?.fetchAdd(1, .monotonic) >= ctx.max_rows) return error.JoinRowLimit;
+            }
+            // Base-row slices are only valid for this row: copy every value.
+            const n_out = ctx.output_indices.len;
+            const row = try c.arena.alloc([]const u8, n_out + c.hidden.len);
+            for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.arena.dupe(u8, merged[midx]);
+            for (c.hidden, 0..) |midx, hi| row[n_out + hi] = try c.arena.dupe(u8, merged[midx]);
+            try c.rows.append(c.gpa, row);
+            return;
         }
         if (ctx.limit == 0) return error.LimitReached; // stop before the first write (#111)
         if (ctx.max_rows > 0) {
@@ -2443,7 +2467,10 @@ fn executeJoinImpl(
     // then concatenate. JOIN output order is undefined, so no ordering is needed.
     // Gated to CSV output (JSON/JSONL need a single wrapping writer) and to a real
     // header (headerless base row 0 is handled by the sequential path).
+    // ORDER BY and DISTINCT need every row before the first is written.
+    const buffered = query.order_by != null or query.distinct;
     parallel: {
+        if (buffered) break :parallel;
         if (opts.format != .csv) break :parallel;
         if (opts.no_input_header) break :parallel;
         if (query.limit >= 0) break :parallel;
@@ -2537,6 +2564,64 @@ fn executeJoinImpl(
         .produced = &join_rows_produced,
     };
 
+    // ORDER BY keys over the collected rows, and the merged-row values the
+    // keys need that SELECT leaves out.
+    var join_keys = std.ArrayListUnmanaged(ResolvedOrderKey){};
+    var hidden = std.ArrayListUnmanaged(usize){};
+    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{} };
+    defer collect.rows.deinit(allocator);
+    if (buffered) {
+        if (query.order_by) |ob| {
+            const n_out = output_indices.items.len;
+            // Each table's columns typed as DuckDB types them, sampled once.
+            const samples = try aa.alloc(?[]bool, alias_ranges.len);
+            @memset(samples, null);
+            var key_list = std.ArrayListUnmanaged(parser.OrderByKey){};
+            try key_list.append(aa, .{ .column = ob.column, .order = ob.order, .nulls_first = ob.nulls_first });
+            for (ob.secondary) |sk| try key_list.append(aa, sk);
+            for (key_list.items) |k| {
+                var pos = std.fmt.parseInt(usize, k.column, 10) catch 0;
+                if (pos == 0) {
+                    // A SELECT column's output name comes first: ORDER BY id
+                    // is the selected a.id even when b has an id too.
+                    var hits: usize = 0;
+                    for (output_header_names.items, 0..) |h, p| {
+                        if (std.ascii.eqlIgnoreCase(h, k.column)) {
+                            hits += 1;
+                            pos = p + 1;
+                        }
+                    }
+                    if (hits > 1) return error.AmbiguousColumnReference;
+                }
+                const midx = if (pos >= 1 and pos <= n_out) output_indices.items[pos - 1] else blk: {
+                    if (std.mem.indexOfScalar(u8, k.column, '.') == null and (bare_count.get(k.column) orelse 0) > 1)
+                        return error.AmbiguousColumnReference;
+                    break :blk col_map.get(k.column) orelse return error.OrderByColumnNotFound;
+                };
+                const col_idx = if (pos >= 1 and pos <= n_out) pos - 1 else if (std.mem.indexOfScalar(usize, output_indices.items, midx)) |p| p else blk: {
+                    const h = std.mem.indexOfScalar(usize, hidden.items, midx) orelse h: {
+                        try hidden.append(aa, midx);
+                        break :h hidden.items.len - 1;
+                    };
+                    break :blk n_out + h;
+                };
+                const text = for (alias_ranges, 0..) |ar, ri| {
+                    if (midx < ar.start or midx >= ar.start + ar.width) continue;
+                    if (samples[ri] == null) {
+                        const path = if (ri == 0) query.file_path else joins[ri - 1].right_file;
+                        const f = try std.fs.cwd().openFile(path, .{});
+                        defer f.close();
+                        samples[ri] = try text_columns.sampleFile(aa, f, opts);
+                    }
+                    break text_columns.columnIsText(samples[ri].?, midx - ar.start);
+                } else false;
+                try join_keys.append(aa, .{ .col_idx = col_idx, .order = k.order, .nulls_first = k.nulls_first, .text = text });
+            }
+        }
+        collect.hidden = hidden.items;
+        ctx.collect = &collect;
+    }
+
     // Headerless: base_hdr_raw is the first data row; stream the rest after it.
     var pending_base: ?[]const []const u8 = if (opts.no_input_header) base_hdr_raw else null;
     while (true) {
@@ -2549,6 +2634,41 @@ fn executeJoinImpl(
             error.LimitReached => break,
             else => return err,
         };
+    }
+
+    if (buffered) {
+        const rows = collect.rows.items;
+        if (join_keys.items.len > 0) {
+            // Stable: rows equal on every key keep join order.
+            std.mem.sort([]const []const u8, rows, RowSortCtx{ .keys = join_keys.items }, RowSortCtx.lessThan);
+        }
+        const n_out = output_indices.items.len;
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        var key_buf = std.ArrayListUnmanaged(u8){};
+        defer key_buf.deinit(allocator);
+        var skipped: i64 = 0;
+        var written: i64 = 0;
+        for (rows) |row| {
+            if (query.limit >= 0 and written >= query.limit) break;
+            if (query.distinct) {
+                // Distinct on the output columns; length-prefixed so no
+                // value can run into the next.
+                key_buf.clearRetainingCapacity();
+                for (row[0..n_out]) |v| {
+                    try key_buf.writer(allocator).print("{d}:", .{v.len});
+                    try key_buf.appendSlice(allocator, v);
+                }
+                if (seen.contains(key_buf.items)) continue;
+                try seen.put(try aa.dupe(u8, key_buf.items), {});
+            }
+            if (skipped < query.offset) {
+                skipped += 1;
+                continue;
+            }
+            try writer.writeRecord(row[0..n_out]);
+            written += 1;
+        }
     }
 
     try writer.finish();
@@ -13156,5 +13276,56 @@ test "NULLS FIRST survives the alias rewrite of a JOIN with GROUP BY" {
         const got = try runLargeQueryForTest(allocator, &tmp, sql, .{});
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "JOIN applies ORDER BY, DISTINCT, OFFSET and LIMIT" {
+    // The join streamed rows straight out: ORDER BY and DISTINCT were
+    // ignored and LIMIT took the first rows found. A base under and over the
+    // 8 MB parallel-probe threshold, 1 and 4 threads.
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 2_000, 200_000 }) |rows| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,k,pad\n");
+            // k cycles k0..k3; k3 has no right row.
+            for (0..rows) |i| try w.print("{d},k{d},padding-to-make-the-file-large-enough-for-parallel\n", .{ i, i % 4 });
+            try w.flush();
+        }
+        if (rows > 2_000) try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 8 << 20);
+        // s is text to DuckDB (007): "007" < "10" < "9". w is empty for k2.
+        try tmp.dir.writeFile(.{ .sub_path = "jr.csv", .data = "k,w,s\nk0,b,10\nk1,a,007\nk2,,9\n" });
+        var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const rp = try tmp.dir.realpath("jr.csv", &rp_buf);
+        const last = rows - 1; // k = last % 4 = 3: unmatched
+        const top_desc = try std.fmt.allocPrint(allocator, "id,w\n{d},\n{d},a\n{d},b\n", .{ last - 1, last - 2, last - 3 });
+        defer allocator.free(top_desc);
+        const cases = [_][2][]const u8{
+            .{ "SELECT a.id, b.w FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY a.id DESC LIMIT 3", top_desc },
+            .{ "SELECT a.id FROM '{s}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY b.w NULLS FIRST, a.id LIMIT 3", "id\n2\n3\n6\n" },
+            .{ "SELECT a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.s, a.id LIMIT 2 OFFSET 1", "id\n5\n9\n" },
+            .{ "SELECT DISTINCT b.w FROM '{s}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY b.w DESC", "w\nb\na\n\"\"\n" },
+            .{ "SELECT DISTINCT a.k, b.s FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY 2", "k,s\nk1,007\nk0,10\nk2,9\n" },
+            // k is in both tables; ORDER BY k names the selected a.k.
+            .{ "SELECT a.k, a.id FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY k DESC, id LIMIT 2", "k,id\nk2,2\nk2,6\n" },
+        };
+        for (cases) |c| {
+            for ([_]usize{ 1, 4 }) |threads| {
+                const sql = try std.mem.replaceOwned(u8, allocator, c[0], "{r}", rp);
+                defer allocator.free(sql);
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+                defer allocator.free(got);
+                std.testing.expectEqualStrings(c[1], got) catch |e| {
+                    std.debug.print("rows={d} threads={d} sql={s}\n", .{ rows, threads, c[0] });
+                    return e;
+                };
+            }
+        }
     }
 }
