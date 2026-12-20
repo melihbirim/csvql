@@ -3058,6 +3058,8 @@ const OptionalSlots = struct {
     values: ?[]?std.ArrayList(f64) = null,
     modes: ?[]?std.StringHashMap(u64) = null,
     concat: ?[]?std.ArrayList([]const u8) = null,
+    text_mins: ?[]?std.ArrayListUnmanaged(u8) = null,
+    text_maxs: ?[]?std.ArrayListUnmanaged(u8) = null,
     means: ?[]f64 = null,
     sum_comps: ?[]f64 = null,
 
@@ -3069,7 +3071,11 @@ const OptionalSlots = struct {
         var needs_concat = false;
         var needs_means = false;
         var needs_comps = false;
+        var needs_text_mins = false;
+        var needs_text_maxs = false;
         for (specs) |spec| switch (spec.func_type) {
+            .min_text => needs_text_mins = true,
+            .max_text => needs_text_maxs = true,
             .count_distinct => needs_distinct = true,
             .median, .quantile => needs_values = true,
             .mode => needs_modes = true,
@@ -3099,6 +3105,8 @@ const OptionalSlots = struct {
             for (c) |*x| x.* = null;
             opt.concat = c;
         }
+        if (!needs_text_mins) opt.text_mins = try nullTexts(ka, n_aggs);
+        if (!needs_text_maxs) opt.text_maxs = try nullTexts(ka, n_aggs);
         if (!needs_means) {
             const m = try ka.alloc(f64, n_aggs);
             @memset(m, 0.0);
@@ -3127,6 +3135,8 @@ const CompactAccum = struct {
     value_lists: []?std.ArrayList(f64), // per-slot numeric values for MEDIAN and QUANTILE (buffers all values)
     mode_counts: []?std.StringHashMap(u64), // per-slot value -> occurrences for MODE (O(distinct) per group)
     concat_lists: []?std.ArrayList([]const u8), // per-slot string values for GROUP_CONCAT
+    text_mins: []?std.ArrayListUnmanaged(u8), // smallest string so far for MIN over a text column
+    text_maxs: []?std.ArrayListUnmanaged(u8), // largest string so far for MAX over a text column
 
     fn init(ka: Allocator, key_vals: [][]const u8, n_aggs: usize, opt: OptionalSlots) !CompactAccum {
         const sums = try ka.alloc(f64, n_aggs);
@@ -3167,6 +3177,8 @@ const CompactAccum = struct {
             for (c) |*cl| cl.* = null;
             break :blk c;
         };
+        const text_mins = opt.text_mins orelse try nullTexts(ka, n_aggs);
+        const text_maxs = opt.text_maxs orelse try nullTexts(ka, n_aggs);
         @memset(sums, 0.0);
         @memset(sum_sqs, 0.0);
         @memset(sum_counts, 0);
@@ -3188,9 +3200,83 @@ const CompactAccum = struct {
             .value_lists = value_lists,
             .mode_counts = mode_counts,
             .concat_lists = concat_lists,
+            .text_mins = text_mins,
+            .text_maxs = text_maxs,
         };
     }
 };
+
+fn nullTexts(ka: Allocator, n: usize) ![]?std.ArrayListUnmanaged(u8) {
+    const t = try ka.alloc(?std.ArrayListUnmanaged(u8), n);
+    for (t) |*x| x.* = null;
+    return t;
+}
+
+/// Keep `v` in `slot` if it is the smallest (`want = .lt`) or largest
+/// (`want = .gt`) string seen so far. Empty values are NULL and skipped. The
+/// slot's buffer is reused, so a column sorted the "wrong" way costs no more
+/// memory than its longest value.
+fn textKeep(ka: Allocator, slot: *?std.ArrayListUnmanaged(u8), v: []const u8, comptime want: std.math.Order) !void {
+    if (v.len == 0) return;
+    if (slot.*) |*cur| {
+        if (std.mem.order(u8, v, cur.items) != want) return;
+        cur.clearRetainingCapacity();
+        try cur.appendSlice(ka, v);
+    } else {
+        var l = std.ArrayListUnmanaged(u8){};
+        try l.appendSlice(ka, v);
+        slot.* = l;
+    }
+}
+
+/// Fold a worker's text MIN/MAX slots into the merged accumulator's.
+fn textMerge(ka: Allocator, dst: *CompactAccum, src: *const CompactAccum, i: usize) !void {
+    if (src.text_mins[i]) |s| try textKeep(ka, &dst.text_mins[i], s.items, .lt);
+    if (src.text_maxs[i]) |s| try textKeep(ka, &dst.text_maxs[i], s.items, .gt);
+}
+
+/// MIN/MAX of a plain column, as DuckDB does them: DuckDB types each column
+/// from a sample of its rows, and over a text column MIN/MAX compare strings.
+/// csvql has no column types, so it looks at the same kind of sample (the
+/// first 20,480 rows): a column where a non-empty value there is not a number
+/// gets the text MIN/MAX. Arithmetic, CASE and ROUND arguments stay numeric.
+fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_start: usize, delimiter: u8) !void {
+    const eligible = struct {
+        fn f(s: AggSpec) bool {
+            return (s.func_type == .min or s.func_type == .max) and s.col_idx != null and
+                s.arith == null and s.case_when == null and s.round_digits == null;
+        }
+    }.f;
+    for (specs) |s| {
+        if (eligible(s)) break;
+    } else return;
+
+    const is_text = try allocator.alloc(bool, specs.len);
+    defer allocator.free(is_text);
+    @memset(is_text, false);
+    var splitter = simd.FieldSplitter.init(allocator);
+    defer splitter.deinit();
+    var pos = data_start;
+    var rows: usize = 0;
+    while (pos < data.len and rows < 20_480) : (rows += 1) {
+        const start = pos;
+        const nl = csv.findRecordEnd(data, pos, delimiter);
+        var end = nl orelse data.len;
+        pos = if (nl) |n| n + 1 else data.len;
+        if (end > start and data[end - 1] == '\r') end -= 1;
+        if (end <= start) continue;
+        const rec = try splitter.split(data[start..end], delimiter);
+        for (specs, is_text) |s, *t| {
+            if (t.* or !eligible(s)) continue;
+            const c = s.col_idx.?;
+            if (c >= rec.len or rec[c].len == 0) continue;
+            if (parseNumericFast(rec[c])) |_| {} else |_| t.* = true;
+        }
+    }
+    for (specs, is_text) |*s, t| {
+        if (t) s.func_type = if (s.func_type == .min) .min_text else .max_text;
+    }
+}
 
 /// Fast numeric parser: try fast integer path first (most CSV numbers are
 /// integers), fall back to float.  ~3-4x faster than parseFloat on integer
@@ -4668,6 +4754,7 @@ fn executeScalarAgg(
     var ka = std.heap.ArenaAllocator.init(allocator);
     defer ka.deinit();
     const n_aggs = agg_specs.items.len;
+    try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts.delimiter);
     const empty_keys = try ka.allocator().alloc([]const u8, 0);
     const opt_slots = try OptionalSlots.forSpecs(ka.allocator(), agg_specs.items, n_aggs);
     var accum = try CompactAccum.init(ka.allocator(), empty_keys, n_aggs, opt_slots);
@@ -4779,6 +4866,7 @@ fn executeScalarAgg(
                     accum.sum_counts[i] += partial.sum_counts[i];
                     if (partial.mins[i] < accum.mins[i]) accum.mins[i] = partial.mins[i];
                     if (partial.maxs[i] > accum.maxs[i]) accum.maxs[i] = partial.maxs[i];
+                    try textMerge(ka.allocator(), &accum, partial, i);
                     // Union distinct sets for COUNT(DISTINCT)
                     if (partial.distinct_sets[i] != null) {
                         if (accum.distinct_sets[i] == null)
@@ -4856,6 +4944,12 @@ fn executeScalarAgg(
             accum.count += 1;
             for (agg_specs.items, 0..) |spec, i| {
                 switch (spec.func_type) {
+                    .min_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(ka.allocator(), &accum.text_mins[i], record[cidx], .lt);
+                    },
+                    .max_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(ka.allocator(), &accum.text_maxs[i], record[cidx], .gt);
+                    },
                     .count => {
                         // COUNT(col): only count rows where the column is non-empty.
                         // COUNT(*) (col_idx == null) relies on accum.count above.
@@ -4975,6 +5069,8 @@ fn executeScalarAgg(
 
     for (agg_specs.items, 0..) |spec, i| {
         const s: []u8 = switch (spec.func_type) {
+            .min_text => try allocator.dupe(u8, if (accum.text_mins[i]) |t| t.items else ""),
+            .max_text => try allocator.dupe(u8, if (accum.text_maxs[i]) |t| t.items else ""),
             .count => if (spec.col_idx != null)
                 // COUNT(col): only non-empty values were counted into sum_counts[i]
                 try std.fmt.allocPrint(allocator, "{d}", .{accum.sum_counts[i]})
@@ -5256,7 +5352,10 @@ fn foldPartialGroup(
             .value_lists = new_vl,
             .mode_counts = new_mc,
             .concat_lists = new_cl,
+            .text_mins = try nullTexts(ka, n_aggs),
+            .text_maxs = try nullTexts(ka, n_aggs),
         };
+        for (0..n_aggs) |i| try textMerge(ka, gop.value_ptr, partial, i);
     } else {
         // Existing group: fold arithmetic values
         const accum = gop.value_ptr;
@@ -5267,6 +5366,7 @@ fn foldPartialGroup(
             accum.sum_counts[i] += partial.sum_counts[i];
             if (partial.mins[i] < accum.mins[i]) accum.mins[i] = partial.mins[i];
             if (partial.maxs[i] > accum.maxs[i]) accum.maxs[i] = partial.maxs[i];
+            try textMerge(ka, accum, partial, i);
             // Union distinct sets for COUNT(DISTINCT)
             if (partial.distinct_sets[i] != null) {
                 if (accum.distinct_sets[i] == null)
@@ -5444,6 +5544,12 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: [
     accum.count += 1;
     for (ctx.agg_specs, 0..) |spec, i| {
         switch (spec.func_type) {
+            .min_text => if (spec.col_idx) |cidx| {
+                if (cidx < record.len) try textKeep(aa, &accum.text_mins[i], record[cidx], .lt);
+            },
+            .max_text => if (spec.col_idx) |cidx| {
+                if (cidx < record.len) try textKeep(aa, &accum.text_maxs[i], record[cidx], .gt);
+            },
             .count => {
                 if (spec.col_idx) |cidx| {
                     if (cidx < record.len and record[cidx].len > 0) {
@@ -6173,6 +6279,12 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             ctx.partial_accum.count += 1;
             for (ctx.agg_specs, 0..) |spec, i| {
                 switch (spec.func_type) {
+                    .min_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_mins[i], record[cidx], .lt);
+                    },
+                    .max_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_maxs[i], record[cidx], .gt);
+                    },
                     .count => {
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len and record[cidx].len > 0) {
@@ -6325,6 +6437,12 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             ctx.partial_accum.count += 1;
             for (ctx.agg_specs, 0..) |spec, i| {
                 switch (spec.func_type) {
+                    .min_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_mins[i], record[cidx], .lt);
+                    },
+                    .max_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_maxs[i], record[cidx], .gt);
+                    },
                     .count => {
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len and record[cidx].len > 0) {
@@ -6892,6 +7010,7 @@ fn executeGroupBy(
     try group_map.ensureTotalCapacity(initial_capacity);
 
     const n_aggs = agg_specs.items.len;
+    try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts.delimiter);
     const opt_slots_gb = try OptionalSlots.forSpecs(ka, agg_specs.items, n_aggs);
 
     // Reusable key builder (grows once, then reused without allocation)
@@ -7122,6 +7241,12 @@ fn executeGroupBy(
             accum.count += 1;
             for (agg_specs.items, 0..) |spec, i| {
                 switch (spec.func_type) {
+                    .min_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(ka, &accum.text_mins[i], record[cidx], .lt);
+                    },
+                    .max_text => if (spec.col_idx) |cidx| {
+                        if (cidx < record.len) try textKeep(ka, &accum.text_maxs[i], record[cidx], .gt);
+                    },
                     .count => {
                         // COUNT(col): only count rows where the column is non-empty.
                         // COUNT(*) (col_idx == null) relies on accum.count above.
@@ -7321,6 +7446,8 @@ fn executeGroupBy(
 
         for (agg_specs.items, 0..) |spec, i| {
             const s: []u8 = switch (spec.func_type) {
+                .min_text => try sra.dupe(u8, if (accum.text_mins[i]) |t| t.items else ""),
+                .max_text => try sra.dupe(u8, if (accum.text_maxs[i]) |t| t.items else ""),
                 .count => if (spec.col_idx != null)
                     // COUNT(col): only non-empty values were counted into sum_counts[i]
                     try std.fmt.allocPrint(sra, "{d}", .{accum.sum_counts[i]})
@@ -11861,6 +11988,63 @@ fn runLargeQueryForTest(allocator: Allocator, tmp: *std.testing.TmpDir, sql_tmpl
     try execute(allocator, query, out_file, opts);
     try out_file.seekTo(0);
     return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
+test "MIN and MAX of a text column compare strings, as DuckDB does" {
+    // A column whose values are not all numbers is text: MIN/MAX are the
+    // smallest and largest strings in byte order ("10" before "9", "Z"
+    // before "a"), empty values skipped. A numeric column with empty values
+    // stays numeric (9 before 10).
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "input.csv", .data = "g,t,n\na,pear,9\nb,,10\na,Zebra,\nb,\"x, y\",-3\na,10,4\nb,9,\n" });
+    const cases = [_][2][]const u8{
+        .{ "SELECT MIN(t), MAX(t), MIN(n), MAX(n) FROM '{s}'", "MIN(t),MAX(t),MIN(n),MAX(n)\n10,\"x, y\",-3,10\n" },
+        .{ "SELECT g, MIN(t), MAX(t), MAX(n) FROM '{s}' GROUP BY g ORDER BY g", "g,MIN(t),MAX(t),MAX(n)\na,10,pear,9\nb,9,\"x, y\",10\n" },
+        .{ "SELECT MAX(t) FROM '{s}' WHERE n > 100", "MAX(t)\n\n" },
+    };
+    for (cases) |c| {
+        const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = 1 });
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "MIN and MAX of a text column agree across worker merges" {
+    // Over 10 MiB so the scalar and GROUP BY workers run and their text
+    // slots go through the merges. Each group's smallest and largest names
+    // sit in different parts of the file, so a worker that drops its slot
+    // or a merge that keeps the wrong side changes the answer.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("g,name,pad\n");
+        const n_rows = 300_000;
+        for (0..n_rows) |i| {
+            const name: []const u8 = if (i == 1000) "AAA first" else if (i == n_rows - 1000) "zzz last" else "mmm";
+            try w.print("g{d},{s}{d},padding-to-make-the-file-large\n", .{ i % 3, name, i % 7 });
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
+    const cases = [_][2][]const u8{
+        .{ "SELECT MIN(name), MAX(name) FROM '{s}'", "MIN(name),MAX(name)\nAAA first6,zzz last2\n" },
+        .{ "SELECT g, MIN(name), MAX(name) FROM '{s}' GROUP BY g ORDER BY g", "g,MIN(name),MAX(name)\ng0,mmm0,mmm6\ng1,AAA first6,mmm6\ng2,mmm0,zzz last2\n" },
+    };
+    for (cases) |c| {
+        for ([_]usize{ 1, 2, 4 }) |threads| {
+            const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+            defer allocator.free(got);
+            try std.testing.expectEqualStrings(c[1], got);
+        }
+    }
 }
 
 test "GROUP BY group cache: same result as one thread with colliding keys and map growth" {
