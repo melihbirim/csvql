@@ -9,6 +9,11 @@ pub const AggregateType = enum {
     avg,
     min,
     max,
+    // MIN/MAX over a text column: the smallest/largest string. The parser
+    // never makes these; the engine turns min/max into them when a sample
+    // of the column holds a value that is not a number.
+    min_text,
+    max_text,
     median,
     quantile, // QUANTILE(col, p): interpolated p-th quantile, p in [0, 1]
     mode, // MODE(col): most frequent non-empty value
