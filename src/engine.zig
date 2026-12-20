@@ -12257,7 +12257,7 @@ test "blank lines: skipped with several columns, an empty row with one, on every
                 .{ "SELECT id FROM '{s}'", all_ids.items },
                 // An empty key sorts first, so a blank row would lead.
                 .{ "SELECT id FROM '{s}' ORDER BY id LIMIT 2", "id\n0\n1\n" },
-                .{ "SELECT k, id FROM '{s}' ORDER BY k, id LIMIT 2", "k,id\n,0\nk0,1\n" },
+                .{ "SELECT k, id FROM '{s}' ORDER BY k NULLS FIRST, id LIMIT 2", "k,id\n,0\nk0,1\n" },
             };
             for (cases) |c| {
                 // A JOIN has two paths, sequential under 8 MB and parallel
@@ -12310,7 +12310,7 @@ test "blank lines: skipped with several columns, an empty row with one, on every
             defer allocator.free(count_v1);
             const count_both = try std.fmt.allocPrint(allocator, "COUNT(*),COUNT(v)\n{d},{d}\n", .{ size.single, size.single - n_blank });
             defer allocator.free(count_both);
-            const groups = try std.fmt.allocPrint(allocator, "v,COUNT(*)\n,{d}\nv0-padding-padding,{d}\nv1-padding-padding,{d}\nv2-padding-padding,{d}\n", .{ n_blank, n_v[0], n_v[1], n_v[2] });
+            const groups = try std.fmt.allocPrint(allocator, "v,COUNT(*)\nv0-padding-padding,{d}\nv1-padding-padding,{d}\nv2-padding-padding,{d}\n,{d}\n", .{ n_v[0], n_v[1], n_v[2], n_blank });
             defer allocator.free(groups);
             // A JOIN on a one-column base table keeps its blank rows too.
             try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,w\nv1-padding-padding,a\n" });
@@ -12330,7 +12330,7 @@ test "blank lines: skipped with several columns, an empty row with one, on every
                 .{ "SELECT COUNT(*), COUNT(v) FROM '{s}' WHERE v = 'v1-padding-padding'", count_v1 },
                 .{ "SELECT v, COUNT(*) FROM '{s}' GROUP BY v ORDER BY v", groups },
                 .{ "SELECT * FROM '{s}'", all.items },
-                .{ "SELECT v FROM '{s}' ORDER BY v LIMIT 2", "v\n\"\"\n\"\"\n" },
+                .{ "SELECT v FROM '{s}' ORDER BY v NULLS FIRST LIMIT 2", "v\n\"\"\n\"\"\n" },
                 // Scalar functions, no LIMIT: the parallel scalar path.
                 .{ "SELECT UPPER(v) AS u FROM '{s}' WHERE v = ''", upper_blank.items },
                 .{ join_groups, want_join_groups },
