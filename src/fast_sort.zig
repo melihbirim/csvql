@@ -550,6 +550,134 @@ pub fn mergeSortedRuns(
     std.debug.assert(at == out.len);
 }
 
+/// A row of a multi-column ORDER BY: one sortable value per key, already
+/// oriented (a descending key is stored inverted), so ascending
+/// lexicographic order of `keys` is the sort order, and the row's location
+/// packed as in CompactEntry.
+pub fn MultiKeyEntry(comptime K: usize) type {
+    return extern struct {
+        keys: [K]u64,
+        loc: u64,
+
+        const Self = @This();
+
+        pub fn line(self: Self, data: []const u8) []const u8 {
+            return (CompactEntry{ .key = 0, .loc = self.loc }).line(data);
+        }
+
+        pub fn lessThan(_: void, a: Self, b: Self) bool {
+            inline for (0..K) |i| {
+                if (a.keys[i] != b.keys[i]) return a.keys[i] < b.keys[i];
+            }
+            return false;
+        }
+
+        /// lessThan, then file order: a total order, so an unstable sort
+        /// of one run gives the stable result.
+        pub fn lessThanThenLoc(_: void, a: Self, b: Self) bool {
+            inline for (0..K) |i| {
+                if (a.keys[i] != b.keys[i]) return a.keys[i] < b.keys[i];
+            }
+            return a.loc < b.loc;
+        }
+    };
+}
+
+/// The sortable value of one ORDER BY key: f64ToSortableU64 of `v`, with -0
+/// taken as 0 (a numeric comparison finds them equal), inverted when the
+/// key sorts descending.
+pub fn multiKeyValue(v: f64, descending: bool) u64 {
+    const k = f64ToSortableU64(if (v == 0) 0 else v);
+    return if (descending) ~k else k;
+}
+
+/// mergeSortedRuns for MultiKeyEntry(K) runs each sorted by lessThanThenLoc: equal
+/// rows come out run by run in run order, so consecutive runs of the input
+/// merge into its stable sort.
+pub fn mergeSortedRunsMulti(
+    comptime K: usize,
+    allocator: Allocator,
+    runs: []const []const MultiKeyEntry(K),
+    out: []MultiKeyEntry(K),
+    num_threads: usize,
+) !void {
+    const E = MultiKeyEntry(K);
+    if (runs.len > 256) return error.TooManyRuns;
+    const parts = @max(@as(usize, 1), num_threads);
+
+    const samples_per_run: usize = 64 * parts;
+    var samples = std.ArrayList(E){};
+    defer samples.deinit(allocator);
+    for (runs) |run| {
+        if (run.len == 0) continue;
+        const n = @min(samples_per_run, run.len);
+        for (0..n) |s| try samples.append(allocator, run[s * run.len / n]);
+    }
+    std.mem.sort(E, samples.items, {}, E.lessThan);
+
+    // cuts[p * runs.len + r] = first index in run r not below part p's
+    // starting bound; part 0 starts at 0 and the last part ends at run.len.
+    const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
+    defer allocator.free(cuts);
+    for (0..parts + 1) |p| {
+        for (runs, 0..) |run, r| {
+            cuts[p * runs.len + r] = if (p == 0)
+                0
+            else if (p == parts or samples.items.len == 0)
+                run.len
+            else
+                std.sort.lowerBound(E, run, samples.items[p * samples.items.len / parts], struct {
+                    fn order(bound: E, e: E) std.math.Order {
+                        return if (E.lessThan({}, e, bound)) .gt else if (E.lessThan({}, bound, e)) .lt else .eq;
+                    }
+                }.order);
+        }
+    }
+
+    const Part = struct {
+        runs: []const []const E,
+        cuts: []const usize,
+        p: usize,
+        out: []E,
+
+        fn run(self: @This()) void {
+            const k = self.runs.len;
+            var heads: [256]usize = undefined;
+            var ends: [256]usize = undefined;
+            for (0..k) |r| {
+                heads[r] = self.cuts[self.p * k + r];
+                ends[r] = self.cuts[(self.p + 1) * k + r];
+            }
+            for (self.out) |*slot| {
+                // Smallest row; on a tie the earlier run wins (strict <).
+                var best: usize = k;
+                for (0..k) |r| {
+                    if (heads[r] == ends[r]) continue;
+                    if (best == k or E.lessThan({}, self.runs[r][heads[r]], self.runs[best][heads[best]])) best = r;
+                }
+                slot.* = self.runs[best][heads[best]];
+                heads[best] += 1;
+            }
+        }
+    };
+
+    const threads = try allocator.alloc(std.Thread, parts);
+    defer allocator.free(threads);
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |t| t.join();
+    var at: usize = 0;
+    for (0..parts) |p| {
+        var size: usize = 0;
+        for (0..runs.len) |r| size += cuts[(p + 1) * runs.len + r] - cuts[p * runs.len + r];
+        const part = Part{ .runs = runs, .cuts = cuts, .p = p, .out = out[at..][0..size] };
+        at += size;
+        if (size == 0) continue;
+        threads[spawned] = try std.Thread.spawn(.{}, Part.run, .{part});
+        spawned += 1;
+    }
+    std.debug.assert(at == out.len);
+}
+
 /// First index in `run` (sorted ascending by key ^ xor_mask) whose key is >= `bound`.
 fn lowerBound(run: []const CompactEntry, bound: u64, xor_mask: u64) usize {
     var lo: usize = 0;
@@ -899,4 +1027,48 @@ test "TopKHeap.rejectsDecimal only drops values insert would drop" {
     defer heap.deinit();
     heap.insert(makeSortKey(5, "5", ""));
     try std.testing.expect(!heap.rejectsDecimal("1"));
+}
+
+test "per-run lessThanThenLoc sort and mergeSortedRunsMulti give the stable lexicographic sort" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x3141);
+    const r = prng.random();
+    inline for ([_]usize{ 2, 3 }) |K| {
+        const E = MultiKeyEntry(K);
+        for ([_]usize{ 1, 2, 4, 7 }) |n_runs| {
+            const n = 5000;
+            const rows = try allocator.alloc(E, n);
+            defer allocator.free(rows);
+            for (rows, 0..) |*e, i| {
+                // Few distinct values per key, so most rows tie on some keys;
+                // loc records the input position to check stability.
+                inline for (0..K) |ki| {
+                    const v: f64 = @floatFromInt(r.intRangeAtMost(i32, -3, 3));
+                    e.keys[ki] = multiKeyValue(if (r.boolean()) v else -v * 0.5, ki == 1);
+                }
+                e.loc = i;
+            }
+            const want = try allocator.dupe(E, rows);
+            defer allocator.free(want);
+            std.sort.insertion(E, want, {}, E.lessThan); // stable reference
+
+            const runs = try allocator.alloc([]const E, n_runs);
+            defer allocator.free(runs);
+            for (0..n_runs) |k| {
+                const lo = k * n / n_runs;
+                const hi = (k + 1) * n / n_runs;
+                std.sort.pdq(E, rows[lo..hi], {}, E.lessThanThenLoc);
+                runs[k] = rows[lo..hi];
+            }
+            const got = try allocator.alloc(E, n);
+            defer allocator.free(got);
+            try mergeSortedRunsMulti(K, allocator, runs, got, 3);
+            for (want, got) |w, g| {
+                try std.testing.expectEqual(w.loc, g.loc);
+            }
+        }
+    }
+    // -0 and 0 are one value; a descending key inverts.
+    try std.testing.expectEqual(multiKeyValue(0, false), multiKeyValue(-0.0, false));
+    try std.testing.expect(multiKeyValue(2, true) < multiKeyValue(1, true));
 }

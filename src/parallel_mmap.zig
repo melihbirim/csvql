@@ -82,6 +82,17 @@ const SortWorkerContext = struct {
     compact_failed: *std.atomic.Value(bool),
     /// Sort direction, for sorting `compact` at the end of the scan.
     descending: bool = false,
+    /// Multi-column ORDER BY: the raw column of every key, primary first,
+    /// and each key's direction. Each row stores one oriented u64 per key
+    /// and then its packed location, the layout of
+    /// fast_sort.MultiKeyEntry(K). A key that is not a plain number sets
+    /// `compact_failed`, and the query runs on the sequential engine.
+    multi_cols: []const usize = &.{},
+    multi_desc: []const bool = &.{},
+    multi: std.ArrayListUnmanaged(u64) = .{},
+    /// ORDER BY ... LIMIT: keep only the best `multi_topk` rows, as a
+    /// max-heap in `multi` (worst row first).
+    multi_topk: ?usize = null,
     allocator: Allocator,
     delimiter: u8,
     strict: bool,
@@ -170,6 +181,15 @@ pub fn executeParallelMapped(
             try output_header.append(allocator, out_name);
         }
     }
+    // The multi-column sort can still hand the query to the sequential
+    // engine after this point, which only works while the header sits
+    // unflushed in the writer's buffer. A header that could fill it goes
+    // to the sequential engine now.
+    if (query.order_by) |ob| if (ob.secondary.len > 0) {
+        var header_bytes: usize = 0;
+        for (output_header.items) |h| header_bytes += 2 * h.len + 3;
+        if (header_bytes > 256 * 1024) return error.MultiKeyFallback;
+    };
     try writer.writeHeader(output_header.items, opts.no_header);
 
     if (query.where_expr) |we| try parser.validateWhereExprColumns(we, lower_header);
@@ -228,38 +248,12 @@ pub fn executeParallelMapped(
     if (query.order_by) |order_by| {
         // ===== ORDER BY path: lightweight SortLine entries (zero per-row allocs) =====
 
-        // Find ORDER BY column index in raw CSV header.
-        // Supports positional ("ORDER BY 1") and alias-aware matching.
-        var order_by_raw_idx: ?usize = null;
-
-        // Positional ORDER BY: "ORDER BY 1" → first output column (raw index)
-        const pos_num = std.fmt.parseInt(usize, order_by.column, 10) catch 0;
-        if (pos_num >= 1 and pos_num <= output_indices.items.len) {
-            order_by_raw_idx = output_indices.items[pos_num - 1];
+        if (order_by.secondary.len > 0) {
+            return executeMultiKeySort(allocator, query, data, chunks, lower_header, where_column_idx, output_indices.items, output_header.items, opts, &writer, output_file);
         }
 
-        if (order_by_raw_idx == null) {
-            // Match against output header (supports AS aliases)
-            for (output_header.items, 0..) |hdr, pos| {
-                const lower_hdr = try allocator.alloc(u8, hdr.len);
-                defer allocator.free(lower_hdr);
-                _ = std.ascii.lowerString(lower_hdr, hdr);
-                if (std.mem.eql(u8, lower_hdr, order_by.column)) {
-                    order_by_raw_idx = output_indices.items[pos];
-                    break;
-                }
-            }
-        }
-
-        if (order_by_raw_idx == null) {
-            for (lower_header, 0..) |name, idx| {
-                if (std.mem.eql(u8, name, order_by.column)) {
-                    order_by_raw_idx = idx;
-                    break;
-                }
-            }
-        }
-        if (order_by_raw_idx == null) return error.OrderByColumnNotFound;
+        const order_by_raw_idx = try resolveOrderRawIdx(allocator, order_by.column, output_indices.items, output_header.items, lower_header) orelse
+            return error.OrderByColumnNotFound;
 
         var threads = try allocator.alloc(std.Thread, num_threads);
         defer allocator.free(threads);
@@ -289,7 +283,7 @@ pub fn executeParallelMapped(
                     .query = query,
                     .lower_header = lower_header,
                     .where_column_idx = where_column_idx,
-                    .order_by_col_idx = order_by_raw_idx.?,
+                    .order_by_col_idx = order_by_raw_idx,
                     .result = std.ArrayList(SortLine){},
                     .allocator = allocator,
                     .delimiter = opts.delimiter,
@@ -746,6 +740,162 @@ fn writeSortedParallel(
     }
 }
 
+/// Raw column of an ORDER BY key: a position in the SELECT list
+/// ("ORDER BY 1"), then an output name (AS aliases), then a header name.
+fn resolveOrderRawIdx(
+    allocator: Allocator,
+    column: []const u8,
+    output_indices: []const usize,
+    output_header: []const []const u8,
+    lower_header: []const []const u8,
+) !?usize {
+    const pos_num = std.fmt.parseInt(usize, column, 10) catch 0;
+    if (pos_num >= 1 and pos_num <= output_indices.len) return output_indices[pos_num - 1];
+
+    for (output_header, 0..) |hdr, pos| {
+        const lower_hdr = try allocator.alloc(u8, hdr.len);
+        defer allocator.free(lower_hdr);
+        _ = std.ascii.lowerString(lower_hdr, hdr);
+        if (std.mem.eql(u8, lower_hdr, column)) return output_indices[pos];
+    }
+
+    for (lower_header, 0..) |name, idx| {
+        if (std.mem.eql(u8, name, column)) return idx;
+    }
+    return null;
+}
+
+/// ORDER BY with 2 to max_multi_keys numeric keys, full sort or LIMIT, into
+/// CSV. Each worker stores fixed-size entries (fast_sort.MultiKeyEntry) and
+/// radix-sorts them; the runs are merged in file order, so tied rows keep
+/// file order, as the sequential engine's stable sort does. Returns
+/// error.MultiKeyFallback, before writing any row, for a query or a value
+/// this path does not take; the caller then runs the sequential engine.
+fn executeMultiKeySort(
+    allocator: Allocator,
+    query: parser.Query,
+    data: []const u8,
+    chunks: []const WorkChunk,
+    lower_header: []const []const u8,
+    where_column_idx: ?usize,
+    output_indices: []const usize,
+    output_header: []const []const u8,
+    opts: options_mod.Options,
+    writer: *csv.RecordWriter,
+    output_file: std.fs.File,
+) !void {
+    const ob = query.order_by.?;
+    const num_keys = 1 + ob.secondary.len;
+    if (num_keys > max_multi_keys or query.distinct or opts.format != .csv or
+        chunks.len < 2 or chunks.len > 256) // mergeSortedRunsMulti takes up to 256 runs
+        return error.MultiKeyFallback;
+
+    var cols: [max_multi_keys]usize = undefined;
+    var desc: [max_multi_keys]bool = undefined;
+    cols[0] = try resolveOrderRawIdx(allocator, ob.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
+    desc[0] = ob.order == .desc;
+    for (ob.secondary, 1..) |sk, i| {
+        cols[i] = try resolveOrderRawIdx(allocator, sk.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
+        desc[i] = sk.order == .desc;
+    }
+
+    switch (num_keys) {
+        inline 2...max_multi_keys => |K| return multiKeySortK(K, allocator, query, data, chunks, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]),
+        else => unreachable,
+    }
+}
+
+fn multiKeySortK(
+    comptime K: usize,
+    allocator: Allocator,
+    query: parser.Query,
+    data: []const u8,
+    chunks: []const WorkChunk,
+    lower_header: []const []const u8,
+    where_column_idx: ?usize,
+    output_indices: []const usize,
+    opts: options_mod.Options,
+    writer: *csv.RecordWriter,
+    output_file: std.fs.File,
+    cols: []const usize,
+    desc: []const bool,
+) !void {
+    const Entry = fast_sort.MultiKeyEntry(K);
+    const num_threads = chunks.len;
+    var failed = std.atomic.Value(bool).init(false);
+
+    const contexts = try allocator.alloc(SortWorkerContext, num_threads);
+    defer allocator.free(contexts);
+    const threads = try allocator.alloc(std.Thread, num_threads);
+    defer allocator.free(threads);
+
+    var spawned: usize = 0;
+    defer for (contexts[0..spawned]) |*c| c.multi.deinit(allocator);
+    for (0..num_threads) |i| {
+        contexts[i] = SortWorkerContext{
+            .data = data,
+            .chunk = chunks[i],
+            .query = query,
+            .lower_header = lower_header,
+            .where_column_idx = where_column_idx,
+            .order_by_col_idx = cols[0],
+            .result = std.ArrayList(SortLine){},
+            .allocator = allocator,
+            .delimiter = opts.delimiter,
+            .strict = opts.strict,
+            .compact_failed = &failed,
+            .multi_cols = cols,
+            .multi_desc = desc,
+            .multi_topk = if (query.limit >= 0)
+                @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit))
+            else
+                null,
+        };
+        threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&contexts[i]}) catch |err| {
+            failed.store(true, .monotonic); // stops the workers already running
+            for (threads[0..spawned]) |t| t.join();
+            return err;
+        };
+        spawned += 1;
+    }
+    for (threads) |t| t.join();
+
+    for (contexts) |c| if (c.err) |e| return e;
+    if (failed.load(.monotonic)) return error.MultiKeyFallback;
+
+    var total: usize = 0;
+    for (contexts) |c| total += c.multi.items.len / (K + 1);
+    const merged = try allocator.alloc(Entry, total);
+    defer allocator.free(merged);
+    {
+        const runs = try allocator.alloc([]const Entry, num_threads);
+        defer allocator.free(runs);
+        for (contexts, 0..) |c, i| runs[i] = multiEntries(K, c.multi.items);
+        try fast_sort.mergeSortedRunsMulti(K, allocator, runs, merged, num_threads);
+    }
+    for (contexts) |*c| {
+        c.multi.deinit(allocator);
+        c.multi = .{};
+    }
+
+    const start: usize = @min(total, @as(usize, @intCast(query.offset)));
+    const end: usize = if (query.limit >= 0) @min(total, start + @as(usize, @intCast(query.limit))) else total;
+
+    // The output step reads only each row's location. Rewrite the window as
+    // 16-byte CompactEntry values in place: entry j moves to a lower or the
+    // same address, after entry j itself has been read.
+    const count = end - start;
+    const bytes = std.mem.sliceAsBytes(merged);
+    const rows: []fast_sort.CompactEntry = @alignCast(std.mem.bytesAsSlice(fast_sort.CompactEntry, bytes[0 .. count * @sizeOf(fast_sort.CompactEntry)]));
+    for (0..count) |j| {
+        const loc = merged[start + j].loc;
+        rows[j] = .{ .key = 0, .loc = loc };
+    }
+
+    try writer.flush(); // the header goes out before any row
+    try writeSortedParallel(allocator, .{ .compact = .{ .entries = rows, .data = data } }, output_indices, num_threads, opts.delimiter, output_file);
+}
+
 fn sortWorkerThread(ctx: *SortWorkerContext) void {
     processSortChunk(ctx) catch |err| {
         ctx.err = err;
@@ -758,6 +908,66 @@ fn sortWorkerThread(ctx: *SortWorkerContext) void {
             ctx.err = err;
         };
     }
+    if (ctx.multi_cols.len > 0 and !ctx.compact_failed.load(.monotonic)) {
+        switch (ctx.multi_cols.len) {
+            inline 2...max_multi_keys => |K| {
+                const E = fast_sort.MultiKeyEntry(K);
+                std.sort.pdq(E, multiEntries(K, ctx.multi.items), {}, E.lessThanThenLoc);
+            },
+            else => unreachable,
+        }
+    }
+}
+
+/// Row `a` sorts before row `b`: keys, then file location.
+fn multiRowLess(a: []const u64, b: []const u64) bool {
+    return std.mem.order(u64, a, b) == .lt;
+}
+
+/// Offer `row` to a max-heap of up to `cap` rows of `row.len` u64s each,
+/// stored flat in `heap`, worst row first. Rows come in file order, so a
+/// row that ties the worst on every key is later in the file and loses,
+/// as a stable sort would order it.
+fn multiHeapOffer(allocator: Allocator, heap: *std.ArrayListUnmanaged(u64), row: []const u64, cap: usize) !void {
+    const s = row.len;
+    const items = heap;
+    if (items.items.len < cap * s) {
+        try items.appendSlice(allocator, row);
+        var i = items.items.len / s - 1;
+        while (i > 0) {
+            const p = (i - 1) / 2;
+            if (!multiRowLess(items.items[p * s ..][0..s], items.items[i * s ..][0..s])) break;
+            multiSwap(items.items, p, i, s);
+            i = p;
+        }
+        return;
+    }
+    if (!multiRowLess(row, items.items[0..s])) return;
+    @memcpy(items.items[0..s], row);
+    const n = cap;
+    var i: usize = 0;
+    while (true) {
+        const l = 2 * i + 1;
+        if (l >= n) break;
+        var big = l;
+        const r = l + 1;
+        if (r < n and multiRowLess(items.items[l * s ..][0..s], items.items[r * s ..][0..s])) big = r;
+        if (!multiRowLess(items.items[i * s ..][0..s], items.items[big * s ..][0..s])) break;
+        multiSwap(items.items, i, big, s);
+        i = big;
+    }
+}
+
+fn multiSwap(flat: []u64, a: usize, b: usize, s: usize) void {
+    for (0..s) |k| std.mem.swap(u64, &flat[a * s + k], &flat[b * s + k]);
+}
+
+/// Most ORDER BY keys the parallel multi-column sort takes. More keys run
+/// on the sequential engine.
+const max_multi_keys = 4;
+
+fn multiEntries(comptime K: usize, flat: []u64) []fast_sort.MultiKeyEntry(K) {
+    return @alignCast(std.mem.bytesAsSlice(fast_sort.MultiKeyEntry(K), std.mem.sliceAsBytes(flat)));
 }
 
 /// ORDER BY worker: collects {sort_key, raw_line} with zero per-row allocations
@@ -907,6 +1117,48 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                         continue;
                     }
                 }
+            }
+            if (ctx.multi_cols.len > 0) {
+                // Same rule as compact mode below, for every key.
+                const offset = @intFromPtr(line.ptr) - @intFromPtr(ctx.data.ptr);
+                if (offset >= fast_sort.CompactEntry.max_offset or line.len >= fast_sort.CompactEntry.max_len) {
+                    ctx.compact_failed.store(true, .monotonic);
+                    return;
+                }
+                const stride = ctx.multi_cols.len + 1;
+                var row: [max_multi_keys + 1]u64 = undefined;
+                var rejected = false;
+                for (ctx.multi_cols, ctx.multi_desc, 0..) |col, desc, ki| {
+                    const raw = if (col < field_count) fields[col] else "";
+                    const value: ?f64 = if (simd.hasDoubledQuote(raw))
+                        null
+                    else
+                        simd.parseFloatFast(raw) catch null;
+                    if (value == null or std.math.isNan(value.?)) {
+                        ctx.compact_failed.store(true, .monotonic);
+                        return;
+                    }
+                    row[ki] = fast_sort.multiKeyValue(value.?, desc);
+                    // A full heap's worst row beats this one on the first
+                    // key: the other keys cannot change that. They are
+                    // still parsed when this key is the last one checked.
+                    if (ki == 0) if (ctx.multi_topk) |cap| {
+                        if (cap == 0 or (ctx.multi.items.len == cap * stride and row[0] > ctx.multi.items[0])) {
+                            rejected = true;
+                        }
+                    };
+                }
+                row[stride - 1] = (@as(u64, offset) << 24) | @as(u64, line.len);
+                if (!rejected) {
+                    if (ctx.multi_topk) |cap| {
+                        try multiHeapOffer(ctx.allocator, &ctx.multi, row[0..stride], cap);
+                    } else {
+                        try ctx.multi.appendSlice(ctx.allocator, row[0..stride]);
+                    }
+                }
+                if (ctx.multi.items.len % 65536 < ctx.multi_cols.len + 1 and ctx.compact_failed.load(.monotonic)) return;
+                line_start += line_end + 1;
+                continue;
             }
             if (ctx.compact_mode) {
                 // A number never holds a doubled quote, so a raw value with

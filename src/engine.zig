@@ -818,20 +818,29 @@ fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.
     // Check file size for processing strategy
     const file_stat = try file.stat();
 
-    // Neither mmap path resolves ORDER BY secondary keys — they sort on the
-    // primary column only, which silently returns the wrong row order for
-    // `ORDER BY a, b` on any file over the 5 MB threshold (#223). Only
-    // executeSequential builds a MultiKeyCtx, so multi-key sorts go there
-    // until the fast paths learn to do it. Correct and slow beats fast and
-    // wrong.
+    // mmap_engine does not resolve ORDER BY secondary keys — it sorts on the
+    // primary column only, which returned the wrong row order for
+    // `ORDER BY a, b` on any file over the 5 MB threshold (#223). The
+    // parallel path sorts on every key when they are all numbers, and hands
+    // any other multi-key query back here, before writing a row, as
+    // error.MultiKeyFallback. Those, and every multi-key query below the
+    // parallel threshold, run on executeSequential's MultiKeyCtx.
     const multi_key_order = if (query.order_by) |ob| ob.secondary.len > 0 else false;
 
     // Use parallel memory-mapped I/O for large files (2+ cores, no LIMIT unless ORDER BY)
-    if (!multi_key_order and query.offset == 0 and file_stat.size > 10 * 1024 * 1024 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
+    if (query.offset == 0 and file_stat.size > 10 * 1024 * 1024 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
         const num_threads = options_mod.effectiveThreadCount(opts);
         if (num_threads > 1) {
-            try parallel_mmap.executeParallelMapped(allocator, query, file, output_file, opts);
-            return;
+            if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, opts)) |_| {
+                return;
+            } else |err| switch (err) {
+                error.MultiKeyFallback => {
+                    try file.seekTo(0);
+                    try executeSequential(allocator, query, file, output_file, opts);
+                    return;
+                },
+                else => return err,
+            }
         }
     }
 
@@ -11749,6 +11758,92 @@ test "ORDER BY full sort: tied keys keep file order, and a non-numeric key falls
         defer allocator.free(out);
         try std.testing.expectEqualStrings(expected.written(), out);
     }
+}
+
+fn runLargeQueryForTest(allocator: Allocator, tmp: *std.testing.TmpDir, sql_tmpl: []const u8, opts: options_mod.Options) ![]u8 {
+    var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+    const sql = try std.mem.replaceOwned(u8, allocator, sql_tmpl, "{s}", in_path);
+    defer allocator.free(sql);
+    var query = try parser.parse(allocator, sql);
+    defer query.deinit();
+    const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+    defer out_file.close();
+    try execute(allocator, query, out_file, opts);
+    try out_file.seekTo(0);
+    return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
+test "multi-column ORDER BY on the parallel path writes what the sequential engine writes" {
+    // Over 10 MiB so threads > 1 takes parallel_mmap. Every key has few
+    // distinct values, so rows tie on one key and are ordered by the next,
+    // and many rows tie on all of them and must keep file order. b holds -0
+    // and 0, which compare equal. The sequential engine's MultiKeyCtx is
+    // the reference. name is text, so a query sorting on it, like one with
+    // more keys than the parallel sort takes, runs on the sequential engine.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var w = f.writer(&buf);
+        try w.interface.writeAll("id,a,b,c,name,pad\n");
+        const bs = [_][]const u8{ "-0", "0", "1.5", "-2", "3e1", "7", "0.25" };
+        var x: u64 = 0x2545F4914F6CDD1D;
+        for (0..120_000) |i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            try w.interface.print("{d},{d},{s},{d},n{d}," ++ ("padding-" ** 10) ++ "\n", .{ i, x % 21, bs[(x >> 8) % bs.len], @as(i64, @intCast((x >> 16) % 11)) - 5, (x >> 24) % 100 });
+        }
+        try w.interface.flush();
+        try std.testing.expect(try f.getEndPos() > 10 * 1024 * 1024);
+    }
+
+    const queries = [_][]const u8{
+        "SELECT * FROM '{s}' ORDER BY a, b",
+        "SELECT id, b AS bb FROM '{s}' ORDER BY bb DESC, 1",
+        "SELECT id, a FROM '{s}' ORDER BY c, a DESC, b, id DESC LIMIT 50000",
+        "SELECT * FROM '{s}' WHERE c > 0 ORDER BY b, a DESC LIMIT 1000",
+        "SELECT id, a FROM '{s}' ORDER BY a, b LIMIT 0",
+        "SELECT id FROM '{s}' ORDER BY b DESC, c LIMIT 200000",
+        "SELECT id, name FROM '{s}' ORDER BY a, name LIMIT 5000",
+    };
+    for (queries) |sql| {
+        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        defer allocator.free(want);
+        for ([_]usize{ 3, 4 }) |threads| {
+            const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+            defer allocator.free(got);
+            std.testing.expectEqualStrings(want, got) catch |err| {
+                std.debug.print("query: {s}, threads: {d}\n", .{ sql, threads });
+                return err;
+            };
+        }
+    }
+
+    // The reference itself: a ASC, then b ASC with -0 = 0, then file order.
+    const out = try runLargeQueryForTest(allocator, &tmp, "SELECT id, a, b FROM '{s}' ORDER BY a, b", .{ .threads = 4 });
+    defer allocator.free(out);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    _ = lines.next();
+    var prev: ?[3]f64 = null;
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.splitScalar(u8, line, ',');
+        var cur: [3]f64 = undefined;
+        for (&cur) |*v| v.* = try std.fmt.parseFloat(f64, it.next().?);
+        if (prev) |p| {
+            const in_order = p[1] < cur[1] or (p[1] == cur[1] and (p[2] < cur[2] or (p[2] == cur[2] and p[0] < cur[0])));
+            try std.testing.expect(in_order);
+        }
+        prev = cur;
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 120_000), n);
 }
 
 test "ORDER BY on the parallel path: CRLF, empty fields, key in the last column, quoted rows mixed in" {
