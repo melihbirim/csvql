@@ -519,7 +519,9 @@ awk -v tmp="$TMP" -v total="$total" -v queries_file="$QUERIES_FILE" -v failtsv="
   # the same name. Every identifier below is unique across the whole
   # script on purpose — do not reuse a short name like "f" or "line" again.
   function normalize_field(val,    n, mag, dec) {
-    if (val == "" || val == "NULL") return "NULL"
+    # A one-column empty value is written "" (a blank line would be
+    # skipped by CSV readers): the same empty value.
+    if (val == "" || val == "\"\"" || val == "NULL") return "NULL"
     if (val ~ /^-?[0-9]+(\.[0-9]+)?$/) {
       n = val + 0
       mag = (n < 0) ? -n : n

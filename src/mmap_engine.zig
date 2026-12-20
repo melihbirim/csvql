@@ -58,7 +58,7 @@ fn appendSortEntry(
             // comma, quote or newline in a field.
             for (output_row, 0..) |field, i| {
                 if (i > 0) _ = try a.append(&[_]u8{delimiter});
-                if (std.mem.indexOfAny(u8, field, ",\"\r\n") != null) {
+                if (csv.fieldNeedsQuotes(field, delimiter, output_row.len)) {
                     _ = try a.append("\"");
                     var rest = field;
                     while (std.mem.indexOfScalar(u8, rest, '"')) |q| {
