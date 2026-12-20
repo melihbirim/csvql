@@ -144,6 +144,7 @@ fn csvFieldAtPos(line: []const u8, delimiter: u8, idx: usize) []const u8 {
 const ResolvedOrderKey = struct {
     col_idx: usize,
     order: parser.SortOrder,
+    nulls_first: bool = false,
     /// The output column is text in DuckDB's typing (a text column, a text
     /// MIN/MAX, SUBSTR or STRFTIME): compare strings, never numbers.
     text: bool = false,
@@ -155,6 +156,7 @@ const OrderKeySrc = struct {
     out_idx: ?usize,
     raw_idx: usize,
     order: parser.SortOrder,
+    nulls_first: bool = false,
     /// The key is a text column (text_columns.sample): compare strings, as
     /// DuckDB does, instead of numbers where both values parse as one.
     text: bool = false,
@@ -193,6 +195,10 @@ const MultiKeyCtx = struct {
         for (ctx.keys, 0..) |k, ki| {
             const a_val = csvFieldAtPos(a.sort_key, ctx.delimiter, ki);
             const b_val = csvFieldAtPos(b.sort_key, ctx.delimiter, ki);
+            // An empty value is NULL to DuckDB: first or last whatever the
+            // direction (NULLS LAST unless the key says NULLS FIRST).
+            if ((a_val.len == 0) != (b_val.len == 0)) return (a_val.len == 0) == k.nulls_first;
+            if (a_val.len == 0) continue;
             const a_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(a_val) catch std.math.nan(f64);
             const b_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(b_val) catch std.math.nan(f64);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
@@ -219,6 +225,10 @@ const RowSortCtx = struct {
         for (ctx.keys) |k| {
             const a_val = if (k.col_idx < a.len) a[k.col_idx] else "";
             const b_val = if (k.col_idx < b.len) b[k.col_idx] else "";
+            // An empty value is NULL to DuckDB: first or last whatever the
+            // direction (NULLS LAST unless the key says NULLS FIRST).
+            if ((a_val.len == 0) != (b_val.len == 0)) return (a_val.len == 0) == k.nulls_first;
+            if (a_val.len == 0) continue;
             const a_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(a_val) catch std.math.nan(f64);
             const b_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(b_val) catch std.math.nan(f64);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
@@ -1023,8 +1033,10 @@ fn executeSequential(
         arena = try ArenaBuffer.init(allocator, 16 * 1024 * 1024); // 16MB initial for large result sets
 
         try order_keys.append(allocator, try resolveOrderKeySrc(order_by.column, order_by.order, output_header.items, output_specs.items, lower_header, allocator));
+        order_keys.items[0].nulls_first = order_by.nulls_first;
         for (order_by.secondary) |sk| {
             try order_keys.append(allocator, try resolveOrderKeySrc(sk.column, sk.order, output_header.items, output_specs.items, lower_header, allocator));
+            order_keys.items[order_keys.items.len - 1].nulls_first = sk.nulls_first;
         }
         const is_text = try text_columns.sampleFile(allocator, input_file, opts);
         defer allocator.free(is_text);
@@ -1234,6 +1246,7 @@ fn executeSequential(
                     oe.numeric_key,
                     a.data[oe.sort_key_start..][0..oe.sort_key_len],
                     a.data[oe.line_start..][0..oe.line_len],
+                    fast_sort.nullRadixKey(order_by.order == .desc, order_by.nulls_first),
                 ));
             }
 
@@ -2105,11 +2118,12 @@ fn executeJoinThenAggregate(
     if (query.order_by) |ob| {
         var secondary = try aa.alloc(parser.OrderByKey, ob.secondary.len);
         for (ob.secondary, 0..) |k, i| {
-            secondary[i] = .{ .column = @constCast(try dealiasText(aa, k.column, aliases.items, &dup_names)), .order = k.order };
+            secondary[i] = .{ .column = @constCast(try dealiasText(aa, k.column, aliases.items, &dup_names)), .order = k.order, .nulls_first = k.nulls_first };
         }
         new_order_by = .{
             .column = @constCast(try dealiasText(aa, ob.column, aliases.items, &dup_names)),
             .order = ob.order,
+            .nulls_first = ob.nulls_first,
             .secondary = secondary,
         };
     }
@@ -4550,6 +4564,7 @@ fn executeDistinct(
                     oe.numeric_key,
                     a.data[oe.sort_key_start..][0..oe.sort_key_len],
                     a.data[oe.line_start..][0..oe.line_len],
+                    fast_sort.nullRadixKey(ob.order == .desc, ob.nulls_first),
                 ));
             }
             const limit: ?usize = if (query.limit >= 0) @intCast(query.limit) else null;
@@ -7427,14 +7442,14 @@ fn executeGroupBy(
             .output => |i| i,
             .group_key => |gi| out_len + gi,
         };
-        try order_keys.append(allocator, .{ .col_idx = idx, .order = ob.order });
+        try order_keys.append(allocator, .{ .col_idx = idx, .order = ob.order, .nulls_first = ob.nulls_first });
         for (ob.secondary) |sk| {
             const sref = (try resolveGroupOrderIdx(sk.column, out_header_list.items, query.columns, query.group_by, allocator)) orelse return error.OrderByColumnNotFound;
             const sidx = switch (sref) {
                 .output => |i| i,
                 .group_key => |gi| out_len + gi,
             };
-            try order_keys.append(allocator, .{ .col_idx = sidx, .order = sk.order });
+            try order_keys.append(allocator, .{ .col_idx = sidx, .order = sk.order, .nulls_first = sk.nulls_first });
         }
         const is_text = try text_columns.sample(allocator, data, hinfo.data_start, opts.delimiter);
         defer allocator.free(is_text);
@@ -12220,7 +12235,7 @@ test "blank lines: skipped with several columns, an empty row with one, on every
             try std.testing.expect(file_size >= size.min and file_size < size.max);
             const count_all = try std.fmt.allocPrint(allocator, "COUNT(*)\n{d}\n", .{size.multi + 1});
             defer allocator.free(count_all);
-            const groups = try std.fmt.allocPrint(allocator, "k,COUNT(*)\n,1\nk0,{d}\nk1,{d}\nk2,{d}\n", .{ n_k[0], n_k[1], n_k[2] });
+            const groups = try std.fmt.allocPrint(allocator, "k,COUNT(*)\nk0,{d}\nk1,{d}\nk2,{d}\n,1\n", .{ n_k[0], n_k[1], n_k[2] });
             defer allocator.free(groups);
             // A JOIN reads both tables: blank lines in either are not rows.
             try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,w\n\nk0,a\n\r\nk1,b\n\n" });
@@ -12232,7 +12247,7 @@ test "blank lines: skipped with several columns, an empty row with one, on every
             defer allocator.free(want_join_count);
             const join_groups = try std.mem.replaceOwned(u8, allocator, "SELECT r.w, COUNT(*) FROM '{s}' n LEFT JOIN '{r}' r ON n.k = r.k GROUP BY r.w ORDER BY r.w", "{r}", right);
             defer allocator.free(join_groups);
-            const want_join_groups = try std.fmt.allocPrint(allocator, "w,COUNT(*)\n,{d}\na,{d}\nb,{d}\n", .{ n_k[2] + 1, n_k[0], n_k[1] });
+            const want_join_groups = try std.fmt.allocPrint(allocator, "w,COUNT(*)\na,{d}\nb,{d}\n,{d}\n", .{ n_k[0], n_k[1], n_k[2] + 1 });
             defer allocator.free(want_join_groups);
             const cases = [_][2][]const u8{
                 .{ join_count, want_join_count },
@@ -12303,7 +12318,7 @@ test "blank lines: skipped with several columns, an empty row with one, on every
             const right = try tmp.dir.realpath("right.csv", &right_buf);
             const join_groups = try std.mem.replaceOwned(u8, allocator, "SELECT r.w, COUNT(*) FROM '{s}' n LEFT JOIN '{r}' r ON n.v = r.k GROUP BY r.w ORDER BY r.w", "{r}", right);
             defer allocator.free(join_groups);
-            const want_join_groups = try std.fmt.allocPrint(allocator, "w,COUNT(*)\n,{d}\na,{d}\n", .{ size.single - n_v[1], n_v[1] });
+            const want_join_groups = try std.fmt.allocPrint(allocator, "w,COUNT(*)\na,{d}\n,{d}\n", .{ n_v[1], size.single - n_v[1] });
             defer allocator.free(want_join_groups);
             var upper_blank: std.ArrayList(u8) = .empty;
             defer upper_blank.deinit(allocator);
@@ -13001,5 +13016,145 @@ test "quoted header names and --no-input-header read the same on every engine pa
                 return e;
             };
         }
+    }
+}
+
+test "empty values sort as NULL: last by default, first with NULLS FIRST, on every path" {
+    // DuckDB reads an empty value (bare or "") as NULL and sorts NULLs last
+    // for ASC and DESC alike; csvql sorted them as the smallest value. Three
+    // sizes for the sequential, mmap and parallel engines; full sorts, top-N
+    // (the heap), multi-key and GROUP BY. t also checks text top-N past the
+    // first 8 bytes, which the heap's radix key alone does not order.
+    const allocator = std.testing.allocator;
+    const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
+        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
+        .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
+    };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var ns: std.ArrayList(i64) = .empty; // non-empty n values
+        var ts: std.ArrayList([]const u8) = .empty; // non-empty t values
+        var null_ids: std.ArrayList(usize) = .empty; // rows whose n is empty
+        var g_null_ids: std.ArrayList(usize) = .empty; // rows whose g is empty
+        var g_counts = [_]usize{0} ** 3;
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,n,t,g,pad\n");
+            for (0..size.rows) |i| {
+                const half: i64 = @intCast(size.rows / 2);
+                const nv: i64 = @as(i64, @intCast((i * 7919) % size.rows)) - half;
+                const n_txt = if (i % 9 == 4) "" else if (i % 37 == 5) "\"\"" else try std.fmt.allocPrint(aa, "{d}", .{nv});
+                if (n_txt.len == 0 or n_txt[0] == '"') try null_ids.append(aa, i) else try ns.append(aa, nv);
+                const t_txt = if (i % 11 == 7) "" else try std.fmt.allocPrint(aa, "commonprefix_{d:0>6}", .{(i * 104729) % size.rows});
+                if (t_txt.len > 0) try ts.append(aa, t_txt);
+                const g_txt = if (i % 5 == 0) "" else try std.fmt.allocPrint(aa, "{d}", .{i % 3});
+                if (g_txt.len == 0) try g_null_ids.append(aa, i) else g_counts[i % 3] += 1;
+                try w.print("{d},{s},{s},{s},padding-to-make-the-file-large\n", .{ i, n_txt, t_txt, g_txt });
+            }
+            try w.flush();
+        }
+        const file_size = (try tmp.dir.statFile("input.csv")).size;
+        try std.testing.expect(file_size >= size.min and file_size < size.max);
+        std.mem.sort(i64, ns.items, {}, std.sort.asc(i64));
+        std.mem.sort([]const u8, ts.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        const n_nulls = null_ids.items.len;
+
+        var n_asc: std.ArrayList(u8) = .empty; // ORDER BY n: numbers, then NULLs
+        try n_asc.appendSlice(aa, "n\n");
+        for (ns.items) |v| try n_asc.print(aa, "{d}\n", .{v});
+        for (0..n_nulls) |_| try n_asc.appendSlice(aa, "\"\"\n");
+        var n_desc_nf: std.ArrayList(u8) = .empty; // DESC NULLS FIRST
+        try n_desc_nf.appendSlice(aa, "n\n");
+        for (0..n_nulls) |_| try n_desc_nf.appendSlice(aa, "\"\"\n");
+        for (0..ns.items.len) |k| try n_desc_nf.print(aa, "{d}\n", .{ns.items[ns.items.len - 1 - k]});
+        var n_top: std.ArrayList(u8) = .empty;
+        try n_top.appendSlice(aa, "n\n");
+        for (ns.items[0..5]) |v| try n_top.print(aa, "{d}\n", .{v});
+        var n_top_desc: std.ArrayList(u8) = .empty;
+        try n_top_desc.appendSlice(aa, "n\n");
+        for (0..5) |k| try n_top_desc.print(aa, "{d}\n", .{ns.items[ns.items.len - 1 - k]});
+        const n_top_nf = "n\n\"\"\n\"\"\n\"\"\n\"\"\n\"\"\n";
+        var id_nf: std.ArrayList(u8) = .empty; // ORDER BY n NULLS FIRST, id
+        try id_nf.appendSlice(aa, "id,n\n");
+        for (null_ids.items[0..8]) |id| try id_nf.print(aa, "{d},\n", .{id});
+        var t_top: std.ArrayList(u8) = .empty;
+        try t_top.appendSlice(aa, "t\n");
+        for (ts.items[0..5]) |v| try t_top.print(aa, "{s}\n", .{v});
+        var t_top_desc: std.ArrayList(u8) = .empty;
+        try t_top_desc.appendSlice(aa, "t\n");
+        for (0..5) |k| try t_top_desc.print(aa, "{s}\n", .{ts.items[ts.items.len - 1 - k]});
+        var t_all: std.ArrayList(u8) = .empty;
+        try t_all.appendSlice(aa, "t\n");
+        for (ts.items) |v| try t_all.print(aa, "{s}\n", .{v});
+        for (0..size.rows - ts.items.len) |_| try t_all.appendSlice(aa, "\"\"\n");
+        const g_asc = try std.fmt.allocPrint(aa, "g,COUNT(*)\n0,{d}\n1,{d}\n2,{d}\n,{d}\n", .{ g_counts[0], g_counts[1], g_counts[2], g_null_ids.items.len });
+        const g_desc_nf = try std.fmt.allocPrint(aa, "g,COUNT(*)\n,{d}\n2,{d}\n1,{d}\n0,{d}\n", .{ g_null_ids.items.len, g_counts[2], g_counts[1], g_counts[0] });
+        // ORDER BY g, n NULLS FIRST: the secondary key's NULLs lead g = 0.
+        const g0_nf = "g,n\n0,\n0,\n0,\n";
+        var g_ids: std.ArrayList(u8) = .empty; // ORDER BY g DESC NULLS FIRST, id DESC
+        try g_ids.appendSlice(aa, "id,g\n");
+        for (0..3) |k| try g_ids.print(aa, "{d},\n", .{g_null_ids.items[g_null_ids.items.len - 1 - k]});
+
+        const cases = [_][2][]const u8{
+            .{ "SELECT n FROM '{s}' ORDER BY n", n_asc.items },
+            .{ "SELECT n FROM '{s}' ORDER BY n DESC NULLS FIRST", n_desc_nf.items },
+            .{ "SELECT n FROM '{s}' ORDER BY n LIMIT 5", n_top.items },
+            .{ "SELECT n FROM '{s}' ORDER BY n DESC LIMIT 5", n_top_desc.items },
+            .{ "SELECT n FROM '{s}' ORDER BY n NULLS FIRST LIMIT 5", n_top_nf },
+            .{ "SELECT id, n FROM '{s}' ORDER BY n NULLS FIRST, id LIMIT 8", id_nf.items },
+            .{ "SELECT t FROM '{s}' ORDER BY t LIMIT 5", t_top.items },
+            .{ "SELECT t FROM '{s}' ORDER BY t DESC LIMIT 5", t_top_desc.items },
+            .{ "SELECT t FROM '{s}' ORDER BY t", t_all.items },
+            .{ "SELECT g, COUNT(*) FROM '{s}' GROUP BY g ORDER BY g", g_asc },
+            .{ "SELECT g, COUNT(*) FROM '{s}' GROUP BY g ORDER BY g DESC NULLS FIRST", g_desc_nf },
+            .{ "SELECT id, g FROM '{s}' ORDER BY g DESC NULLS FIRST, id DESC LIMIT 3", g_ids.items },
+            .{ "SELECT g, n FROM '{s}' ORDER BY g, n NULLS FIRST LIMIT 3", g0_nf },
+        };
+        for (cases) |c| {
+            for ([_]usize{ 1, 4 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+                defer allocator.free(got);
+                std.testing.expectEqualStrings(c[1], got) catch |e| {
+                    std.debug.print("rows={d} threads={d} sql={s}\n", .{ size.rows, threads, c[0] });
+                    return e;
+                };
+            }
+        }
+    }
+}
+
+test "NULLS FIRST survives the alias rewrite of a JOIN with GROUP BY" {
+    // executeJoinThenAggregate rewrites ORDER BY aliases into a new OrderBy;
+    // each key's NULLS FIRST has to come along. Outputs checked in DuckDB.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "input.csv", .data = "id,g,h\n1,a,1\n2,,2\n3,a,\n4,,\n5,b,3\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "jr.csv", .data = "id,w\n1,x\n2,x\n3,x\n4,x\n5,x\n" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("jr.csv", &rp_buf);
+    const cases = [_][2][]const u8{
+        .{ "SELECT a.g AS gg, COUNT(*) AS n FROM '{s}' a JOIN '{r}' b ON a.id = b.id GROUP BY a.g ORDER BY gg NULLS FIRST", "gg,n\n,2\na,2\nb,1\n" },
+        .{ "SELECT a.g AS gg, a.h AS hh, COUNT(*) AS n FROM '{s}' a JOIN '{r}' b ON a.id = b.id GROUP BY a.g, a.h ORDER BY gg DESC, hh NULLS FIRST", "gg,hh,n\nb,3,1\na,,1\na,1,1\n,,1\n,2,1\n" },
+    };
+    for (cases) |c| {
+        const sql = try std.mem.replaceOwned(u8, allocator, c[0], "{r}", rp);
+        defer allocator.free(sql);
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{});
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
     }
 }

@@ -12,7 +12,9 @@ parity reading `x"y` as opening a quoted field), and blank lines: DuckDB skips
 them in a file with several columns and reads them as a NULL row in a file
 with one, where csvql's paths disagreed with it and with each other. And
 columns DuckDB's sniffer types as text (a zero-padded value, an `n/a`) though
-most values parse as numbers: csvql sorted them as numbers.
+most values parse as numbers: csvql sorted them as numbers. And empty values
+in ORDER BY, which DuckDB reads as NULL and sorts last (csvql sorted them
+first), and text top-N, which csvql ordered by the first 8 bytes only.
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
@@ -78,6 +80,16 @@ QUERIES = [
     ("SELECT m, COUNT(*) FROM '{f}' GROUP BY m ORDER BY m", True),
     ("SELECT MIN(z), MAX(z), MIN(m), MAX(m) FROM '{f}'", False),
     ("SELECT id, y FROM '{f}'", False),
+    # NULLs (empty values) sort last by default, ASC and DESC, unless the
+    # key says NULLS FIRST.
+    ("SELECT n FROM '{f}' ORDER BY n", True),
+    ("SELECT id, n FROM '{f}' ORDER BY n DESC, id", True),
+    ("SELECT n FROM '{f}' ORDER BY n NULLS FIRST LIMIT 30", True),
+    ("SELECT n FROM '{f}' ORDER BY n DESC NULLS FIRST", True),
+    ("SELECT k, COUNT(*) FROM '{f}' GROUP BY k ORDER BY k DESC NULLS FIRST", True),
+    ("SELECT id, s FROM '{f}' ORDER BY s DESC NULLS FIRST, id LIMIT 40", True),
+    # Text top-N: s values share long prefixes.
+    ("SELECT s FROM '{f}' ORDER BY s LIMIT 25", True),
 ]
 
 # A file with one column, where DuckDB reads a blank line as a row whose
@@ -97,6 +109,7 @@ QUERIES1 = [
     ("SELECT * FROM '{f}'", False),
     ("SELECT COUNT(*) FROM '{f}' WHERE v LIKE 'a%'", False),
     ("SELECT v FROM '{f}' ORDER BY v DESC LIMIT 20", True),
+    ("SELECT v FROM '{f}' ORDER BY v", True),
 ]
 
 THREADS = [["--threads", "1"], ["--threads", "3"], []]
@@ -134,7 +147,7 @@ def field(s, r):
 
 def write_file(path, rows, r):
     with open(path, "w", newline="") as f:
-        f.write("id,s,k,x,y,z,m\n")
+        f.write("id,s,k,x,y,z,m,n\n")
         for i in range(1, rows + 1):
             # Blank lines, which a file with several columns skips: one
             # right after the header, runs of them, and some at the end.
@@ -150,7 +163,10 @@ def write_file(path, rows, r):
                 s_out = field(text_value(r), r)
             z = f"{r.randint(0, 99999):05d}" if i == 1 or r.random() < 0.3 else str(r.randint(0, 99999))
             m = "n/a" if i == 1 or r.random() < 0.02 else str(r.randint(0, 200))
-            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50)), z, m]
+            # A number column with empty values, bare and quoted: NULL to DuckDB.
+            pick = r.random()
+            n = "" if i == 2 or pick < 0.04 else '""' if pick < 0.05 else str(r.randint(-500, 500))
+            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50)), z, m, n]
             f.write(",".join(row) + "\n")
         f.write("\n\n")
 

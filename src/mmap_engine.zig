@@ -465,6 +465,7 @@ pub fn executeMapped(
                     pending.numeric_key,
                     a.data[pending.sort_key_start..][0..pending.sort_key_len],
                     a.data[pending.line_start..][0..pending.line_len],
+                    fast_sort.nullRadixKey(order_by.order == .desc, order_by.nulls_first),
                 );
             }
 

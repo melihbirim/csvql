@@ -266,6 +266,8 @@ pub const SortOrder = enum {
 pub const OrderByKey = struct {
     column: []u8,
     order: SortOrder,
+    /// NULLS FIRST. DuckDB's default is NULLS LAST, for ASC and DESC alike.
+    nulls_first: bool = false,
 
     pub fn deinit(self: *OrderByKey, allocator: Allocator) void {
         allocator.free(self.column);
@@ -276,6 +278,8 @@ pub const OrderBy = struct {
     /// Primary sort key (first ORDER BY column)
     column: []u8,
     order: SortOrder,
+    /// NULLS FIRST for the primary key (see OrderByKey.nulls_first).
+    nulls_first: bool = false,
     /// Additional sort keys (second, third, … ORDER BY columns), empty when none
     secondary: []OrderByKey,
 
@@ -1172,6 +1176,7 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
         // Split on commas, parse each key-token as "<column> [ASC|DESC]"
         var primary_column_lower: []u8 = undefined;
         var primary_order: SortOrder = .asc;
+        var primary_nulls_first = false;
         var first = true;
         var remaining = order_by_part;
         while (remaining.len > 0) {
@@ -1185,7 +1190,12 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             }
             token = std.mem.trim(u8, token, &std.ascii.whitespace);
 
-            // Detect ASC / DESC suffix
+            // A trailing NULLS FIRST / NULLS LAST, then ASC / DESC.
+            var nulls_first = false;
+            if (nullsSuffix(token)) |ns| {
+                nulls_first = ns.first;
+                token = ns.rest;
+            }
             var col_part: []const u8 = token;
             var ord: SortOrder = .asc;
             if (std.ascii.indexOfIgnoreCase(token, " DESC")) |didx| {
@@ -1201,9 +1211,10 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             if (first) {
                 primary_column_lower = col_lower;
                 primary_order = ord;
+                primary_nulls_first = nulls_first;
                 first = false;
             } else {
-                try secondary_list.append(allocator, OrderByKey{ .column = col_lower, .order = ord });
+                try secondary_list.append(allocator, OrderByKey{ .column = col_lower, .order = ord, .nulls_first = nulls_first });
             }
         }
 
@@ -1212,6 +1223,7 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
         query.order_by = OrderBy{
             .column = primary_column_lower,
             .order = primary_order,
+            .nulls_first = primary_nulls_first,
             .secondary = secondary,
         };
     }
@@ -1255,6 +1267,34 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
 /// latter matters since a `col IN (SELECT ... GROUP BY ... HAVING ...)`
 /// subquery (#124) can contain these same keywords in its own clauses, and
 /// those must not be mistaken for the outer query's clause boundaries.
+/// A trailing `NULLS FIRST` or `NULLS LAST` on one ORDER BY key, any case
+/// and spacing: which one, and the key without it.
+fn nullsSuffix(token: []const u8) ?struct { first: bool, rest: []const u8 } {
+    const ws = &std.ascii.whitespace;
+    const t = std.mem.trimRight(u8, token, ws);
+    const first = endsWithWord(t, "first");
+    if (!first and !endsWithWord(t, "last")) return null;
+    const before = std.mem.trimRight(u8, t[0 .. t.len - (if (first) "first".len else "last".len)], ws);
+    if (!endsWithWord(before, "nulls")) return null;
+    const rest = std.mem.trimRight(u8, before[0 .. before.len - "nulls".len], ws);
+    if (rest.len == 0) return null;
+    return .{ .first = first, .rest = rest };
+}
+
+test "nullsSuffix" {
+    const a = nullsSuffix("x DESC NULLS FIRST").?;
+    try std.testing.expect(a.first);
+    try std.testing.expectEqualStrings("x DESC", a.rest);
+    const b = nullsSuffix("x  nulls   last ").?;
+    try std.testing.expect(!b.first);
+    try std.testing.expectEqualStrings("x", b.rest);
+    try std.testing.expect(nullsSuffix("first") == null);
+    try std.testing.expect(nullsSuffix("nulls first") == null);
+    try std.testing.expect(nullsSuffix("x NULLSFIRST") == null);
+    try std.testing.expect(nullsSuffix("xnulls first") == null);
+    try std.testing.expect(nullsSuffix("x DESC") == null);
+}
+
 fn findClauseKeyword(s: []const u8, keyword: []const u8) ?usize {
     var i: usize = 0;
     var depth: usize = 0;

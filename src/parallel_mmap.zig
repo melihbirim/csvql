@@ -70,6 +70,8 @@ const SortWorkerContext = struct {
     order_by_col_idx: usize, // column index in the raw CSV (not output)
     /// The ORDER BY column is text: every key is NaN, which sorts as a string.
     order_text: bool = false,
+    /// fast_sort.nullRadixKey of the ORDER BY key, for the worker's top-K heap.
+    null_key: u64 = 0,
     result: std.ArrayList(SortLine),
     /// Where a sort key with a `""` pair is unescaped. It must outlive the
     /// worker; null only on the multi-key entry sort, which keeps no keys.
@@ -312,6 +314,7 @@ pub fn executeParallelMapped(
                         .where_column_idx = where_column_idx,
                         .order_by_col_idx = order_by_raw_idx,
                         .order_text = order_text,
+                        .null_key = fast_sort.nullRadixKey(order_by.order == .desc, order_by.nulls_first),
                         .result = std.ArrayList(SortLine){},
                         .allocator = allocator,
                         .key_allocator = key_arenas[i].allocator(),
@@ -374,6 +377,7 @@ pub fn executeParallelMapped(
                             entry.numeric_key,
                             entry.sort_key,
                             entry.line,
+                            fast_sort.nullRadixKey(order_by.order == .desc, order_by.nulls_first),
                         );
                         offset += 1;
                     }
@@ -1486,7 +1490,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             if (ctx.topk) |*heap| {
                 // Same comparator the global heap_topk strategy uses, so
                 // pushing the limit down selects the same rows it would.
-                heap.insert(fast_sort.makeSortKey(numeric_key, sort_key, line));
+                heap.insert(fast_sort.makeSortKey(numeric_key, sort_key, line, ctx.null_key));
             } else {
                 try ctx.result.append(ctx.allocator, SortLine{
                     .numeric_key = numeric_key,
