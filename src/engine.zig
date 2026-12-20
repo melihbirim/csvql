@@ -11816,8 +11816,9 @@ test "parallel paths split exactly when quoted fields hold newlines" {
             try w.print("\n\",g{d}\n", .{i % 3});
         }
         try w.flush();
-        try std.testing.expect((try f.stat()).size > 10 * 1024 * 1024);
     }
+    // Checked by name once closed: Windows refuses stat on a write-only handle.
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
     const queries = [_][]const u8{
         "SELECT g, COUNT(*), SUM(id) FROM '{s}' GROUP BY g ORDER BY g",
         "SELECT DISTINCT g FROM '{s}' ORDER BY g",
