@@ -4897,6 +4897,8 @@ fn executeScalarAgg(
     } else {
         // -- Sequential scan --
         var scan_pos: usize = hinfo.data_start;
+        var unescape_arena = std.heap.ArenaAllocator.init(allocator);
+        defer unescape_arena.deinit();
         while (scan_pos < data.len) {
             const line_start = scan_pos;
             const nl = csv.findRecordEnd(data, scan_pos, opts.delimiter);
@@ -4906,6 +4908,10 @@ fn executeScalarAgg(
             if (line_end <= line_start) continue;
 
             const record = try splitter.split(data[line_start..line_end], opts.delimiter);
+            if (std.mem.indexOfScalar(u8, data[line_start..line_end], '"') != null) {
+                _ = unescape_arena.reset(.retain_capacity);
+                simd.unescapeSplitFields(unescape_arena.allocator(), data[line_start..line_end], record);
+            }
 
             // WHERE filter
             if (query.where_expr) |expr| {
@@ -7142,6 +7148,8 @@ fn executeGroupBy(
     } else {
         // -- Sequential mmap scan (single-core or small file) --
         var pos: usize = hinfo.data_start;
+        var unescape_arena = std.heap.ArenaAllocator.init(allocator);
+        defer unescape_arena.deinit();
         while (pos < data.len) {
             const line_start = pos;
             const nl = csv.findRecordEnd(data, pos, opts.delimiter);
@@ -7151,6 +7159,10 @@ fn executeGroupBy(
             if (line_end <= line_start) continue;
 
             const record = try splitter.split(data[line_start..line_end], opts.delimiter);
+            if (std.mem.indexOfScalar(u8, data[line_start..line_end], '"') != null) {
+                _ = unescape_arena.reset(.retain_capacity);
+                simd.unescapeSplitFields(unescape_arena.allocator(), data[line_start..line_end], record);
+            }
 
             // WHERE filter (fast single-comparison path with integer fast parse)
             if (query.where_expr) |expr| {
@@ -12003,6 +12015,28 @@ test "MIN and MAX of a text column compare strings, as DuckDB does" {
         .{ "SELECT MIN(t), MAX(t), MIN(n), MAX(n) FROM '{s}'", "MIN(t),MAX(t),MIN(n),MAX(n)\n10,\"x, y\",-3,10\n" },
         .{ "SELECT g, MIN(t), MAX(t), MAX(n) FROM '{s}' GROUP BY g ORDER BY g", "g,MIN(t),MAX(t),MAX(n)\na,10,pear,9\nb,9,\"x, y\",10\n" },
         .{ "SELECT MAX(t) FROM '{s}' WHERE n > 100", "MAX(t)\n\n" },
+    };
+    for (cases) |c| {
+        const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = 1 });
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "one-thread GROUP BY and aggregates unescape quoted keys and filters" {
+    // The single-threaded scans split rows with FieldSplitter, which strips a
+    // quoted field's quotes but leaves its "" pairs, so a key came out as
+    // say ""hi"" and a WHERE on 'say "hi"' matched nothing. A quote inside an
+    // unquoted field is literal and stays as it is (DuckDB agrees).
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "input.csv", .data = "k,v\n\"say \"\"hi\"\"\",1\n\"say \"\"hi\"\"\",2\nplain,3\nab\"\"c,4\n" });
+    const cases = [_][2][]const u8{
+        .{ "SELECT k, COUNT(*), SUM(v) FROM '{s}' GROUP BY k ORDER BY k", "k,COUNT(*),SUM(v)\n\"ab\"\"\"\"c\",1,4\nplain,1,3\n\"say \"\"hi\"\"\",2,3\n" },
+        .{ "SELECT DISTINCT k FROM '{s}' ORDER BY k", "k\n\"ab\"\"\"\"c\"\nplain\n\"say \"\"hi\"\"\"\n" },
+        .{ "SELECT COUNT(*), SUM(v) FROM '{s}' WHERE k = 'say \"hi\"'", "COUNT(*),SUM(v)\n2,3\n" },
+        .{ "SELECT k, SUM(v) FROM '{s}' WHERE k = 'say \"hi\"' GROUP BY k", "k,SUM(v)\n\"say \"\"hi\"\"\",3\n" },
     };
     for (cases) |c| {
         const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = 1 });
