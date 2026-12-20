@@ -193,11 +193,7 @@ pub const BulkCsvReader = struct {
     fn parseLineSlices(self: *BulkCsvReader, line: []const u8) ![]const []const u8 {
         _ = self.unescape_arena.reset(.retain_capacity);
         const fields = try self.splitter.split(line, self.delimiter);
-        for (fields) |*field| {
-            if (simd.hasDoubledQuote(field.*)) {
-                field.* = try simd.unescapeQuotes(self.unescape_arena.allocator(), field.*);
-            }
-        }
+        simd.unescapeSplitFields(self.unescape_arena.allocator(), line, fields);
         return fields;
     }
 

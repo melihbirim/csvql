@@ -192,10 +192,11 @@ jobs:
     # Everything above runs on bench/gen_fixture.sh's file, which has no
     # quotes, no embedded newlines and no empty fields. This one writes
     # files with messy quoting at each size the engine dispatches on and
-    # compares 17 queries at 1, 3 and default threads against DuckDB. On
+    # compares 20 queries at 1, 3 and default threads against DuckDB. On
     # the builds before them it fails on #338 (escaped quotes left in
-    # one-thread GROUP BY keys), #339 (text MIN/MAX) and #334 (worker
-    # boundaries inside quoted newlines). About 40s.
+    # one-thread GROUP BY keys), #339 (text MIN/MAX), #334 (worker
+    # boundaries inside quoted newlines) and literal quotes inside unquoted
+    # fields (`ab""c` unescaped, COUNT(*) miscounted). About 40s.
     - name: Run messy-quoting differential
       run: python3 bench/verify_messy.py --seed 1
 

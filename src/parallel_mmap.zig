@@ -68,6 +68,9 @@ const SortWorkerContext = struct {
     where_column_idx: ?usize,
     order_by_col_idx: usize, // column index in the raw CSV (not output)
     result: std.ArrayList(SortLine),
+    /// Where a sort key with a `""` pair is unescaped. It must outlive the
+    /// worker; null only on the multi-key entry sort, which keeps no keys.
+    key_allocator: ?Allocator = null,
     /// Bounded top-K heap, used instead of `result` when the query has a
     /// LIMIT. Without it each worker appends every row it sees, so
     /// `ORDER BY x LIMIT 10` over 20M rows built 20M SortLine entries and
@@ -258,6 +261,12 @@ pub fn executeParallelMapped(
 
             var sort_contexts = try allocator.alloc(SortWorkerContext, num_threads);
             defer allocator.free(sort_contexts);
+            // Unescaped sort keys outlive the workers (the sort reads them),
+            // so each worker gets an arena that lives until the query ends.
+            const key_arenas = try allocator.alloc(std.heap.ArenaAllocator, num_threads);
+            defer allocator.free(key_arenas);
+            for (key_arenas) |*a| a.* = std.heap.ArenaAllocator.init(allocator);
+            defer for (key_arenas) |*a| a.deinit();
 
             // ORDER BY ... LIMIT K only ever needs K rows per worker. DISTINCT is
             // excluded because dedup happens after the sort, so a row dropped here
@@ -298,6 +307,7 @@ pub fn executeParallelMapped(
                         .order_by_col_idx = order_by_raw_idx,
                         .result = std.ArrayList(SortLine){},
                         .allocator = allocator,
+                        .key_allocator = key_arenas[i].allocator(),
                         .delimiter = opts.delimiter,
                         .strict = opts.strict,
                         .compact_failed = &compact_failed,
@@ -412,11 +422,7 @@ pub fn executeParallelMapped(
                 const field_buf = try out_splitter.split(entry.line, opts.delimiter);
                 const field_count = field_buf.len;
                 _ = unescape_arena.reset(.retain_capacity);
-                for (field_buf[0..field_count]) |*f| {
-                    if (simd.hasDoubledQuote(f.*)) {
-                        f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-                    }
-                }
+                simd.unescapeSplitFields(unescape_arena.allocator(), entry.line, field_buf[0..field_count]);
 
                 for (output_indices.items, 0..) |idx, j| {
                     output_row[j] = if (idx < field_count) field_buf[idx] else "";
@@ -735,11 +741,7 @@ const OutputWorker = struct {
             }
             const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf, self.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
-            for (field_buf[0..field_count]) |*f| {
-                if (simd.hasDoubledQuote(f.*)) {
-                    f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-                }
-            }
+            simd.unescapeSplitFields(unescape_arena.allocator(), self.rows.line(r), field_buf[0..field_count]);
             for (self.output_indices, 0..) |idx, j| {
                 output_row[j] = if (idx < field_count) field_buf[idx] else "";
             }
@@ -1352,11 +1354,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                     eval_buf = eval_wide.items;
                 }
                 @memcpy(eval_buf, fields);
-                for (eval_buf) |*f| {
-                    if (simd.hasDoubledQuote(f.*)) {
-                        f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-                    }
-                }
+                simd.unescapeSplitFields(unescape_arena.allocator(), line, eval_buf);
             }
 
             // Fast WHERE evaluation
@@ -1461,14 +1459,11 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 continue;
             }
             // Extract sort key and pre-parse numeric value — zero per-row allocation
-            // in the common case. Unescape via ctx.allocator (not the per-row
+            // in the common case. Unescape via the key arena (not the per-row
             // unescape_arena above) when needed, since this value is stored in
             // ctx.result and must outlive this iteration (issue #107).
             const raw_sort_key = if (order_col < field_count) fields[order_col] else "";
-            const sort_key = if (simd.hasDoubledQuote(raw_sort_key))
-                simd.unescapeQuotes(ctx.allocator, raw_sort_key) catch raw_sort_key
-            else
-                raw_sort_key;
+            const sort_key = simd.unescapeQuotedField(ctx.key_allocator.?, line, raw_sort_key);
             const numeric_key = simd.parseFloatFast(sort_key) catch std.math.nan(f64);
             if (ctx.topk) |*heap| {
                 // Same comparator the global heap_topk strategy uses, so

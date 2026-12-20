@@ -1439,9 +1439,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
             // into the splitter's growable list instead.
             if (fused.comma_count == comma_positions.len) {
                 const wide = try splitter.splitWide(work[row_start..content_end], ctx.delimiter);
-                for (wide) |*f| {
-                    if (simd.hasDoubledQuote(f.*)) f.* = simd.unescapeQuotes(row_arena.allocator(), f.*) catch f.*;
-                }
+                simd.unescapeSplitFields(row_arena.allocator(), work[row_start..content_end], wide);
                 try scalarProcessRecord(ctx, &row_arena, wide);
                 continue;
             }
@@ -1472,11 +1470,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
         if (line.len == 0) break :flush;
         _ = row_arena.reset(.retain_capacity);
         const fields = try splitter.split(line, ctx.delimiter);
-        for (fields) |*f| {
-            if (simd.hasDoubledQuote(f.*)) {
-                f.* = simd.unescapeQuotes(row_arena.allocator(), f.*) catch f.*;
-            }
-        }
+        simd.unescapeSplitFields(row_arena.allocator(), line, fields);
         scalarProcessRecord(ctx, &row_arena, fields) catch break :flush;
     }
 }
@@ -1930,11 +1924,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         if (line.len == 0) continue;
         const rec = try splitter.split(line, w.delimiter);
         _ = unescape_arena.reset(.retain_capacity);
-        for (rec) |*f| {
-            if (simd.hasDoubledQuote(f.*)) {
-                f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-            }
-        }
+        simd.unescapeSplitFields(unescape_arena.allocator(), line, rec);
         for (0..w.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
         try expandAndEmit(merged, w.base_w, 0, &ctx);
     }
@@ -3450,8 +3440,10 @@ test "describeError covers lookup errors and leaves unknown ones alone" {
 }
 
 inline fn unquoteField(arena: Allocator, f: []const u8) []const u8 {
-    var v = f;
-    if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
+    // Only a quoted field is unwrapped and unescaped: a quote inside an
+    // unquoted field is literal.
+    if (!(f.len >= 2 and f[0] == '"' and f[f.len - 1] == '"')) return f;
+    const v = f[1 .. f.len - 1];
     if (!simd.hasDoubledQuote(v)) return v;
     return simd.unescapeQuotes(arena, v) catch v;
 }
@@ -4795,13 +4787,17 @@ fn executeScalarAgg(
         agg_specs.items[0].col_idx == null and
         agg_specs.items[0].case_when == null;
 
-    if (bare_count_star) {
-        accum.count = @intCast(try fast_count.countRecords(
-            allocator,
-            data[hinfo.data_start..],
-            false, // data_start already skips the header
-            num_cores_sa,
-        ));
+    // Null when a quote inside an unquoted field defeats its parity count;
+    // the general scan below counts those files exactly.
+    const fast_count_n: ?u64 = if (bare_count_star) try fast_count.countRecords(
+        allocator,
+        data[hinfo.data_start..],
+        false, // data_start already skips the header
+        num_cores_sa,
+        opts.delimiter,
+    ) else null;
+    if (fast_count_n) |n| {
+        accum.count = @intCast(n);
     } else if (num_cores_sa > 1 and file_size > 10 * 1024 * 1024) {
         const n_threads = num_cores_sa;
         var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
@@ -5243,14 +5239,10 @@ fn gbProcessRecord(
     unescape_arena: *std.heap.ArenaAllocator,
 ) !void {
     const record = try splitter.split(line, ctx.delimiter);
-    // Unescape any field containing an escaped "" quote pair (issue #89).
-    // Reset every row — `aa` lives for the whole chunk, this doesn't.
+    // Unescape any quoted field containing an escaped "" quote pair (issue
+    // #89). Reset every row — `aa` lives for the whole chunk, this doesn't.
     _ = unescape_arena.reset(.retain_capacity);
-    for (record) |*f| {
-        if (simd.hasDoubledQuote(f.*)) {
-            f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-        }
-    }
+    simd.unescapeSplitFields(unescape_arena.allocator(), line, record);
     try gbProcessRecordCore(ctx, aa, key_buf, record);
 }
 
@@ -5933,11 +5925,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
                 // the record a second time.
                 const record = simd.fieldsFromPositions(line, row_start, comma_positions[0..fused.comma_count], &field_stk);
                 _ = unescape_arena.reset(.retain_capacity);
-                for (record) |*f| {
-                    if (simd.hasDoubledQuote(f.*)) {
-                        f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-                    }
-                }
+                simd.unescapeQuotedFields(unescape_arena.allocator(), line, record);
                 try gbProcessRecordCore(ctx, aa, &key_buf, record);
                 continue;
             }
@@ -6257,11 +6245,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             // fused no-quote path, where it's provably a no-op.
             if (fused.had_quote) {
                 _ = unescape_arena.reset(.retain_capacity);
-                for (record) |*f| {
-                    if (simd.hasDoubledQuote(f.*)) {
-                        f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-                    }
-                }
+                simd.unescapeQuotedFields(unescape_arena.allocator(), work, record);
             }
             if (!where_prechecked) if (ctx.where_expr) |expr| {
                 if (expr == .comparison) {
@@ -6420,11 +6404,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
         if (line.len > 0) row: {
             const record = try splitter.split(line, ctx.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
-            for (record) |*f| {
-                if (simd.hasDoubledQuote(f.*)) {
-                    f.* = simd.unescapeQuotes(unescape_arena.allocator(), f.*) catch f.*;
-                }
-            }
+            simd.unescapeSplitFields(unescape_arena.allocator(), line, record);
             if (ctx.where_expr) |expr| {
                 if (expr == .comparison) {
                     const comp = expr.comparison;
@@ -12056,6 +12036,93 @@ test "one-thread GROUP BY and aggregates unescape quoted keys and filters" {
         const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = 1 });
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "a quote inside an unquoted field stays literal on every path" {
+    // `x"y` and `ab""c` written without surrounding quotes are literal text
+    // (DuckDB agrees): only a quote at the start of a field opens a quoted
+    // one. Paths that unescaped `""` anywhere turned ab""c into ab"c, and
+    // COUNT(*)'s quote-parity count took x"y as opening a quoted field.
+    // Three sizes for the sequential, mmap and parallel engines.
+    const allocator = std.testing.allocator;
+    const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
+        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
+        .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
+    };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var n_x: usize = 0;
+        var n_ab: usize = 0;
+        var n_q: usize = 0;
+        var n_p = [_]usize{0} ** 5;
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,s,pad\n");
+            for (0..size.rows) |i| {
+                try w.print("{d},", .{i});
+                switch (i % 50) {
+                    7 => {
+                        try w.writeAll("x\"y");
+                        n_x += 1;
+                    },
+                    13 => {
+                        try w.writeAll("ab\"\"c");
+                        n_ab += 1;
+                    },
+                    21 => {
+                        try w.writeAll("\"q\"\"z\"");
+                        n_q += 1;
+                    },
+                    else => {
+                        try w.print("p{d}", .{i % 5});
+                        n_p[i % 5] += 1;
+                    },
+                }
+                try w.writeAll(",padding-to-make-the-file-large\n");
+            }
+            try w.flush();
+        }
+        const file_size = (try tmp.dir.statFile("input.csv")).size;
+        try std.testing.expect(file_size >= size.min and file_size < size.max);
+
+        var groups: std.ArrayList(u8) = .empty;
+        defer groups.deinit(allocator);
+        try groups.print(allocator, "s,COUNT(*)\n\"ab\"\"\"\"c\",{d}\n", .{n_ab});
+        for (n_p, 0..) |n, k| try groups.print(allocator, "p{d},{d}\n", .{ k, n });
+        try groups.print(allocator, "\"q\"\"z\",{d}\n\"x\"\"y\",{d}\n", .{ n_q, n_x });
+
+        const count_all = try std.fmt.allocPrint(allocator, "COUNT(*)\n{d}\n", .{size.rows});
+        defer allocator.free(count_all);
+        const count_ab = try std.fmt.allocPrint(allocator, "COUNT(*)\n{d}\n", .{n_ab});
+        defer allocator.free(count_ab);
+
+        const cases = [_][2][]const u8{
+            .{ "SELECT COUNT(*) FROM '{s}'", count_all },
+            .{ "SELECT COUNT(*) FROM '{s}' WHERE s = 'ab\"\"c'", count_ab },
+            .{ "SELECT s, COUNT(*) FROM '{s}' GROUP BY s ORDER BY s", groups.items },
+            .{ "SELECT MIN(s), MAX(s) FROM '{s}'", "MIN(s),MAX(s)\n\"ab\"\"\"\"c\",\"x\"\"y\"\n" },
+            .{ "SELECT id, s FROM '{s}' WHERE id = 7 OR id = 13 OR id = 21", "id,s\n7,\"x\"\"y\"\n13,\"ab\"\"\"\"c\"\n21,\"q\"\"z\"\n" },
+            .{ "SELECT id, s FROM '{s}' WHERE s = 'x\"y' ORDER BY id LIMIT 2", "id,s\n7,\"x\"\"y\"\n57,\"x\"\"y\"\n" },
+            .{ "SELECT s FROM '{s}' ORDER BY s LIMIT 2", "s\n\"ab\"\"\"\"c\"\n\"ab\"\"\"\"c\"\n" },
+            .{ "SELECT s FROM '{s}' ORDER BY s DESC LIMIT 2", "s\n\"x\"\"y\"\n\"x\"\"y\"\n" },
+        };
+        for (cases) |c| {
+            for ([_]usize{ 1, 4 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+                defer allocator.free(got);
+                std.testing.expectEqualStrings(c[1], got) catch |e| {
+                    std.debug.print("rows={d} threads={d} sql={s}\n", .{ size.rows, threads, c[0] });
+                    return e;
+                };
+            }
+        }
     }
 }
 
