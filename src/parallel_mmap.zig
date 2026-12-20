@@ -73,20 +73,15 @@ const SortWorkerContext = struct {
     /// but 10 away (#224). The heap keeps K per worker instead, so the
     /// merge sorts threads*K entries rather than the whole file.
     topk: ?fast_sort.TopKHeap = null,
-    /// Full numeric sort: 16-byte entries instead of SortLine (see
-    /// fast_sort.CompactEntry). A worker that meets a sort value it cannot
-    /// store this way sets `compact_failed`, and every worker stops; the
-    /// query then runs again on SortLine entries.
-    compact_mode: bool = false,
-    compact: std.ArrayList(fast_sort.CompactEntry) = .{},
+    /// Set by any worker of the entry sort below that meets a value it
+    /// cannot store; every worker then stops.
     compact_failed: *std.atomic.Value(bool),
-    /// Sort direction, for sorting `compact` at the end of the scan.
-    descending: bool = false,
-    /// Multi-column ORDER BY: the raw column of every key, primary first,
-    /// and each key's direction. Each row stores one oriented u64 per key
-    /// and then its packed location, the layout of
-    /// fast_sort.MultiKeyEntry(K). A key that is not a plain number sets
-    /// `compact_failed`, and the query runs on the sequential engine.
+    /// Entry sort, for a full sort on one key and for multi-column ORDER BY:
+    /// the raw column of every key, primary first, and each key's direction.
+    /// Each row stores one oriented u64 per key and then its packed
+    /// location, the layout of fast_sort.MultiKeyEntry(K). A key that is not
+    /// a plain number sets `compact_failed`: a multi-column query then runs
+    /// on the sequential engine, a one-key query on SortLine entries.
     multi_cols: []const usize = &.{},
     multi_desc: []const bool = &.{},
     multi: std.ArrayListUnmanaged(u64) = .{},
@@ -98,6 +93,7 @@ const SortWorkerContext = struct {
     /// output step writes it without going back to the file.
     payload_words: usize = 0,
     output_indices: []const usize = &.{},
+    num_workers: usize = 1,
     allocator: Allocator,
     delimiter: u8,
     strict: bool,
@@ -274,13 +270,23 @@ pub fn executeParallelMapped(
         else
             null;
 
-        // A full sort into CSV, the case writeSortedParallel serves, first
-        // tries 16-byte entries; any worker that cannot use them stops every
-        // worker, and the scan runs again with SortLine entries.
-        var compact_mode = query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256; // mergeSortedRuns takes up to 256 runs
-        var compact_failed = std.atomic.Value(bool).init(false);
+        // A full sort into CSV first tries fixed-size entries (the one-key
+        // case of the multi-column sort: radix-sorted runs, merged straight
+        // into the output). A value they cannot hold stops every worker, and
+        // the scan runs again with SortLine entries below.
+        if (query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256) { // the merge takes up to 256 runs
+            const cols = [_]usize{order_by_raw_idx};
+            const desc = [_]bool{order_by.order == .desc};
+            const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices.items, opts.delimiter);
+            const done = switch (payload_words) {
+                inline 0, 2, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, lower_header, where_column_idx, output_indices.items, opts, &writer, output_file, &cols, &desc),
+                else => unreachable,
+            };
+            if (done) |_| return else |err| if (err != error.MultiKeyFallback) return err;
+        }
 
-        while (true) {
+        var compact_failed = std.atomic.Value(bool).init(false); // only the entry sort sets it
+        {
             for (0..num_threads) |i| {
                 sort_contexts[i] = SortWorkerContext{
                     .data = data,
@@ -293,9 +299,7 @@ pub fn executeParallelMapped(
                     .allocator = allocator,
                     .delimiter = opts.delimiter,
                     .strict = opts.strict,
-                    .compact_mode = compact_mode,
                     .compact_failed = &compact_failed,
-                    .descending = order_by.order == .desc,
                     .topk = if (topk_k) |k|
                         try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
                     else
@@ -313,38 +317,12 @@ pub fn executeParallelMapped(
             for (sort_contexts) |*ctx| {
                 if (ctx.err) |e| {
                     for (sort_contexts) |*c| {
-                        c.compact.deinit(allocator);
                         c.result.deinit(allocator);
                         if (c.topk) |*h| h.deinit();
                     }
                     return e;
                 }
             }
-
-            if (!compact_mode) break;
-            if (compact_failed.load(.monotonic)) {
-                for (sort_contexts) |*ctx| ctx.compact.deinit(allocator);
-                compact_mode = false;
-                continue;
-            }
-
-            // Each worker sorted its own chunk. Merging the runs in worker
-            // order, which is file order, gives the stable sort of the whole
-            // file, so tied rows keep their order as before.
-            var total: usize = 0;
-            for (sort_contexts) |ctx| total += ctx.compact.items.len;
-            const entries = try allocator.alloc(fast_sort.CompactEntry, total);
-            defer allocator.free(entries);
-            {
-                const runs = try allocator.alloc([]const fast_sort.CompactEntry, num_threads);
-                defer allocator.free(runs);
-                for (sort_contexts, 0..) |ctx, i| runs[i] = ctx.compact.items;
-                defer for (sort_contexts) |*ctx| ctx.compact.deinit(allocator);
-                try fast_sort.mergeSortedRuns(allocator, runs, entries, order_by.order == .desc, num_threads);
-            }
-            try writer.flush(); // the header goes out before any row
-            try writeSortedParallel(allocator, .{ .compact = .{ .entries = entries, .data = data } }, output_indices.items, num_threads, opts.delimiter, output_file);
-            return;
         }
 
         // Merge all sort entries and convert to fast_sort.SortKey
@@ -623,7 +601,6 @@ const output_prefetch_distance: usize = 16;
 /// locate their lines in `data`.
 const SortedRows = union(enum) {
     keys: []const fast_sort.SortKey,
-    compact: struct { entries: []const fast_sort.CompactEntry, data: []const u8 },
     /// Entries of `stride` words: the packed location at `loc_word`, then
     /// `payload_words` payload words (fillPayload).
     flat: Flat,
@@ -639,7 +616,6 @@ const SortedRows = union(enum) {
     fn len(self: SortedRows) usize {
         return switch (self) {
             .keys => |k| k.len,
-            .compact => |c| c.entries.len,
             .flat => |f| f.words.len / f.stride,
         };
     }
@@ -647,7 +623,6 @@ const SortedRows = union(enum) {
     fn slice(self: SortedRows, lo: usize, hi: usize) SortedRows {
         return switch (self) {
             .keys => |k| .{ .keys = k[lo..hi] },
-            .compact => |c| .{ .compact = .{ .entries = c.entries[lo..hi], .data = c.data } },
             .flat => |f| blk: {
                 var g = f;
                 g.words = f.words[lo * f.stride .. hi * f.stride];
@@ -659,7 +634,6 @@ const SortedRows = union(enum) {
     fn line(self: SortedRows, i: usize) []const u8 {
         return switch (self) {
             .keys => |k| k[i].line,
-            .compact => |c| c.entries[i].line(c.data),
             .flat => |f| (fast_sort.CompactEntry{ .key = 0, .loc = f.words[i * f.stride + f.loc_word] }).line(f.data),
         };
     }
@@ -990,6 +964,7 @@ fn multiKeySortK(
             .multi_desc = desc,
             .payload_words = W,
             .output_indices = output_indices,
+            .num_workers = num_threads,
             .multi_topk = if (query.limit >= 0)
                 @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit))
             else
@@ -1010,9 +985,16 @@ fn multiKeySortK(
     var total: usize = 0;
     for (contexts) |c| total += c.multi.items.len / (K + 1 + W);
 
-    const runs = try allocator.alloc([]const Entry, num_threads);
-    defer allocator.free(runs);
-    for (contexts, 0..) |c, i| runs[i] = multiEntries(Entry, c.multi.items);
+    var runs_list: std.ArrayListUnmanaged([]const Entry) = .{};
+    defer runs_list.deinit(allocator);
+    for (contexts) |c| {
+        const items = multiEntries(Entry, c.multi.items);
+        // A one-key worker sorted its run in pieces; each is a run here,
+        // in order, so the merge stays in file order.
+        const pieces = if (K == 1) radixPieces(items.len, num_threads) else 1;
+        for (0..pieces) |p| try runs_list.append(allocator, items[p * items.len / pieces .. (p + 1) * items.len / pieces]);
+    }
+    const runs = runs_list.items;
 
     if (query.limit < 0 and query.offset == 0) {
         // Full sort: merge part by part straight into the output, so the
@@ -1050,17 +1032,29 @@ fn sortWorkerThread(ctx: *SortWorkerContext) void {
     };
     // Each worker sorts its own entries, so the sort runs on every core and
     // the caller only merges.
-    if (ctx.compact_mode and !ctx.compact_failed.load(.monotonic)) {
-        fast_sort.radixSortCompact(ctx.allocator, ctx.compact.items, ctx.descending) catch |err| {
-            ctx.err = err;
-        };
-    }
     if (ctx.multi_cols.len > 0 and !ctx.compact_failed.load(.monotonic)) {
         switch (ctx.multi_cols.len) {
-            inline 2...max_multi_keys => |K| switch (ctx.payload_words) {
+            inline 1...max_multi_keys => |K| switch (ctx.payload_words) {
                 inline 0, 2, 4 => |W| {
                     const E = fast_sort.MultiKeyEntry(K, W);
-                    std.sort.pdq(E, multiEntries(E, ctx.multi.items), {}, E.lessThanThenLoc);
+                    const items = multiEntries(E, ctx.multi.items);
+                    if (K == 1) {
+                        // One key: radix is stable, so ties keep file order.
+                        // The run is sorted in pieces that share one scratch
+                        // array, a fraction of the run's size; the merge
+                        // takes the pieces as runs of their own.
+                        const pieces = radixPieces(items.len, ctx.num_workers);
+                        const scratch = ctx.allocator.alloc(E, (items.len + pieces - 1) / pieces) catch |err| {
+                            ctx.err = err;
+                            return;
+                        };
+                        defer ctx.allocator.free(scratch);
+                        for (0..pieces) |p| {
+                            fast_sort.radixSortFirstKeyScratch(E, items[p * items.len / pieces .. (p + 1) * items.len / pieces], scratch);
+                        }
+                    } else {
+                        std.sort.pdq(E, items, {}, E.lessThanThenLoc);
+                    }
                 },
                 else => unreachable,
             },
@@ -1118,6 +1112,15 @@ const max_multi_keys = 4;
 
 fn multiEntries(comptime E: type, flat: []u64) []E {
     return @alignCast(std.mem.bytesAsSlice(E, std.mem.sliceAsBytes(flat)));
+}
+
+/// Pieces a worker sorts its one-key run in (see sortWorkerThread). Each
+/// piece is a run of the merge, which takes up to 256.
+fn radixPieces(len: usize, num_workers: usize) usize {
+    // Tests use small files, so pieces start far sooner there.
+    const min_len: usize = if (builtin.is_test) 4096 else 1 << 20;
+    if (len < min_len) return 1;
+    return @max(1, @min(4, 256 / num_workers));
 }
 
 /// Most payload words an entry carries.
@@ -1361,7 +1364,10 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                         ctx.compact_failed.store(true, .monotonic);
                         return;
                     }
-                    row[ki] = fast_sort.multiKeyValue(value.?, desc);
+                    row[ki] = if (ctx.multi_cols.len == 1)
+                        fast_sort.firstKeyValue(value.?, desc)
+                    else
+                        fast_sort.multiKeyValue(value.?, desc);
                     // A full heap's worst row beats this one on the first
                     // key: the other keys cannot change that. They are
                     // still parsed when this key is the last one checked.
@@ -1386,29 +1392,6 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 line_start += line_end + 1;
                 continue;
             }
-            if (ctx.compact_mode) {
-                // A number never holds a doubled quote, so a raw value with
-                // one, a value that is not a number, NaN, or a line that does
-                // not fit the packed location sends the query back to the
-                // general path, whose sort handles all of them.
-                const raw = if (order_col < field_count) fields[order_col] else "";
-                const offset = @intFromPtr(line.ptr) - @intFromPtr(ctx.data.ptr);
-                const value: ?f64 = if (simd.hasDoubledQuote(raw))
-                    null
-                else
-                    simd.parseFloatFast(raw) catch null;
-                if (value == null or std.math.isNan(value.?) or
-                    offset >= fast_sort.CompactEntry.max_offset or line.len >= fast_sort.CompactEntry.max_len)
-                {
-                    ctx.compact_failed.store(true, .monotonic);
-                    return;
-                }
-                try ctx.compact.append(ctx.allocator, fast_sort.CompactEntry.init(value.?, offset, line.len));
-                if (ctx.compact.items.len % 65536 == 0 and ctx.compact_failed.load(.monotonic)) return;
-                line_start += line_end + 1;
-                continue;
-            }
-
             // Extract sort key and pre-parse numeric value — zero per-row allocation
             // in the common case. Unescape via ctx.allocator (not the per-row
             // unescape_arena above) when needed, since this value is stored in

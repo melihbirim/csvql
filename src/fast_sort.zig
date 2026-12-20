@@ -405,32 +405,39 @@ pub const CompactEntry = extern struct {
     }
 };
 
-/// Stable LSD radix sort of compact entries by key, in place, with one
-/// scratch array of the same size. Rows with equal keys keep their order,
-/// which is file order, as with radixSortU64.
-pub fn radixSortCompact(allocator: Allocator, items: []CompactEntry, descending: bool) !void {
+/// Stable LSD radix sort of MultiKeyEntry rows by their first key, in
+/// place, with one scratch array of the same size. Rows with equal keys keep
+/// their order, which is file order, so the result is the order
+/// lessThanThenLoc gives when locations rise in file order.
+pub fn radixSortFirstKey(comptime E: type, allocator: Allocator, items: []E) !void {
     if (items.len <= 1) return;
-    const xor_mask: u64 = if (descending) 0xFFFFFFFFFFFFFFFF else 0;
+    const temp = try allocator.alloc(E, items.len);
+    defer allocator.free(temp);
+    radixSortFirstKeyScratch(E, items, temp);
+}
+
+/// radixSortFirstKey with caller-given scratch space of at least
+/// items.len rows.
+pub fn radixSortFirstKeyScratch(comptime E: type, items: []E, scratch: []E) void {
+    if (items.len <= 1) return;
 
     // Skip byte positions where every key has the same byte.
     var byte_varies = [_]bool{false} ** 8;
-    const first = items[0].key ^ xor_mask;
+    const first = items[0].keys[0];
     for (items[1..]) |e| {
-        const diff = (e.key ^ xor_mask) ^ first;
+        const diff = e.keys[0] ^ first;
         for (0..8) |b| {
             if ((diff >> @intCast(b * 8)) & 0xFF != 0) byte_varies[b] = true;
         }
     }
 
-    const temp = try allocator.alloc(CompactEntry, items.len);
-    defer allocator.free(temp);
     var src = items;
-    var dst = temp;
+    var dst = scratch[0..items.len];
     for (0..8) |b| {
         if (!byte_varies[b]) continue;
         const shift: u6 = @intCast(b * 8);
         var counts = [_]usize{0} ** 256;
-        for (src) |e| counts[@as(u8, @truncate((e.key ^ xor_mask) >> shift))] += 1;
+        for (src) |e| counts[@as(u8, @truncate(e.keys[0] >> shift))] += 1;
         var total: usize = 0;
         for (&counts) |*c| {
             const n = c.*;
@@ -438,7 +445,7 @@ pub fn radixSortCompact(allocator: Allocator, items: []CompactEntry, descending:
             total += n;
         }
         for (src) |e| {
-            const byte: u8 = @truncate((e.key ^ xor_mask) >> shift);
+            const byte: u8 = @truncate(e.keys[0] >> shift);
             dst[counts[byte]] = e;
             counts[byte] += 1;
         }
@@ -447,107 +454,6 @@ pub fn radixSortCompact(allocator: Allocator, items: []CompactEntry, descending:
         dst = t;
     }
     if (src.ptr != items.ptr) @memcpy(items, src);
-}
-
-/// Merges runs, each sorted by radixSortCompact in the same direction, into
-/// `out` (whose length is the sum of the runs') on up to `num_threads`
-/// threads. Equal keys come out run by run in run order, so if the runs are
-/// consecutive pieces of the input, the result is the stable sort of the
-/// whole: the same as radixSortCompact on the concatenation.
-///
-/// The key range is cut at boundaries sampled from the runs; each thread
-/// merges one range from every run. All rows with one key fall in one range,
-/// so a file where most rows share a key merges mostly on one thread, which
-/// is correct, only not parallel.
-pub fn mergeSortedRuns(
-    allocator: Allocator,
-    runs: []const []const CompactEntry,
-    out: []CompactEntry,
-    descending: bool,
-    num_threads: usize,
-) !void {
-    const xor_mask: u64 = if (descending) 0xFFFFFFFFFFFFFFFF else 0;
-    const parts = @max(@as(usize, 1), num_threads);
-
-    // Boundaries: `parts - 1` keys chosen from evenly spaced samples of the runs.
-    const samples_per_run: usize = 64 * parts;
-    var samples = std.ArrayList(u64){};
-    defer samples.deinit(allocator);
-    for (runs) |run| {
-        if (run.len == 0) continue;
-        const n = @min(samples_per_run, run.len);
-        for (0..n) |s| try samples.append(allocator, run[s * run.len / n].key ^ xor_mask);
-    }
-    std.mem.sort(u64, samples.items, {}, std.sort.asc(u64));
-
-    // bounds[p] = key range start of part p (part p holds keys in
-    // [bounds[p], bounds[p+1])); part 0 starts at the smallest key.
-    const bounds = try allocator.alloc(u64, parts + 1);
-    defer allocator.free(bounds);
-    bounds[0] = 0;
-    for (1..parts) |p| {
-        bounds[p] = if (samples.items.len == 0) std.math.maxInt(u64) else samples.items[p * samples.items.len / parts];
-    }
-    bounds[parts] = std.math.maxInt(u64);
-
-    // cuts[p * runs.len + r] = first index in run r with key >= bounds[p].
-    const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
-    defer allocator.free(cuts);
-    for (0..parts + 1) |p| {
-        for (runs, 0..) |run, r| {
-            cuts[p * runs.len + r] = if (p == 0) 0 else if (p == parts) run.len else lowerBound(run, bounds[p], xor_mask);
-        }
-    }
-
-    const Part = struct {
-        runs: []const []const CompactEntry,
-        cuts: []const usize,
-        p: usize,
-        out: []CompactEntry,
-        xor_mask: u64,
-
-        fn run(self: @This()) void {
-            const k = self.runs.len;
-            var heads: [256]usize = undefined;
-            var ends: [256]usize = undefined;
-            for (0..k) |r| {
-                heads[r] = self.cuts[self.p * k + r];
-                ends[r] = self.cuts[(self.p + 1) * k + r];
-            }
-            for (self.out) |*slot| {
-                // Smallest key; on a tie the earlier run wins (strict <).
-                var best: usize = k;
-                var best_key: u64 = 0;
-                for (0..k) |r| {
-                    if (heads[r] == ends[r]) continue;
-                    const key = self.runs[r][heads[r]].key ^ self.xor_mask;
-                    if (best == k or key < best_key) {
-                        best = r;
-                        best_key = key;
-                    }
-                }
-                slot.* = self.runs[best][heads[best]];
-                heads[best] += 1;
-            }
-        }
-    };
-
-    if (runs.len > 256) return error.TooManyRuns;
-    const threads = try allocator.alloc(std.Thread, parts);
-    defer allocator.free(threads);
-    var spawned: usize = 0;
-    defer for (threads[0..spawned]) |t| t.join();
-    var at: usize = 0;
-    for (0..parts) |p| {
-        var size: usize = 0;
-        for (0..runs.len) |r| size += cuts[(p + 1) * runs.len + r] - cuts[p * runs.len + r];
-        const part = Part{ .runs = runs, .cuts = cuts, .p = p, .out = out[at..][0..size], .xor_mask = xor_mask };
-        at += size;
-        if (size == 0) continue;
-        threads[spawned] = try std.Thread.spawn(.{}, Part.run, .{part});
-        spawned += 1;
-    }
-    std.debug.assert(at == out.len);
 }
 
 /// A row of a multi-column ORDER BY: one sortable value per key, already
@@ -589,6 +495,14 @@ pub fn MultiKeyEntry(comptime K: usize, comptime W: usize) type {
 /// The sortable value of one ORDER BY key: f64ToSortableU64 of `v`, with -0
 /// taken as 0 (a numeric comparison finds them equal), inverted when the
 /// key sorts descending.
+/// The sortable value of a one-key ORDER BY: f64ToSortableU64 of `v`,
+/// inverted when it sorts descending. Unlike multiKeyValue it keeps -0
+/// below 0, as the general one-key sort (radixSortU64) does.
+pub fn firstKeyValue(v: f64, descending: bool) u64 {
+    const k = f64ToSortableU64(v);
+    return if (descending) ~k else k;
+}
+
 pub fn multiKeyValue(v: f64, descending: bool) u64 {
     const k = f64ToSortableU64(if (v == 0) 0 else v);
     return if (descending) ~k else k;
@@ -708,60 +622,7 @@ pub fn mergeSortedRunsMulti(
     std.debug.assert(at == out.len);
 }
 
-/// First index in `run` (sorted ascending by key ^ xor_mask) whose key is >= `bound`.
-fn lowerBound(run: []const CompactEntry, bound: u64, xor_mask: u64) usize {
-    var lo: usize = 0;
-    var hi: usize = run.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (run[mid].key ^ xor_mask < bound) lo = mid + 1 else hi = mid;
-    }
-    return lo;
-}
-
-test "mergeSortedRuns: same result as one stable sort of the whole, ties and skew included" {
-    const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(7);
-    const r = prng.random();
-    // distinct values: 3 (heavy ties), 1 (every key equal), 1000
-    for ([_]i32{ 3, 1, 1000 }) |spread| {
-        for ([_]usize{ 1, 3, 4, 7 }) |n_runs| {
-            for ([_]bool{ false, true }) |desc| {
-                const n = 20_000;
-                const all = try allocator.alloc(CompactEntry, n);
-                defer allocator.free(all);
-                for (all, 0..) |*e, i| e.* = CompactEntry.init(@floatFromInt(r.intRangeLessThan(i32, 0, spread)), i, 1);
-
-                // Runs: consecutive pieces of uneven size, one of them empty.
-                const runs = try allocator.alloc([]CompactEntry, n_runs);
-                defer allocator.free(runs);
-                var at: usize = 0;
-                for (runs, 0..) |*run, k| {
-                    const len = if (k == n_runs - 1) n - at else if (k == 1) 0 else (n - at) / 3;
-                    run.* = try allocator.dupe(CompactEntry, all[at..][0..len]);
-                    at += len;
-                    try radixSortCompact(allocator, run.*, desc);
-                }
-                defer for (runs) |run| allocator.free(run);
-
-                const merged = try allocator.alloc(CompactEntry, n);
-                defer allocator.free(merged);
-                const const_runs = try allocator.alloc([]const CompactEntry, n_runs);
-                defer allocator.free(const_runs);
-                for (runs, 0..) |run, k| const_runs[k] = run;
-                try mergeSortedRuns(allocator, const_runs, merged, desc, 4);
-
-                try radixSortCompact(allocator, all, desc);
-                for (all, merged) |a, m| {
-                    try std.testing.expectEqual(a.key, m.key);
-                    try std.testing.expectEqual(a.loc, m.loc);
-                }
-            }
-        }
-    }
-}
-
-test "radixSortCompact: same order as radixSortU64, ties stable, both directions" {
+test "radixSortFirstKey: same order as radixSortU64, ties stable, both directions" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(42);
     const r = prng.random();
@@ -769,22 +630,24 @@ test "radixSortCompact: same order as radixSortU64, ties stable, both directions
     const vals = try allocator.alloc(f64, n);
     defer allocator.free(vals);
     for (vals) |*v| v.* = @as(f64, @floatFromInt(r.intRangeAtMost(i32, -500, 500))) / 4.0;
+    vals[7] = -0.0; // sorts before 0, as in radixSortU64
+    vals[8] = 0.0;
 
+    const E = MultiKeyEntry(1, 0);
     for ([_]bool{ false, true }) |desc| {
-        const compact = try allocator.alloc(CompactEntry, n);
-        defer allocator.free(compact);
+        const entries = try allocator.alloc(E, n);
+        defer allocator.free(entries);
         const keys = try allocator.alloc(SortKey, n);
         defer allocator.free(keys);
         for (vals, 0..) |v, i| {
-            compact[i] = CompactEntry.init(v, i, 1);
+            entries[i] = .{ .keys = .{firstKeyValue(v, desc)}, .loc = i << 24, .payload = .{} };
             keys[i] = makeSortKey(v, "", "");
             keys[i].line.len = i; // carries the row number through the sort
         }
-        try radixSortCompact(allocator, compact, desc);
+        try radixSortFirstKey(E, allocator, entries);
         try radixSortU64(allocator, keys, desc);
-        for (compact, keys) |c, k| {
-            try std.testing.expectEqual(k.radix_key, c.key);
-            try std.testing.expectEqual(@as(u64, k.line.len), c.loc >> 24);
+        for (entries, keys) |e, k| {
+            try std.testing.expectEqual(@as(u64, k.line.len), e.loc >> 24);
         }
     }
 }
@@ -1063,7 +926,7 @@ test "per-run lessThanThenLoc sort and mergeSortedRunsMulti give the stable lexi
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x3141);
     const r = prng.random();
-    inline for ([_]usize{ 2, 3 }) |K| {
+    inline for ([_]usize{ 1, 2, 3 }) |K| {
         const E = MultiKeyEntry(K, 0);
         for ([_]usize{ 1, 2, 4, 7 }) |n_runs| {
             const n = 5000;
