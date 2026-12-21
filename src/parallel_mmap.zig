@@ -651,6 +651,29 @@ pub fn executeParallelMapped(
                 key_fragments = frags;
             }
 
+            if (use_parallel_output) {
+                const template = WorkerContext{
+                    .data = data,
+                    .file_path = query.file_path,
+                    .chunk = undefined,
+                    .query = query,
+                    .lower_header = lower_header,
+                    .output_indices = output_indices.items,
+                    .where_column_idx = where_column_idx,
+                    .result = std.ArrayList([][]const u8){},
+                    .use_parallel_output = true,
+                    .output_buf = std.ArrayList(u8){},
+                    .key_fragments = key_fragments,
+                    .format = opts.format,
+                    .allocator = allocator,
+                    .mutex = &mutex,
+                    .delimiter = opts.delimiter,
+                    .strict = opts.strict,
+                };
+                try writer.flush(); // the header goes out before any row
+                return streamScan(allocator, data, data_start, num_threads, template, opts.format == .json, output_file);
+            }
+
             for (0..num_threads) |i| {
                 contexts[i] = WorkerContext{
                     .data = data,
@@ -1600,8 +1623,12 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
     var eval_wide: std.ArrayListUnmanaged([]const u8) = .{};
     defer eval_wide.deinit(ctx.allocator);
 
+    // A full sort writes its rows from the file afterwards, so only a
+    // LIMIT's top-K gives its pages back as it goes.
+    var release = file_map.Releaser.init(if (ctx.query.limit >= 0) ctx.data else &.{}, ctx.chunk.start);
     var line_start: usize = 0;
     while (line_start < chunk_data.len) {
+        release.at(chunk_data.ptr + line_start);
         // One fused pass finds the record end and every delimiter (#139), as
         // the plain scan path does. Before, findRecordEnd scanned each line
         // for its newline and for a quote, then parseCSVFieldsStatic scanned
@@ -1809,6 +1836,185 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 
         line_start += line_end + 1;
     }
+}
+
+/// An unlimited scan without DISTINCT, written as it is made: the input is
+/// cut into pieces of about `piece` bytes (8 MB), workers render them in order of
+/// piece, and this thread writes each one once those before it are out,
+/// then frees it and gives its mapped pages back (file_map.Releaser).
+/// Workers stay at most `window` pieces ahead, so the output held is a few
+/// pieces, not the whole result as when each worker kept its chunk's.
+///
+/// A planned start is a guess (csv.ChunkPlan) that can sit inside a quoted
+/// field: each piece is checked against where the one before it really
+/// ended, before it is written. At the first that did not start or end on
+/// that record boundary, streaming stops and the rest of the file runs as
+/// the unstreamed scan runs, in one chunk per worker checked and run again
+/// until every hand-off holds (finishScan). A file whose quoted fields hold
+/// newlines can miss on most pieces, and running each again here, one at a
+/// time, took three times as long.
+fn streamScan(
+    allocator: Allocator,
+    data: []const u8,
+    data_start: usize,
+    num_threads: usize,
+    template: WorkerContext,
+    json: bool,
+    output_file: std.fs.File,
+) !void {
+    const piece: usize = 8 << 20;
+    const n = std.math.clamp((data.len - data_start) / piece, num_threads, 1 << 16);
+    var plan = try csv.ChunkPlan.init(allocator, data, data_start, n, template.delimiter);
+    defer plan.deinit();
+
+    const Stream = struct {
+        slots: []WorkerContext,
+        done: []bool,
+        mutex: std.Thread.Mutex = .{},
+        cond: std.Thread.Condition = .{},
+        next: usize = 0,
+        written: usize = 0,
+        window: usize,
+        failed: bool = false,
+
+        fn work(st: *@This()) void {
+            while (true) {
+                st.mutex.lock();
+                while (!st.failed and st.next < st.slots.len and st.next >= st.written + st.window) st.cond.wait(&st.mutex);
+                if (st.failed or st.next >= st.slots.len) {
+                    st.mutex.unlock();
+                    return;
+                }
+                const i = st.next;
+                st.next += 1;
+                st.mutex.unlock();
+                processChunk(&st.slots[i]) catch |e| {
+                    st.slots[i].err = e;
+                };
+                st.mutex.lock();
+                st.done[i] = true;
+                if (st.slots[i].err != null) st.failed = true;
+                st.cond.broadcast();
+                st.mutex.unlock();
+            }
+        }
+    };
+    const slots = try allocator.alloc(WorkerContext, n);
+    defer allocator.free(slots);
+    const done = try allocator.alloc(bool, n);
+    defer allocator.free(done);
+    @memset(done, false);
+    for (slots, 0..) |*c, i| {
+        c.* = template;
+        c.chunk = .{ .start = plan.start(i), .end = plan.end(i), .thread_id = i };
+    }
+    defer for (slots) |*c| c.output_buf.deinit(allocator);
+    var st = Stream{ .slots = slots, .done = done, .window = 4 * num_threads };
+
+    const threads = try allocator.alloc(std.Thread, num_threads);
+    defer allocator.free(threads);
+    var spawned: usize = 0;
+    defer {
+        st.mutex.lock();
+        st.failed = true; // stops workers still waiting, after an error here
+        st.cond.broadcast();
+        st.mutex.unlock();
+        for (threads[0..spawned]) |t| t.join();
+    }
+    for (threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Stream.work, .{&st});
+        spawned += 1;
+    }
+
+    var release = file_map.Releaser.init(data, data_start);
+    var expected = data_start; // where the next piece must start
+    var any = false;
+    for (slots, 0..) |*c, k| {
+        st.mutex.lock();
+        while (!done[k]) st.cond.wait(&st.mutex);
+        st.mutex.unlock();
+        if (c.err) |e| return e;
+        const end = c.chunk.end;
+        const real_end = if (end >= data.len or c.stop == end)
+            end
+        else if (c.stop > end)
+            c.stop
+        else if (csv.findRecordEnd(data, c.stop, c.delimiter)) |nl| nl + 1 else data.len;
+        if (c.chunk.start != expected or real_end != end) {
+            // Stop the workers before the rest runs on all of them.
+            st.mutex.lock();
+            st.failed = true;
+            st.cond.broadcast();
+            st.mutex.unlock();
+            for (threads[0..spawned]) |t| t.join();
+            spawned = 0;
+            try finishScan(allocator, data, expected, num_threads, template, json, any, output_file);
+            return;
+        }
+        expected = end;
+        const out = c.output_buf.items;
+        if (out.len > 0) {
+            if (json) try output_file.writeAll(if (any) ",\n" else "[\n");
+            try output_file.writeAll(out);
+            any = true;
+        }
+        c.output_buf.clearAndFree(allocator);
+        release.at(data.ptr + @min(expected, data.len));
+        st.mutex.lock();
+        st.written = k + 1;
+        st.cond.broadcast();
+        st.mutex.unlock();
+    }
+    if (json) try output_file.writeAll(if (any) "\n]\n" else "[]\n");
+}
+
+/// The rest of streamScan's file, from the record start `from`: one chunk
+/// per worker, checked and run again until every hand-off holds
+/// (csv.ChunkPlan.acceptWorkers), each chunk's output held until then.
+/// `any`: JSON objects were already written.
+fn finishScan(
+    allocator: Allocator,
+    data: []const u8,
+    from: usize,
+    num_threads: usize,
+    template: WorkerContext,
+    json: bool,
+    any_before: bool,
+    output_file: std.fs.File,
+) !void {
+    var plan = try csv.ChunkPlan.init(allocator, data, from, num_threads, template.delimiter);
+    defer plan.deinit();
+    const contexts = try allocator.alloc(WorkerContext, num_threads);
+    defer allocator.free(contexts);
+    for (contexts) |*c| c.* = template;
+    defer for (contexts) |*c| c.output_buf.deinit(allocator);
+    const threads = try allocator.alloc(std.Thread, num_threads);
+    defer allocator.free(threads);
+    while (true) {
+        for (contexts, 0..) |*c, i| {
+            c.output_buf.clearRetainingCapacity();
+            c.err = null;
+            c.chunk = .{ .start = plan.start(i), .end = plan.end(i), .thread_id = i };
+        }
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |t| t.join();
+        for (contexts, threads) |*c, *t| {
+            t.* = try std.Thread.spawn(.{}, workerThread, .{c});
+            spawned += 1;
+        }
+        for (threads) |t| t.join();
+        spawned = 0;
+        for (contexts) |c| if (c.err) |e| return e;
+        if (try plan.acceptWorkers(contexts)) break;
+    }
+    var any = any_before;
+    for (contexts) |c| {
+        if (c.output_buf.items.len == 0) continue;
+        if (json) try output_file.writeAll(if (any) ",\n" else "[\n");
+        try output_file.writeAll(c.output_buf.items);
+        any = true;
+    }
+    if (json) try output_file.writeAll(if (any) "\n]\n" else "[]\n");
 }
 
 fn workerThread(ctx: *WorkerContext) void {
