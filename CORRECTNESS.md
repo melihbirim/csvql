@@ -229,7 +229,7 @@ then checks every value it is about to compare as a number: ORDER BY keys (seque
 mmap, parallel, stdin and JOIN), MIN/MAX, and GROUP BY / DISTINCT keys under ORDER BY.
 The first text value stops the query before any row is written, and it runs again with
 that column as text. On the 1 GB benchmark file this costs nothing measurable. `bench/verify_late_text.py`
-(per PR) compares 138 queries with DuckDB's `read_csv(..., sample_size=-1)` across every
+(per PR) compares 147 queries with DuckDB's `read_csv(..., sample_size=-1)` across every
 path.
 
 One case still differs: a value in a row that WHERE drops is never compared, so it

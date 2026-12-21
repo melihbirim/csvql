@@ -35,6 +35,7 @@ QUERIES = [
     ("SELECT id, z FROM {f} ORDER BY z DESC, id LIMIT 5", True),
     ("SELECT id FROM {f} ORDER BY z, id", True),
     ("SELECT id, w FROM {f} ORDER BY w, v DESC, id LIMIT 8", True),
+    ("SELECT id, w, v FROM {f} ORDER BY w, v DESC, id", True),
     ("SELECT max(v), min(v), max(z), min(z) FROM {f}", False),
     ("SELECT g, max(v), min(z) FROM {f} GROUP BY g", False),
     ("SELECT v, count(*) FROM {f} GROUP BY v ORDER BY v DESC LIMIT 5", True),

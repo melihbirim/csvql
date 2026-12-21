@@ -96,6 +96,12 @@ pub const Options = struct {
     forced_text: []const TextCol = &.{},
     /// Where the query reports such a column; engine.execute sets it.
     late_text: ?*LateText = null,
+    /// Set on a worker of a chunked parallel scan: text_columns.lateText
+    /// records into `late_text` (the worker's own) and lets the scan go on.
+    /// A chunk can start at a guessed boundary inside a quoted field and read
+    /// bogus values; its coordinator reports them (WorkerLate.finish) only
+    /// once the chunk plan holds.
+    late_text_defer: bool = false,
     /// The scope (TextCol) of the file the query's own paths read.
     text_scope: u16 = 0,
 };

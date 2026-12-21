@@ -89,8 +89,50 @@ fn sampleMapped(allocator: Allocator, file: std.fs.File, opts: options_mod.Optio
 pub inline fn lateText(opts: options_mod.Options, scope: u16, col: usize, v: []const u8) bool {
     if (v.len == 0 or csv.sniffsAsNumber(v)) return false;
     if (opts.late_text) |lt| lt.report(scope, col);
-    return true;
+    return !opts.late_text_defer;
 }
+
+/// Late text found by the workers of a chunked parallel scan: one record per
+/// worker (options.Options.late_text_defer), reported by `finish` after the
+/// coordinator has checked the chunk boundaries, so a chunk read from a wrong
+/// boundary and then run again reports nothing.
+pub const WorkerLate = struct {
+    locals: []options_mod.LateText,
+
+    pub fn init(allocator: Allocator, n: usize) !WorkerLate {
+        const locals = try allocator.alloc(options_mod.LateText, n);
+        for (locals) |*l| l.* = .{};
+        return .{ .locals = locals };
+    }
+
+    pub fn deinit(self: WorkerLate, allocator: Allocator) void {
+        allocator.free(self.locals);
+    }
+
+    /// The options worker `i` runs with.
+    pub fn opts(self: WorkerLate, base: options_mod.Options, i: usize) options_mod.Options {
+        var o = base;
+        o.late_text = &self.locals[i];
+        o.late_text_defer = true;
+        return o;
+    }
+
+    /// Forget what a run whose chunks did not hold found.
+    pub fn reset(self: WorkerLate) void {
+        for (self.locals) |*l| l.len = 0;
+    }
+
+    /// After the chunks held: report what the workers found to `base` and
+    /// stop with error.LateTextColumn if they found any.
+    pub fn finish(self: WorkerLate, base: options_mod.Options) !void {
+        var any = false;
+        for (self.locals) |*l| for (l.cols()) |c| {
+            any = true;
+            if (base.late_text) |lt| lt.report(c.scope, c.col);
+        };
+        if (any) return error.LateTextColumn;
+    }
+};
 
 /// lateText for a value that already parsed as a number: only a leading
 /// zero ("0123", text to the sniffer) or a leading space can still make it

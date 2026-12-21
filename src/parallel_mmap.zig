@@ -308,6 +308,8 @@ pub fn executeParallelMapped(
 
             var compact_failed = std.atomic.Value(bool).init(false); // only the entry sort sets it
             {
+                const late = try text_columns.WorkerLate.init(allocator, num_threads);
+                defer late.deinit(allocator);
                 for (0..num_threads) |i| {
                     sort_contexts[i] = SortWorkerContext{
                         .data = data,
@@ -323,7 +325,7 @@ pub fn executeParallelMapped(
                         .key_allocator = key_arenas[i].allocator(),
                         .delimiter = opts.delimiter,
                         .strict = opts.strict,
-                        .text_opts = opts,
+                        .text_opts = late.opts(opts, i),
                         .compact_failed = &compact_failed,
                         .topk = if (topk_k) |k|
                             try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
@@ -355,6 +357,13 @@ pub fn executeParallelMapped(
                     }
                     continue :retry;
                 }
+                late.finish(opts) catch |e| {
+                    for (sort_contexts) |*c| {
+                        c.result.deinit(allocator);
+                        if (c.topk) |*h| h.deinit();
+                    }
+                    return e;
+                };
             }
 
             // Merge all sort entries and convert to fast_sort.SortKey
@@ -1034,6 +1043,8 @@ fn multiKeySortK(
     const threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
 
+    const late = try text_columns.WorkerLate.init(allocator, num_threads);
+    defer late.deinit(allocator);
     var spawned: usize = 0;
     defer for (contexts[0..spawned]) |*c| c.multi.deinit(allocator);
     for (0..num_threads) |i| {
@@ -1048,7 +1059,7 @@ fn multiKeySortK(
             .allocator = allocator,
             .delimiter = opts.delimiter,
             .strict = opts.strict,
-            .text_opts = opts,
+            .text_opts = late.opts(opts, i),
             .compact_failed = &failed,
             .multi_cols = cols,
             .multi_desc = desc,
@@ -1072,6 +1083,7 @@ fn multiKeySortK(
     for (contexts) |c| if (c.err) |e| return e;
     if (failed.load(.monotonic)) return error.MultiKeyFallback;
     if (!try plan.acceptWorkers(contexts)) return error.ChunkRetry; // the deferred deinit frees the runs
+    try late.finish(opts);
 
     var total: usize = 0;
     for (contexts) |c| total += c.multi.items.len / (K + 1 + W);
@@ -1444,10 +1456,9 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 var rejected = false;
                 for (ctx.multi_cols, ctx.multi_desc, 0..) |col, desc, ki| {
                     const raw = if (col < field_count) fields[col] else "";
-                    if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, col, raw)) {
-                        ctx.compact_failed.store(true, .monotonic); // stops the other workers
-                        return error.LateTextColumn;
-                    }
+                    // Recorded for the coordinator (WorkerLate); a value that
+                    // is not a number falls back just below.
+                    _ = text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, col, raw);
                     const value: ?f64 = if (simd.hasDoubledQuote(raw))
                         null
                     else

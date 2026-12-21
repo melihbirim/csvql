@@ -2846,7 +2846,9 @@ fn executeJoinImpl(
 
         const workers = try aa.alloc(JoinWorkerCtx, nthreads);
         const threads = try aa.alloc(std.Thread, nthreads);
+        const late = try text_columns.WorkerLate.init(aa, nthreads);
         retry: while (true) {
+            late.reset();
             join_rows_produced.store(0, .monotonic);
             for (0..nthreads) |i| {
                 const wfile = try memfile.createMemoryBackedFile(aa, "join");
@@ -2868,7 +2870,7 @@ fn executeJoinImpl(
                     .where_expr = query.where_expr,
                     .col_map = &col_map,
                     .file = wfile,
-                    .opts = opts,
+                    .opts = late.opts(opts, i),
                     .parent_allocator = allocator,
                     .produced = &join_rows_produced,
                     .sort_keys = if (parallel_sort) join_keys.items else null,
@@ -2889,6 +2891,13 @@ fn executeJoinImpl(
                 }
                 continue :retry;
             }
+            late.finish(opts) catch |e| {
+                for (workers) |*wk| {
+                    wk.file.close();
+                    wk.freeRows();
+                }
+                return e;
+            };
             if (parallel_sort) {
                 defer for (workers) |*wk| {
                     wk.file.close();
@@ -5294,6 +5303,8 @@ fn executeScalarAgg(
 
             var thread_ctxs = try allocator.alloc(ScalarAggWorkerCtx, n_threads);
             defer allocator.free(thread_ctxs);
+            const late = try text_columns.WorkerLate.init(allocator, n_threads);
+            defer late.deinit(allocator);
             var threads = try allocator.alloc(std.Thread, n_threads);
             defer allocator.free(threads);
 
@@ -5311,7 +5322,7 @@ fn executeScalarAgg(
                     .n_aggs = n_aggs,
                     .delimiter = opts.delimiter,
                     .strict = opts.strict,
-                    .text_opts = opts,
+                    .text_opts = late.opts(opts, i),
                     .arena = std.heap.ArenaAllocator.init(allocator),
                     .partial_accum = undefined,
                     .shared_distinct = shared_sets,
@@ -5331,6 +5342,10 @@ fn executeScalarAgg(
                 for (thread_ctxs) |*c| c.arena.deinit();
                 continue :retry;
             }
+            late.finish(opts) catch |e| {
+                for (thread_ctxs) |*c| c.arena.deinit();
+                return e;
+            };
 
             // Shared distinct sets need no merge — every worker inserted into the
             // same shards, so the count is final the moment the last worker joins.
@@ -7501,6 +7516,8 @@ fn executeGroupBy(
         retry: while (true) {
             var thread_ctxs = try allocator.alloc(GbWorkerCtx, n_threads);
             defer allocator.free(thread_ctxs);
+            const late = try text_columns.WorkerLate.init(allocator, n_threads);
+            defer late.deinit(allocator);
             var threads = try allocator.alloc(std.Thread, n_threads);
             defer allocator.free(threads);
 
@@ -7547,7 +7564,7 @@ fn executeGroupBy(
                     .n_aggs = n_aggs,
                     .delimiter = opts.delimiter,
                     .strict = opts.strict,
-                    .text_opts = opts,
+                    .text_opts = late.opts(opts, i),
                     .arena = std.heap.ArenaAllocator.init(allocator),
                     .distinct_keys = if (key_set) |*ks| ks else null,
                     .shared_groups = if (distinct_only) null else &shared_groups,
@@ -7576,6 +7593,10 @@ fn executeGroupBy(
                 merge_shards = null;
                 continue :retry;
             }
+            late.finish(opts) catch |e| {
+                for (thread_ctxs) |*c| c.arena.deinit();
+                return e; // the merge shards go with merge_shards' defer
+            };
 
             if (key_set) |*ks| {
                 // Fold each worker's local keys in. Bounded by n_threads *
