@@ -756,6 +756,19 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
             }
             return;
         }
+        // ORDER BY needs every row before the first write, and
+        // executeFromStdin streams: it wrote rows in input order. Spool
+        // and sort on the sequential engine, as a file would.
+        if (query.order_by != null) {
+            const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
+            defer spool.close();
+            try spoolStdinTo(spool);
+            if (hasScalarSelectFunctions(query))
+                try executeSequential(allocator, query, spool, output_file, opts)
+            else
+                try executeOnFile(allocator, query, spool, output_file, opts);
+            return;
+        }
         try executeFromStdin(allocator, query, output_file, opts);
         return;
     }
@@ -848,11 +861,16 @@ fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.
         return;
     }
 
-    // Open CSV file
     const file = try std.fs.cwd().openFile(query.file_path, .{});
     defer file.close();
+    try executeOnFile(allocator, query, file, output_file, opts);
+}
 
-    // Check file size for processing strategy
+/// A plain SELECT (no aggregate, JOIN or scalar function) over an open file:
+/// the sequential, mmap or parallel engine by size. The parallel engine
+/// reopens the file by path only for a query without ORDER BY, so a spooled
+/// stdin with ORDER BY (no path) can come here too.
+fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, output_file: std.fs.File, opts: options_mod.Options) !void {
     const file_stat = try file.stat();
 
     // mmap_engine does not resolve ORDER BY secondary keys — it sorts on the
