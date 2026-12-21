@@ -692,9 +692,40 @@ pub fn fieldNeedsQuotes(field: []const u8, delimiter: u8, n_fields: usize) bool 
 /// Appends one CSV record to `out`, byte-for-byte as CsvWriter.writeRecord
 /// writes it, so threads can format rows in parallel and concatenate the
 /// buffers in order. Keep the two in step.
+///
+/// Fields that sit one delimiter apart in memory (a row split in place, as
+/// the parallel paths do) are written as one copy of the bytes they span
+/// when none of them needs quotes: one scan and one memcpy per row, not one
+/// check and one append per field.
 pub fn appendCsvRecord(out: *std.ArrayList(u8), allocator: Allocator, fields: []const []const u8, delimiter: u8) !void {
-    for (fields, 0..) |field, i| {
-        if (i > 0) try out.append(allocator, delimiter);
+    var need: usize = fields.len;
+    for (fields) |f| need += f.len;
+    try out.ensureUnusedCapacity(allocator, need);
+    var i: usize = 0;
+    while (i < fields.len) {
+        if (i > 0) out.appendAssumeCapacity(delimiter);
+        // The longest run fields[i..j] laid out as `f, delimiter, f, ...`.
+        var j = i + 1;
+        while (j < fields.len) : (j += 1) {
+            const prev = fields[j - 1];
+            // The byte after a non-empty field shares a page with its last
+            // byte or with the next field's first, so it can be read. An
+            // empty slice's pointer can be anything: it ends the run.
+            if (prev.len == 0) break;
+            const end = @intFromPtr(prev.ptr) + prev.len;
+            if (@intFromPtr(fields[j].ptr) != end + 1 or prev.ptr[prev.len] != delimiter) break;
+        }
+        if (j - i > 1) {
+            const first = fields[i];
+            const last = fields[j - 1];
+            const span = first.ptr[0 .. @intFromPtr(last.ptr) + last.len - @intFromPtr(first.ptr)];
+            if (spanCopiesVerbatim(span, delimiter, j - i)) {
+                out.appendSliceAssumeCapacity(span);
+                i = j;
+                continue;
+            }
+        }
+        const field = fields[i];
         if (fieldNeedsQuotes(field, delimiter, fields.len)) {
             try out.append(allocator, '"');
             for (field) |c| {
@@ -702,11 +733,38 @@ pub fn appendCsvRecord(out: *std.ArrayList(u8), allocator: Allocator, fields: []
                 try out.append(allocator, c);
             }
             try out.append(allocator, '"');
+            // Quoting grew the record past the reservation; keep the rest
+            // of it reserved for the AssumeCapacity appends.
+            try out.ensureUnusedCapacity(allocator, need);
         } else {
-            try out.appendSlice(allocator, field);
+            out.appendSliceAssumeCapacity(field);
         }
+        i += 1;
     }
     try out.append(allocator, '\n');
+}
+
+/// Whether `span`, `fields` fields joined by `delimiter`, needs no quotes in
+/// any of them (fieldNeedsQuotes): no '"', '\r' or '\n', no ',' unless it is
+/// the delimiter, and no delimiter inside a field (exactly fields - 1).
+fn spanCopiesVerbatim(span: []const u8, delimiter: u8, fields: usize) bool {
+    const V = @Vector(16, u8);
+    const comma_special = delimiter != ',';
+    var delims: usize = 0;
+    var k: usize = 0;
+    while (k + 16 <= span.len) : (k += 16) {
+        const c: V = span[k..][0..16].*;
+        const bad = (c == @as(V, @splat('"'))) | (c == @as(V, @splat('\r'))) | (c == @as(V, @splat('\n'))) |
+            ((c == @as(V, @splat(','))) & @as(@Vector(16, bool), @splat(comma_special)));
+        if (@reduce(.Or, bad)) return false;
+        delims += std.simd.countTrues(c == @as(V, @splat(delimiter)));
+    }
+    while (k < span.len) : (k += 1) {
+        const c = span[k];
+        if (c == '"' or c == '\r' or c == '\n' or (comma_special and c == ',')) return false;
+        if (c == delimiter) delims += 1;
+    }
+    return delims + 1 == fields;
 }
 
 test "scanRecordFused end and fieldsFromPositions match findRecordEnd and the splitter on quoted text" {
@@ -791,6 +849,56 @@ test "appendCsvRecord writes the same bytes as CsvWriter.writeRecord" {
         try w.flush();
         try f.seekTo(0);
         const written = try f.readToEndAlloc(allocator, 1 << 20);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings(written, list.items);
+    }
+}
+
+test "appendCsvRecord on fields split in place writes what CsvWriter.writeRecord writes" {
+    // Fields that are slices of one line take the one-copy path; random
+    // lines put quotes, newlines, CRs, commas and delimiters inside fields,
+    // and fields that are not adjacent (quoted, or from elsewhere) between.
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xA11);
+    const r = prng.random();
+    const alphabet = "ab1,;\t\"\r\n ";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u8{ ',', ';', '\t' }) |delim| {
+        const f = try tmp.dir.createFile("w.csv", .{ .read = true });
+        defer f.close();
+        var w = CsvWriter.init(f);
+        w.delimiter = delim;
+        var list = std.ArrayList(u8){};
+        defer list.deinit(allocator);
+        var line: [64]u8 = undefined;
+        var fields: [12][]const u8 = undefined;
+        for (0..5000) |_| {
+            // A line of plain fields joined by the delimiter, split in place.
+            const n = 1 + r.uintLessThan(usize, fields.len);
+            var at: usize = 0;
+            for (0..n) |fi| {
+                if (fi > 0) {
+                    line[at] = delim;
+                    at += 1;
+                }
+                const len = r.uintLessThan(usize, 5);
+                const start = at;
+                for (0..len) |_| {
+                    // Mostly plain bytes; sometimes one that needs quotes.
+                    line[at] = if (r.uintLessThan(u8, 6) == 0) alphabet[r.uintLessThan(usize, alphabet.len)] else 'p';
+                    at += 1;
+                }
+                fields[fi] = line[start..at];
+                // Sometimes a field from elsewhere, so runs break.
+                if (r.uintLessThan(u8, 8) == 0) fields[fi] = "x,y";
+            }
+            try w.writeRecord(fields[0..n]);
+            try appendCsvRecord(&list, allocator, fields[0..n], delim);
+        }
+        try w.flush();
+        try f.seekTo(0);
+        const written = try f.readToEndAlloc(allocator, 1 << 22);
         defer allocator.free(written);
         try std.testing.expectEqualStrings(written, list.items);
     }

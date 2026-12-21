@@ -99,7 +99,11 @@ pub fn stringToSortableU64(s: []const u8) u64 {
     for (0..len) |i| {
         key |= @as(u64, s[i]) << @intCast((7 - i) * 8);
     }
-    return key;
+    // 0 and the largest key are NULL's (nullRadixKey). A text value whose
+    // first 8 bytes are all 0xFF (or 0) would tie with NULL and then sort
+    // by its bytes against "", before it. Kept strictly between them; the
+    // key only orders text whose prefixes differ, which this keeps.
+    return std.math.clamp(key, 1, std.math.maxInt(u64) - 1);
 }
 
 /// The radix key of an empty value (NULL to DuckDB), which sorts first or
