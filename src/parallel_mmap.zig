@@ -104,6 +104,9 @@ const SortWorkerContext = struct {
     payload_words: usize = 0,
     output_indices: []const usize = &.{},
     num_workers: usize = 1,
+    /// The query's options, for reporting a key value that is text past the
+    /// sampled rows (text_columns.lateText).
+    text_opts: options_mod.Options = .{},
     allocator: Allocator,
     delimiter: u8,
     strict: bool,
@@ -262,7 +265,7 @@ pub fn executeParallelMapped(
                 return error.OrderByColumnNotFound;
             // A text column (DuckDB's type, text_columns) sorts as strings
             // even where its values parse as numbers.
-            const order_text = text_columns.isText(allocator, data, data_start, opts.delimiter, order_by_raw_idx);
+            const order_text = text_columns.isText(allocator, data, data_start, opts, opts.text_scope, order_by_raw_idx);
 
             var threads = try allocator.alloc(std.Thread, num_threads);
             defer allocator.free(threads);
@@ -305,6 +308,8 @@ pub fn executeParallelMapped(
 
             var compact_failed = std.atomic.Value(bool).init(false); // only the entry sort sets it
             {
+                const late = try text_columns.WorkerLate.init(allocator, num_threads);
+                defer late.deinit(allocator);
                 for (0..num_threads) |i| {
                     sort_contexts[i] = SortWorkerContext{
                         .data = data,
@@ -320,6 +325,7 @@ pub fn executeParallelMapped(
                         .key_allocator = key_arenas[i].allocator(),
                         .delimiter = opts.delimiter,
                         .strict = opts.strict,
+                        .text_opts = late.opts(opts, i),
                         .compact_failed = &compact_failed,
                         .topk = if (topk_k) |k|
                             try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
@@ -351,6 +357,13 @@ pub fn executeParallelMapped(
                     }
                     continue :retry;
                 }
+                late.finish(opts) catch |e| {
+                    for (sort_contexts) |*c| {
+                        c.result.deinit(allocator);
+                        if (c.topk) |*h| h.deinit();
+                    }
+                    return e;
+                };
             }
 
             // Merge all sort entries and convert to fast_sort.SortKey
@@ -987,7 +1000,7 @@ fn executeMultiKeySort(
     // (zip codes, `1_000`), so it goes to the sequential engine, where any
     // key that is not a plain number went already.
     {
-        const is_text = try text_columns.sample(allocator, data, chunks[0].start, opts.delimiter);
+        const is_text = try text_columns.sampleScoped(allocator, data, chunks[0].start, opts, opts.text_scope);
         defer allocator.free(is_text);
         for (cols[0..num_keys]) |c| if (text_columns.columnIsText(is_text, c)) return error.MultiKeyFallback;
     }
@@ -1032,6 +1045,8 @@ fn multiKeySortK(
     const threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
 
+    const late = try text_columns.WorkerLate.init(allocator, num_threads);
+    defer late.deinit(allocator);
     var spawned: usize = 0;
     defer for (contexts[0..spawned]) |*c| c.multi.deinit(allocator);
     for (0..num_threads) |i| {
@@ -1046,6 +1061,7 @@ fn multiKeySortK(
             .allocator = allocator,
             .delimiter = opts.delimiter,
             .strict = opts.strict,
+            .text_opts = late.opts(opts, i),
             .compact_failed = &failed,
             .multi_cols = cols,
             .multi_desc = desc,
@@ -1069,6 +1085,7 @@ fn multiKeySortK(
     for (contexts) |c| if (c.err) |e| return e;
     if (failed.load(.monotonic)) return error.MultiKeyFallback;
     if (!try plan.acceptWorkers(contexts)) return error.ChunkRetry; // the deferred deinit frees the runs
+    try late.finish(opts);
 
     var total: usize = 0;
     for (contexts) |c| total += c.multi.items.len / (K + 1 + W);
@@ -1441,6 +1458,9 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                 var rejected = false;
                 for (ctx.multi_cols, ctx.multi_desc, 0..) |col, desc, ki| {
                     const raw = if (col < field_count) fields[col] else "";
+                    // Recorded for the coordinator (WorkerLate); a value that
+                    // is not a number falls back just below.
+                    _ = text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, col, raw);
                     const value: ?f64 = if (simd.hasDoubledQuote(raw))
                         null
                     else
@@ -1483,6 +1503,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             // ctx.result and must outlive this iteration (issue #107).
             const raw_sort_key = if (order_col < field_count) fields[order_col] else "";
             const sort_key = simd.unescapeQuotedField(ctx.key_allocator.?, line, raw_sort_key);
+            if (!ctx.order_text and text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, order_col, sort_key)) return error.LateTextColumn;
             const numeric_key = if (ctx.order_text) std.math.nan(f64) else simd.sortNumber(sort_key);
             if (ctx.topk) |*heap| {
                 // Same comparator the global heap_topk strategy uses, so

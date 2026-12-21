@@ -217,6 +217,7 @@ pub fn executeMapped(
     var order_by_raw_idx: ?usize = null;
     // The key column is text: sort its values as strings, as DuckDB does.
     var sort_text = false;
+    var sort_src: usize = 0; // the key's source column, checked for late text
     defer {
         if (sort_entries) |*entries| entries.deinit(allocator);
         if (arena) |*a| a.deinit();
@@ -269,7 +270,8 @@ pub fn executeMapped(
             return error.OrderByColumnNotFound;
         }
         const raw = if (order_by_col_idx) |oi| output_indices.items[oi] else order_by_raw_idx.?;
-        sort_text = text_columns.isText(allocator, data, hinfo.data_start, opts.delimiter, raw);
+        sort_text = text_columns.isText(allocator, data, hinfo.data_start, opts, opts.text_scope, raw);
+        sort_src = raw;
     }
 
     // DISTINCT dedup state
@@ -428,6 +430,7 @@ pub fn executeMapped(
                     const ri = order_by_raw_idx.?;
                     break :blk if (ri < fields.len) fields[ri] else "";
                 };
+                if (!sort_text and text_columns.lateText(opts, opts.text_scope, sort_src, sort_val)) return error.LateTextColumn;
                 try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output_header.items, sort_val, sort_text);
                 rows_written += 1;
             } else {
