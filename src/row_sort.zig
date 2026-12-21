@@ -6,9 +6,10 @@ const std = @import("std");
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
 const fast_sort = @import("fast_sort.zig");
+const simd = @import("simd.zig");
 const Allocator = std.mem.Allocator;
 
-/// One ORDER BY key resolved to an index into the row's values.
+/// One ORDER BY key. `col_idx` is where its producer finds the value.
 pub const Key = struct {
     col_idx: usize,
     order: parser.SortOrder,
@@ -18,13 +19,18 @@ pub const Key = struct {
     text: bool = false,
 };
 
-/// A row kept for a full sort: output columns then hidden keys (`vals`),
-/// each ORDER BY key's value as a number (`nums`; NaN for a text column,
-/// an empty value or text), and its place in input order (`seq`). Parsing once
-/// here, not in every comparison, was most of a full sort's time.
+/// A row kept for a full sort: its ORDER BY key values (`key_vals`), what
+/// it writes (`line` and `ext`, read by its Source), and its place in input
+/// order (`seq`). Only the keys are copied: a row of the mapped input
+/// writes from its record there, split again as it is written, which kept
+/// a slice per output column (16 bytes each) for every row otherwise.
 pub const Row = struct {
-    vals: []const []const u8,
-    nums: []const f64,
+    key_vals: [*]const []const u8,
+    /// The row's record in the mapped input; empty where `ext` holds the
+    /// output values (ValuesSource).
+    line: []const u8 = "",
+    /// The source's data for the row: a JOIN's right rows, or the values.
+    ext: ?*const anyopaque = null,
     seq: u64,
     /// The first `fast_keys` keys as 8 bytes each that order as keyOrder
     /// orders them (see fastKey), so most comparisons read nothing outside
@@ -44,7 +50,7 @@ pub const Row = struct {
     /// which no NULL value shares; text is its first 8 bytes, which order
     /// it unless they are equal. A value of a number key that is not a
     /// number compares by bytes in keyOrder, so it has none.
-    fn fastKey(k: Key, v: []const u8, num: f64) Fast {
+    fn fastKey(k: Key, v: []const u8) Fast {
         if (v.len == 0) return .{ .v = if (k.nulls_first) 0 else std.math.maxInt(u64), .ok = true, .exact = true };
         const desc = k.order == .desc;
         if (k.text) {
@@ -57,13 +63,14 @@ pub const Row = struct {
             const whole = v.len <= 8 and std.mem.indexOfScalar(u8, v, 0) == null and p != std.math.maxInt(u64);
             return .{ .v = if (desc) ~p else p, .ok = true, .exact = whole };
         }
+        const num = simd.sortNumber(v);
         if (std.math.isNan(num)) return .{ .v = 0, .ok = false, .exact = false };
         return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
     }
 
     pub fn setFast(self: *Row, keys: []const Key) void {
         for (keys[0..@min(keys.len, fast_keys)], 0..) |k, i| {
-            const f = fastKey(k, self.vals[k.col_idx], self.nums[i]);
+            const f = fastKey(k, self.key_vals[i]);
             self.kv[i] = f.v;
             if (f.ok) self.ok |= @as(u8, 1) << @intCast(i);
             if (f.exact) self.exact |= @as(u8, 1) << @intCast(i);
@@ -82,16 +89,18 @@ pub const Row = struct {
         return if (keys.len <= fast_keys) .eq else keyOrder(keys, a, b);
     }
 
-    /// RowSortCtx's order on precomputed numbers: NULLs (empty) first or
-    /// last as the key says, numbers by value when both are, else bytes.
+    /// RowSortCtx's order: NULLs (empty) first or last as the key says,
+    /// numbers by value when both are (never for a text key), else bytes.
+    /// Only reached where `kv` does not decide, so the numbers are parsed
+    /// here rather than kept in every row.
     fn keyOrder(keys: []const Key, a: Row, b: Row) std.math.Order {
         for (keys, 0..) |k, ki| {
-            const av = a.vals[k.col_idx];
-            const bv = b.vals[k.col_idx];
+            const av = a.key_vals[ki];
+            const bv = b.key_vals[ki];
             if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
             if (av.len == 0) continue;
-            const an = a.nums[ki];
-            const bn = b.nums[ki];
+            const an = if (k.text) std.math.nan(f64) else simd.sortNumber(av);
+            const bn = if (k.text) std.math.nan(f64) else simd.sortNumber(bv);
             const o: std.math.Order = if (!std.math.isNan(an) and !std.math.isNan(bn))
                 std.math.order(an, bn)
             else
@@ -114,6 +123,81 @@ pub const Row = struct {
     pub fn sort(keys: []const Key, rows: []Row) void {
         std.sort.pdq(Row, rows, keys, before);
     }
+
+    /// The output values of a row whose `ext` holds them (ValuesSource).
+    pub fn values(self: Row, n: usize) []const []const u8 {
+        const p: [*]const []const u8 = @ptrCast(@alignCast(self.ext.?));
+        return p[0..n];
+    }
+};
+
+/// How rows are written: `write` appends a row's output record to `buf`.
+pub const Source = struct {
+    ctx: *const anyopaque,
+    write: *const fn (ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void,
+};
+
+/// A writing thread's buffers, reused from row to row.
+pub const Scratch = struct {
+    gpa: Allocator,
+    splitter: simd.FieldSplitter,
+    unescape: std.heap.ArenaAllocator,
+    vals: std.ArrayListUnmanaged([]const u8) = .empty,
+    out: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    pub fn init(gpa: Allocator) Scratch {
+        return .{ .gpa = gpa, .splitter = simd.FieldSplitter.init(gpa), .unescape = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    pub fn deinit(self: *Scratch) void {
+        self.splitter.deinit();
+        self.unescape.deinit();
+        self.vals.deinit(self.gpa);
+        self.out.deinit(self.gpa);
+    }
+
+    /// `line` split into fields with `""` pairs unescaped, as the workers
+    /// split it; valid until the next call.
+    pub fn split(self: *Scratch, line: []const u8, delimiter: u8) ![][]const u8 {
+        _ = self.unescape.reset(.retain_capacity);
+        const rec = try self.splitter.split(line, delimiter);
+        simd.unescapeSplitFields(self.unescape.allocator(), line, rec);
+        return rec;
+    }
+};
+
+/// Rows whose `ext` holds their `n` output values.
+pub const ValuesSource = struct {
+    n: usize,
+    delimiter: u8,
+
+    pub fn source(self: *const ValuesSource) Source {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
+        const self: *const ValuesSource = @ptrCast(@alignCast(ctx));
+        try csv.appendCsvRecord(buf, s.gpa, row.values(self.n), self.delimiter);
+    }
+};
+
+/// Rows of one table that write their record's columns `output_indices`
+/// (a missing column is empty).
+pub const LineSource = struct {
+    output_indices: []const usize,
+    delimiter: u8,
+
+    pub fn source(self: *const LineSource) Source {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
+        const self: *const LineSource = @ptrCast(@alignCast(ctx));
+        const rec = try s.split(row.line, self.delimiter);
+        try s.out.resize(s.gpa, self.output_indices.len);
+        for (self.output_indices, s.out.items) |c, *v| v.* = if (c < rec.len) rec[c] else "";
+        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+    }
 };
 
 /// Write sorted runs of rows in merged order, as CSV. The merge is cut
@@ -126,8 +210,7 @@ pub fn writeMergedRuns(
     allocator: Allocator,
     runs: []const []const Row,
     keys: []const Key,
-    n_out: usize,
-    delimiter: u8,
+    src: Source,
     threads: usize,
     output_file: std.fs.File,
 ) !void {
@@ -189,8 +272,8 @@ pub fn writeMergedRuns(
         keys: []const Key,
         cuts: []const usize,
         p: usize = 0,
-        n_out: usize,
-        delimiter: u8,
+        src: Source,
+        scratch: Scratch,
         allocator: Allocator,
         buf: std.ArrayList(u8) = .empty,
         err: ?anyerror = null,
@@ -217,15 +300,18 @@ pub fn writeMergedRuns(
                     if (best == k or Row.order(self.keys, self.runs[r][heads[r]], self.runs[best][heads[best]]) == .lt) best = r;
                 }
                 if (best == k) return;
-                try csv.appendCsvRecord(&self.buf, self.allocator, self.runs[best][heads[best]].vals[0..self.n_out], self.delimiter);
+                try self.src.write(self.src.ctx, &self.scratch, self.runs[best][heads[best]], &self.buf);
                 heads[best] += 1;
             }
         }
     };
     const workers = try allocator.alloc(Part, threads);
     defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .n_out = n_out, .delimiter = delimiter, .allocator = allocator };
-    defer for (workers) |*w| w.buf.deinit(allocator);
+    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .src = src, .scratch = Scratch.init(allocator), .allocator = allocator };
+    defer for (workers) |*w| {
+        w.buf.deinit(allocator);
+        w.scratch.deinit();
+    };
     const handles = try allocator.alloc(std.Thread, threads);
     defer allocator.free(handles);
     var first: usize = 0;
@@ -269,9 +355,7 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
             const vals = try aa.alloc([]const u8, 2);
             vals[0] = names[i * names.len / per];
             vals[1] = try std.fmt.allocPrint(aa, "{d}-{d}", .{ r, i });
-            const nums = try aa.alloc(f64, 1);
-            nums[0] = std.math.nan(f64);
-            row.* = .{ .vals = vals, .nums = nums, .seq = i };
+            row.* = .{ .key_vals = vals.ptr, .ext = @ptrCast(vals.ptr), .seq = i };
             row.setFast(&keys);
         }
         run.* = rows;
@@ -283,7 +367,8 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
     defer tmp.cleanup();
     const f = try tmp.dir.createFile("out.csv", .{ .read = true });
     defer f.close();
-    try writeMergedRuns(gpa, &runs, &keys, 2, ',', 4, f);
+    const vs = ValuesSource{ .n = 2, .delimiter = ',' };
+    try writeMergedRuns(gpa, &runs, &keys, vs.source(), 4, f);
     try f.seekTo(0);
     const got = try f.readToEndAlloc(gpa, 64 << 20);
     defer gpa.free(got);

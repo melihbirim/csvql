@@ -127,18 +127,18 @@ const RawKey = struct {
     text: bool,
 };
 
-/// A worker's rows for rowSort: output columns, then the raw columns of keys
-/// not in SELECT (`hidden`), as row_sort.Row values. Values point into the
-/// mapped file, except a value with a `""` pair (unescaped) and key values,
-/// which are copied: copies made in file order sit together, so the sort
-/// reads less memory than it would in the mapped file.
+/// A worker's rows for rowSort. Without LIMIT a row keeps copies of its key
+/// values (copies made in file order sit together, so the sort reads less
+/// memory than it would in the mapped file) and its record in the mapped
+/// file, split again as it is written (row_sort.LineSource). With LIMIT a
+/// kept row owns its key values and output values (ownRow), as the heap
+/// frees the rows it pushes out (row_sort.ValuesSource).
 const RowRun = struct {
     arena: std.heap.ArenaAllocator,
     rows: std.ArrayListUnmanaged(row_sort.Row) = .empty,
     keys: []const row_sort.Key,
     raw_keys: []const RawKey,
     output_indices: []const usize,
-    hidden: []const usize,
     /// ORDER BY ... LIMIT: keep only the best OFFSET + LIMIT rows, as a heap
     /// whose root is the worst row kept. Each kept row is one allocation
     /// (ownRow), freed when a better row pushes it out.
@@ -148,7 +148,7 @@ const RowRun = struct {
     scratch: std.heap.ArenaAllocator,
 
     fn deinit(self: *RowRun, gpa: Allocator) void {
-        if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r);
+        if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys.len, self.output_indices.len);
         self.rows.deinit(gpa);
         self.arena.deinit();
         self.scratch.deinit();
@@ -157,25 +157,23 @@ const RowRun = struct {
     fn add(self: *RowRun, ctx: *SortWorkerContext, line: []const u8, fields: []const []const u8) !void {
         if (self.cap != null) _ = self.scratch.reset(.retain_capacity);
         const a = if (self.cap != null) self.scratch.allocator() else self.arena.allocator();
-        const n_out = self.output_indices.len;
-        const vals = try a.alloc([]const u8, n_out + self.hidden.len);
-        for (self.output_indices, 0..) |c, i| vals[i] = if (c < fields.len) simd.unescapeQuotedField(a, line, fields[c]) else "";
-        for (self.hidden, 0..) |c, i| vals[n_out + i] = if (c < fields.len) simd.unescapeQuotedField(a, line, fields[c]) else "";
-        const nums = try a.alloc(f64, self.keys.len);
-        for (self.keys, self.raw_keys, nums) |k, rk, *n| {
-            if (rk.text) {
-                n.* = std.math.nan(f64);
-            } else {
-                // Recorded for the coordinator (WorkerLate), which fails the
-                // query once the chunks hold, so it runs again as text.
-                _ = text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, rk.col, vals[k.col_idx]);
-                n.* = simd.sortNumber(vals[k.col_idx]);
-            }
+        const key_vals = try a.alloc([]const u8, self.keys.len);
+        for (self.raw_keys, key_vals) |rk, *v| {
+            v.* = if (rk.col < fields.len) simd.unescapeQuotedField(a, line, fields[rk.col]) else "";
+            // Recorded for the coordinator (WorkerLate), which fails the
+            // query once the chunks hold, so it runs again as text.
+            if (!rk.text) _ = text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, rk.col, v.*);
         }
-        var r = row_sort.Row{ .vals = vals, .nums = nums, .seq = self.seq };
+        var r = row_sort.Row{ .key_vals = key_vals.ptr, .line = line, .seq = self.seq };
         self.seq += 1;
-        if (self.cap) |cap| return self.offer(ctx.allocator, r, cap);
-        for (self.keys) |k| vals[k.col_idx] = try a.dupe(u8, vals[k.col_idx]);
+        if (self.cap) |cap| {
+            const out = try a.alloc([]const u8, self.output_indices.len);
+            for (self.output_indices, out) |c, *v| v.* = if (c < fields.len) simd.unescapeQuotedField(a, line, fields[c]) else "";
+            r.ext = @ptrCast(out.ptr);
+            r.line = "";
+            return self.offer(ctx.allocator, r, cap);
+        }
+        for (key_vals) |*v| v.* = try a.dupe(u8, v.*);
         r.setFast(self.keys);
         try self.rows.append(ctx.allocator, r);
     }
@@ -197,7 +195,7 @@ const RowRun = struct {
         // Rows come in input order: one that ties the worst kept is later
         // and loses, as a stable sort would place it.
         if (h.len == cap and !worse(self.keys, h[0], r)) return;
-        const owned = try ownRow(gpa, r);
+        const owned = try ownRow(gpa, r, self.keys.len, self.output_indices.len);
         if (h.len < cap) {
             try self.rows.append(gpa, owned);
             const items = self.rows.items;
@@ -210,7 +208,7 @@ const RowRun = struct {
             }
             return;
         }
-        freeRow(gpa, h[0]);
+        freeRow(gpa, h[0], self.keys.len, self.output_indices.len);
         h[0] = owned;
         var i: usize = 0;
         while (true) {
@@ -224,34 +222,39 @@ const RowRun = struct {
         }
     }
 
-    /// `r` copied into one allocation: its value slices, its numbers, then
-    /// the bytes of its values.
-    fn ownRow(gpa: Allocator, r: row_sort.Row) !row_sort.Row {
+    /// The `nk` key values then the `n_out` output values of `r`.
+    fn rowValues(r: row_sort.Row, nk: usize, n_out: usize, i: usize) []const u8 {
+        return if (i < nk) r.key_vals[i] else r.values(n_out)[i - nk];
+    }
+
+    /// `r` copied into one allocation: its key value slices, its output
+    /// value slices, then the bytes of both.
+    fn ownRow(gpa: Allocator, r: row_sort.Row, nk: usize, n_out: usize) !row_sort.Row {
+        const n = nk + n_out;
         var bytes: usize = 0;
-        for (r.vals) |v| bytes += v.len;
-        const head = r.vals.len * @sizeOf([]const u8) + r.nums.len * @sizeOf(f64);
+        for (0..n) |i| bytes += rowValues(r, nk, n_out, i).len;
+        const head = n * @sizeOf([]const u8);
         const buf = try gpa.alignedAlloc(u8, .@"16", head + bytes);
-        const vals: [][]const u8 = @as([*][]const u8, @ptrCast(buf.ptr))[0..r.vals.len];
-        const nums: []f64 = @as([*]f64, @ptrCast(@alignCast(buf.ptr + r.vals.len * @sizeOf([]const u8))))[0..r.nums.len];
-        @memcpy(nums, r.nums);
+        const vals: [][]const u8 = @as([*][]const u8, @ptrCast(buf.ptr))[0..n];
         var at = head;
-        for (r.vals, vals) |v, *d| {
+        for (vals, 0..) |*d, i| {
+            const v = rowValues(r, nk, n_out, i);
             @memcpy(buf[at..][0..v.len], v);
             d.* = buf[at..][0..v.len];
             at += v.len;
         }
         var out = r;
-        out.vals = vals;
-        out.nums = nums;
+        out.key_vals = vals.ptr;
+        out.ext = @ptrCast(vals.ptr + nk);
         return out;
     }
 
-    fn freeRow(gpa: Allocator, r: row_sort.Row) void {
+    fn freeRow(gpa: Allocator, r: row_sort.Row, nk: usize, n_out: usize) void {
+        const n = nk + n_out;
         var bytes: usize = 0;
-        for (r.vals) |v| bytes += v.len;
-        const head = r.vals.len * @sizeOf([]const u8) + r.nums.len * @sizeOf(f64);
-        const base: [*]align(16) u8 = @ptrCast(@alignCast(@constCast(r.vals.ptr)));
-        gpa.free(base[0 .. head + bytes]);
+        for (0..n) |i| bytes += rowValues(r, nk, n_out, i).len;
+        const base: [*]align(16) u8 = @ptrCast(@alignCast(@constCast(r.key_vals)));
+        gpa.free(base[0 .. n * @sizeOf([]const u8) + bytes]);
     }
 };
 
@@ -1199,21 +1202,10 @@ fn rowSort(
     writer: *csv.RecordWriter,
     output_file: std.fs.File,
 ) !void {
-    const n_out = output_indices.len;
-    var hidden = std.ArrayListUnmanaged(usize){};
-    defer hidden.deinit(allocator);
     const keys = try allocator.alloc(row_sort.Key, raw_keys.len);
     defer allocator.free(keys);
-    for (raw_keys, keys) |rk, *k| {
-        const idx = std.mem.indexOfScalar(usize, output_indices, rk.col) orelse h: {
-            const h = std.mem.indexOfScalar(usize, hidden.items, rk.col) orelse blk: {
-                try hidden.append(allocator, rk.col);
-                break :blk hidden.items.len - 1;
-            };
-            break :h n_out + h;
-        };
-        k.* = .{ .col_idx = idx, .order = rk.order, .nulls_first = rk.nulls_first, .text = rk.text };
-    }
+    for (raw_keys, keys) |rk, *k| k.* = .{ .col_idx = rk.col, .order = rk.order, .nulls_first = rk.nulls_first, .text = rk.text };
+    const cap: ?usize = if (query.limit >= 0) @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit)) else null;
 
     const num_threads = chunks.len;
     var failed = std.atomic.Value(bool).init(false); // set only by the entry sort
@@ -1234,8 +1226,7 @@ fn rowSort(
             .keys = keys,
             .raw_keys = raw_keys,
             .output_indices = output_indices,
-            .hidden = hidden.items,
-            .cap = if (query.limit >= 0) @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit)) else null,
+            .cap = cap,
         };
         contexts[i] = SortWorkerContext{
             .data = data,
@@ -1269,9 +1260,12 @@ fn rowSort(
     defer allocator.free(lists);
     for (runs, lists) |r, *l| l.* = r.rows.items;
 
+    const line_src = row_sort.LineSource{ .output_indices = output_indices, .delimiter = opts.delimiter };
+    const values_src = row_sort.ValuesSource{ .n = output_indices.len, .delimiter = opts.delimiter };
+    const src = if (cap == null) line_src.source() else values_src.source();
     try writer.flush(); // the header goes out before any row
     if (query.limit < 0 and query.offset == 0)
-        return row_sort.writeMergedRuns(allocator, lists, keys, n_out, opts.delimiter, num_threads, output_file);
+        return row_sort.writeMergedRuns(allocator, lists, keys, src, num_threads, output_file);
 
     // The OFFSET/LIMIT window: merge heads, earlier run first on ties.
     const start: usize = @intCast(query.offset);
@@ -1281,6 +1275,8 @@ fn rowSort(
     @memset(heads, 0);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
+    var scratch = row_sort.Scratch.init(allocator);
+    defer scratch.deinit();
     var n: usize = 0;
     while (n < end) : (n += 1) {
         var best: usize = num_threads;
@@ -1290,7 +1286,7 @@ fn rowSort(
         }
         if (best == num_threads) break;
         if (n >= start) {
-            try csv.appendCsvRecord(&buf, allocator, lists[best][heads[best]].vals[0..n_out], opts.delimiter);
+            try src.write(src.ctx, &scratch, lists[best][heads[best]], &buf);
             if (buf.items.len >= 1 << 20) {
                 try output_file.writeAll(buf.items);
                 buf.clearRetainingCapacity();

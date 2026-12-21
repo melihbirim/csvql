@@ -1861,16 +1861,27 @@ const JoinCtx = struct {
     /// ORDER BY or DISTINCT: rows are kept here, not written, and sorted,
     /// deduplicated and cut to OFFSET/LIMIT once the join is done.
     collect: ?*JoinCollect = null,
+    /// The base row's record in the mapped file (parallel probe), and the
+    /// right row each step put in the merged row (null: a LEFT JOIN step
+    /// with no match), for rows kept by their record (JoinCollect.lines).
+    base_line: []const u8 = "",
+    right_sel: []?*const [][]const u8 = &.{},
 };
 
-/// The rows of a JOIN with ORDER BY or DISTINCT: each the output columns,
-/// then the merged-row values of ORDER BY keys not in SELECT (`hidden`).
+/// The rows of a JOIN with ORDER BY or DISTINCT: each a copy of its ORDER BY
+/// key values, and either its output values (`ext`, row_sort.ValuesSource)
+/// or, with `lines`, its base record in the mapped file and the right rows
+/// it joined (JoinLineSource), which keeps a row to a few words.
 const JoinCollect = struct {
     arena: Allocator,
     gpa: Allocator,
+    /// Merged-row values of ORDER BY keys not in SELECT, for JoinTopRows.
     hidden: []const usize,
-    /// ORDER BY keys: each kept row carries their values parsed once.
+    /// ORDER BY keys, and the merged-row index of each.
     keys: []const ResolvedOrderKey = &.{},
+    key_midx: []const usize = &.{},
+    /// Keep rows by record (parallel probe), not by output values.
+    lines: bool = false,
     rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
     /// ORDER BY with LIMIT and no DISTINCT: only the first OFFSET + LIMIT
     /// rows in sort order are kept, not every joined row.
@@ -2037,18 +2048,20 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 for (c.hidden, 0..) |midx, hi| t.view[n_out + hi] = merged[midx];
                 return t.offer(c.gpa);
             }
-            const row = try c.arena.alloc([]const u8, n_out + c.hidden.len);
-            for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.keep(midx, merged[midx]);
             // Key values are copied: the sort reads them, and copies made in
             // join order sit together, where the mapped file's are spread over
             // all of it.
-            for (c.keys) |k| if (k.col_idx < n_out) {
-                row[k.col_idx] = try c.arena.dupe(u8, row[k.col_idx]);
-            };
-            for (c.hidden, 0..) |midx, hi| row[n_out + hi] = try c.arena.dupe(u8, merged[midx]);
-            const nums = try c.arena.alloc(f64, c.keys.len);
-            for (c.keys, nums) |k, *n| n.* = if (k.text) std.math.nan(f64) else simd.sortNumber(row[k.col_idx]);
-            var sr = JoinSortRow{ .vals = row, .nums = nums, .seq = c.rows.items.len };
+            const key_vals = try c.arena.alloc([]const u8, c.keys.len);
+            for (c.key_midx, key_vals) |midx, *v| v.* = try c.arena.dupe(u8, merged[midx]);
+            var sr = JoinSortRow{ .key_vals = key_vals.ptr, .seq = c.rows.items.len };
+            if (c.lines) {
+                sr.line = ctx.base_line;
+                sr.ext = if (ctx.n_steps > 1) @ptrCast((try c.arena.dupe(?*const [][]const u8, ctx.right_sel)).ptr) else if (ctx.right_sel[0]) |r| @ptrCast(r) else null;
+            } else {
+                const row = try c.arena.alloc([]const u8, n_out);
+                for (ctx.output_indices, row) |midx, *v| v.* = try c.keep(midx, merged[midx]);
+                sr.ext = @ptrCast(row.ptr);
+            }
             sr.setFast(c.keys);
             try c.rows.append(c.gpa, sr);
             return;
@@ -2075,14 +2088,50 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
         if (!ctx.left_outer[step_idx]) return; // INNER: no match → discard
         // LEFT: keep the row, right columns empty (csvql's NULL).
         for (0..rw) |ci| merged[filled_w + ci] = "";
+        if (ctx.right_sel.len > 0) ctx.right_sel[step_idx] = null;
         return expandAndEmit(merged, filled_w + rw, step_idx + 1, ctx);
     };
-    for (matches.items) |rrow| {
+    for (matches.items) |*rrow_ptr| {
+        const rrow = rrow_ptr.*;
+        if (ctx.right_sel.len > 0) ctx.right_sel[step_idx] = rrow_ptr;
         // Fill right fields in-place; the next recursion level handles the next step.
         for (0..rw) |ci| merged[filled_w + ci] = if (ci < rrow.len) rrow[ci] else "";
         try expandAndEmit(merged, filled_w + rw, step_idx + 1, ctx);
     }
 }
+
+/// Writes a JOIN row kept by record (JoinCollect.lines): the base record
+/// split again, each step's right row (empty for a LEFT JOIN miss), then
+/// the output columns of that merged row.
+const JoinLineSource = struct {
+    base_w: usize,
+    total_w: usize,
+    right_ws: []const usize,
+    output_indices: []const usize,
+    delimiter: u8,
+
+    fn source(self: *const JoinLineSource) row_sort.Source {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *const anyopaque, s: *row_sort.Scratch, row: JoinSortRow, buf: *std.ArrayList(u8)) anyerror!void {
+        const self: *const JoinLineSource = @ptrCast(@alignCast(ctx));
+        const rec = try s.split(row.line, self.delimiter);
+        try s.vals.resize(s.gpa, self.total_w);
+        const merged = s.vals.items;
+        for (0..self.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
+        const one: [1]?*const [][]const u8 = .{@ptrCast(@alignCast(row.ext))};
+        const sel: []const ?*const [][]const u8 = if (self.right_ws.len == 1) &one else @as([*]const ?*const [][]const u8, @ptrCast(@alignCast(row.ext.?)))[0..self.right_ws.len];
+        var at = self.base_w;
+        for (self.right_ws, sel) |rw, r| {
+            for (0..rw) |ci| merged[at + ci] = if (r) |rr| (if (ci < rr.len) rr.*[ci] else "") else "";
+            at += rw;
+        }
+        try s.out.resize(s.gpa, self.output_indices.len);
+        for (self.output_indices, s.out.items) |midx, *v| v.* = merged[midx];
+        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+    }
+};
 
 /// Per-thread context for a parallel JOIN probe. All the join-shape fields are
 /// shared read-only (the right hash maps are only read during probing, which is
@@ -2115,8 +2164,8 @@ const JoinWorkerCtx = struct {
     /// the merged-row values at `hidden`) in `rows`, sorted by `sort_keys`,
     /// for the main thread to merge. Nothing is written to `file`.
     sort_keys: ?[]const ResolvedOrderKey = null,
+    key_midx: []const usize = &.{},
     late: []const JoinLateKey = &.{},
-    hidden: []const usize = &.{},
     rows_arena: ?std.heap.ArenaAllocator = null,
     rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
 
@@ -2174,8 +2223,15 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     var collect: JoinCollect = undefined;
     if (w.sort_keys != null) {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
-        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
+        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
         ctx.collect = &collect;
+        ctx.right_sel = try wa.alloc(?*const [][]const u8, w.n_steps);
+        // One allocation for about the chunk's rows, sized from the lines in
+        // its first MB, so the list is not copied as it grows.
+        const chunk = w.data[w.chunk_start..w.chunk_end];
+        const probe = chunk[0..@min(chunk.len, 1 << 20)];
+        const lines = std.mem.count(u8, probe, "\n") + 1;
+        collect.rows.ensureTotalCapacity(w.parent_allocator, chunk.len / @max(1, probe.len / lines) * 9 / 8 + 64) catch {};
     }
 
     var splitter = simd.FieldSplitter.init(w.parent_allocator);
@@ -2199,6 +2255,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         _ = unescape_arena.reset(.retain_capacity);
         simd.unescapeSplitFields(unescape_arena.allocator(), line, rec);
         for (0..w.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
+        ctx.base_line = line;
         try expandAndEmit(merged, w.base_w, 0, &ctx);
     }
     // This loop reads past chunk_end to finish its last record.
@@ -2693,6 +2750,7 @@ fn executeJoinImpl(
     // ORDER BY keys over the collected rows, and the merged-row values the
     // keys need that SELECT leaves out.
     var join_keys = std.ArrayListUnmanaged(ResolvedOrderKey){};
+    var key_midx = std.ArrayListUnmanaged(usize){};
     var hidden = std.ArrayListUnmanaged(usize){};
     var join_late = std.ArrayListUnmanaged(JoinLateKey){};
     var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{}, .text_opts = opts, .base_w = base_w };
@@ -2747,10 +2805,12 @@ fn executeJoinImpl(
                     break is_text;
                 } else false;
                 try join_keys.append(aa, .{ .col_idx = col_idx, .order = k.order, .nulls_first = k.nulls_first, .text = text });
+                try key_midx.append(aa, midx);
             }
         }
         collect.hidden = hidden.items;
         collect.keys = join_keys.items;
+        collect.key_midx = key_midx.items;
         collect.late = join_late.items;
     }
 
@@ -2803,8 +2863,8 @@ fn executeJoinImpl(
                     .parent_allocator = allocator,
                     .produced = &join_rows_produced,
                     .sort_keys = if (parallel_sort) join_keys.items else null,
+                    .key_midx = key_midx.items,
                     .late = join_late.items,
-                    .hidden = hidden.items,
                 };
             }
             for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
@@ -2835,7 +2895,8 @@ fn executeJoinImpl(
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
-                try writeMergedJoinRuns(allocator, runs, join_keys.items, output_indices.items.len, opts.delimiter, nthreads, output_file);
+                const src = JoinLineSource{ .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
+                try writeMergedJoinRuns(allocator, runs, join_keys.items, src.source(), nthreads, output_file);
                 try writer.finish();
                 try writer.flush();
                 return;
@@ -2911,7 +2972,7 @@ fn executeJoinImpl(
 
     if (buffered) {
         if (top) |*t| {
-            for (t.sorted()) |e| try collect.rows.append(allocator, .{ .vals = e.row, .nums = &.{}, .seq = e.seq });
+            for (t.sorted()) |e| try collect.rows.append(allocator, .{ .key_vals = e.row.ptr, .ext = @ptrCast(e.row.ptr), .seq = e.seq });
         }
         const rows = collect.rows.items;
         if (top == null and join_keys.items.len > 0) JoinSortRow.sort(join_keys.items, rows);
@@ -2923,7 +2984,7 @@ fn executeJoinImpl(
         var skipped: i64 = 0;
         var written: i64 = 0;
         for (rows) |r| {
-            const row = r.vals;
+            const row = r.values(n_out);
             if (query.limit >= 0 and written >= query.limit) break;
             if (query.distinct) {
                 // Distinct on the output columns; length-prefixed so no
