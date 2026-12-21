@@ -231,12 +231,19 @@ pub const TopKHeap = struct {
     /// For DESC (we want largest K): a is better if a > b
     /// The heap root is the WORST element (largest for ASC, smallest for DESC).
     fn isBetter(self: *const TopKHeap, a: SortKey, b: SortKey) bool {
-        return keyOrder(a, b) == (if (self.descending) std.math.Order.gt else .lt);
+        return self.isWorse(b, a);
     }
 
     /// Is `a` "worse" than `b`? (Used for heap property: parent is worst)
+    /// Equal keys: the later row is worse, so rows tied at the cutoff are
+    /// kept in input order, as the stable sort keeps them. Every caller's
+    /// lines lie in input order in one buffer (the mapped file or the sort
+    /// arena), so the line's address gives that order.
     fn isWorse(self: *const TopKHeap, a: SortKey, b: SortKey) bool {
-        return keyOrder(a, b) == (if (self.descending) std.math.Order.lt else .gt);
+        return switch (keyOrder(a, b)) {
+            .eq => @intFromPtr(a.line.ptr) > @intFromPtr(b.line.ptr),
+            else => |o| o == (if (self.descending) std.math.Order.lt else .gt),
+        };
     }
 
     fn buildHeap(self: *TopKHeap) void {
@@ -277,7 +284,10 @@ pub const TopKHeap = struct {
         const Ctx = struct {
             desc: bool,
             pub fn lessThan(ctx: @This(), a: SortKey, b: SortKey) bool {
-                return keyOrder(a, b) == (if (ctx.desc) std.math.Order.gt else .lt);
+                return switch (keyOrder(a, b)) {
+                    .eq => @intFromPtr(a.line.ptr) < @intFromPtr(b.line.ptr),
+                    else => |o| o == (if (ctx.desc) std.math.Order.gt else .lt),
+                };
             }
         };
         std.mem.sort(SortKey, items, Ctx{ .desc = self.descending }, Ctx.lessThan);
