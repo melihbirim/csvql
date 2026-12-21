@@ -300,6 +300,29 @@ pub inline fn hasDoubledQuote(s: []const u8) bool {
 /// integer below 2^53 and the divisor is a power of ten up to 10^15, both
 /// exact in f64, so one IEEE division rounds correctly, as std does
 /// (Clinger's fast path). Anything else goes to std.fmt.parseFloat.
+/// The values parseFloatFast's plain-decimal path does not take. As DuckDB
+/// reads a number: spaces around it are ignored and `0b101` is binary (5).
+/// Everything else (hex, exponents, nan) is std.fmt.parseFloat's.
+fn parseSlow(s: []const u8) std.fmt.ParseFloatError!f64 {
+    const t = std.mem.trim(u8, s, " ");
+    if (t.len > 2 and t[0] == '0' and (t[1] == 'b' or t[1] == 'B')) {
+        var v: f64 = 0;
+        for (t[2..]) |c| {
+            if (c != '0' and c != '1') return error.InvalidCharacter;
+            v = v * 2 + @as(f64, @floatFromInt(c - '0'));
+        }
+        return v;
+    }
+    return std.fmt.parseFloat(f64, t);
+}
+
+/// A sort key's number. NaN marks a key that is not a number (empty or
+/// text), so a `nan` value is +inf here: DuckDB sorts NaN after every number.
+pub fn sortNumber(s: []const u8) f64 {
+    const v = parseFloatFast(s) catch return std.math.nan(f64);
+    return if (std.math.isNan(v)) std.math.inf(f64) else v;
+}
+
 pub fn parseFloatFast(s: []const u8) std.fmt.ParseFloatError!f64 {
     const pow10 = [_]f64{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15 };
     var i: usize = 0;
@@ -311,20 +334,20 @@ pub fn parseFloatFast(s: []const u8) std.fmt.ParseFloatError!f64 {
     var int_digits: usize = 0;
     while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
         int_digits += 1;
-        if (int_digits > 15) return std.fmt.parseFloat(f64, s); // before the u64 can overflow
+        if (int_digits > 15) return parseSlow(s); // before the u64 can overflow
         mantissa = mantissa * 10 + (s[i] - '0');
     }
     if (i < s.len and s[i] == '.') {
         i += 1;
         while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
             frac_digits += 1;
-            if (int_digits + frac_digits > 15) return std.fmt.parseFloat(f64, s);
+            if (int_digits + frac_digits > 15) return parseSlow(s);
             mantissa = mantissa * 10 + (s[i] - '0');
         }
-        if (frac_digits == 0) return std.fmt.parseFloat(f64, s);
+        if (frac_digits == 0) return parseSlow(s);
     }
     digits = int_digits + frac_digits;
-    if (i != s.len or int_digits == 0 or digits > 15) return std.fmt.parseFloat(f64, s);
+    if (i != s.len or int_digits == 0 or digits > 15) return parseSlow(s);
     const v = @as(f64, @floatFromInt(mantissa)) / pow10[frac_digits];
     return if (neg) -v else v;
 }
@@ -334,11 +357,31 @@ test "hasDoubledQuote agrees with indexOf" {
     for (cases) |c| try std.testing.expectEqual(std.mem.indexOf(u8, c, "\"\"") != null, hasDoubledQuote(c));
 }
 
+test "parseFloatFast reads numbers as DuckDB does: spaces around, 0b binary" {
+    const cases = [_]struct { s: []const u8, v: ?f64 }{
+        .{ .s = " 1", .v = 1 },                                   .{ .s = "1 ", .v = 1 },       .{ .s = " -7.5 ", .v = -7.5 },
+        .{ .s = "0b101", .v = 5 },                                .{ .s = "0B11", .v = 3 },     .{ .s = " 0b1 ", .v = 1 },
+        .{ .s = "0b", .v = null },                                .{ .s = "0b102", .v = null }, .{ .s = "\t1", .v = null },
+        .{ .s = "0b" ++ "1" ** 64, .v = 18446744073709551615.0 },
+    };
+    for (cases) |c| {
+        if (c.v) |v| try std.testing.expectEqual(v, try parseFloatFast(c.s)) else try std.testing.expectError(error.InvalidCharacter, parseFloatFast(c.s));
+    }
+}
+
+test "sortNumber: NaN values sort after every number, a non-number is NaN" {
+    try std.testing.expectEqual(std.math.inf(f64), sortNumber("nan"));
+    try std.testing.expectEqual(std.math.inf(f64), sortNumber("-NaN"));
+    try std.testing.expectEqual(@as(f64, 5), sortNumber("0b101"));
+    try std.testing.expect(std.math.isNan(sortNumber("")));
+    try std.testing.expect(std.math.isNan(sortNumber("zeta")));
+}
+
 test "parseFloatFast matches std.fmt.parseFloat bit for bit" {
     const fixed = [_][]const u8{
         "0",        "-0",              "0.0",              "-0.0",              "1",                "-1",                             "1234.56", "9999.99", "0.1",
         "0.3",      "123456789012345", "1234567890123456", "0.000000000000001", "99999999999999.9", "1.",                             ".5",      "-.5",     "+1",
-        "1e5",      "1E-3",            "nan",              "inf",               "-inf",             "",                               "-",       " 1",      "1 ",
+        "1e5",      "1E-3",            "nan",              "inf",               "-inf",             "",                               "-",       "-0x10",   "1e400",
         "00012.50", "1.2.3",           "12a",              "0x10",              "9007199254740993", "123456789012345678901234567890", "-9.995",  "2.675",   "1_000",
         "١",
     };

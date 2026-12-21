@@ -1393,12 +1393,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                                     continue;
                                 };
                                 const matches = switch (comp.operator) {
-                                    .equal => val == threshold,
-                                    .not_equal => val != threshold,
-                                    .greater => val > threshold,
-                                    .greater_equal => val >= threshold,
-                                    .less => val < threshold,
-                                    .less_equal => val <= threshold,
+                                    .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                     .like => parser.matchLike(field_value, comp.value),
                                     .ilike => parser.matchILike(field_value, comp.value),
                                     .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
@@ -1447,7 +1442,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                     const value: ?f64 = if (simd.hasDoubledQuote(raw))
                         null
                     else
-                        simd.parseFloatFast(raw) catch null;
+                        simd.sortNumber(raw);
                     if (value == null or std.math.isNan(value.?)) {
                         ctx.compact_failed.store(true, .monotonic);
                         return;
@@ -1486,7 +1481,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             // ctx.result and must outlive this iteration (issue #107).
             const raw_sort_key = if (order_col < field_count) fields[order_col] else "";
             const sort_key = simd.unescapeQuotedField(ctx.key_allocator.?, line, raw_sort_key);
-            const numeric_key = if (ctx.order_text) std.math.nan(f64) else simd.parseFloatFast(sort_key) catch std.math.nan(f64);
+            const numeric_key = if (ctx.order_text) std.math.nan(f64) else simd.sortNumber(sort_key);
             if (ctx.topk) |*heap| {
                 // Same comparator the global heap_topk strategy uses, so
                 // pushing the limit down selects the same rows it would.
@@ -1553,12 +1548,7 @@ fn processFields(
                             return;
                         };
                         const matches = switch (comp.operator) {
-                            .equal => val == threshold,
-                            .not_equal => val != threshold,
-                            .greater => val > threshold,
-                            .greater_equal => val >= threshold,
-                            .less => val < threshold,
-                            .less_equal => val <= threshold,
+                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(field_value, comp.value),
                             .ilike => parser.matchILike(field_value, comp.value),
                             .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),

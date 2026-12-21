@@ -923,7 +923,7 @@ test "TopKHeap.rejectsDecimal only drops values insert would drop" {
             var rejected: usize = 0;
             for (&bufs) |*b| {
                 const raw = genRaw(rnd, b);
-                const key = makeSortKey(simd.parseFloatFast(raw) catch std.math.nan(f64), raw, raw, 0);
+                const key = makeSortKey(simd.sortNumber(raw), raw, raw, 0);
                 if (heap.rejectsDecimal(raw)) {
                     rejected += 1;
                     try std.testing.expect(!heap.isBetter(key, heap.items[0]));

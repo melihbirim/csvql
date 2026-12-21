@@ -15,8 +15,10 @@ columns DuckDB's sniffer types as text (a zero-padded value, an `n/a`) though
 most values parse as numbers: csvql sorted them as numbers. And empty values
 in ORDER BY, which DuckDB reads as NULL and sorts last (csvql sorted them
 first), and text top-N, which csvql ordered by the first 8 bytes only. And
-JOIN, which ignored ORDER BY and DISTINCT. And ORDER BY over stdin, which
-csvql ignored: it wrote the rows in input order.
+JOIN, which ignored ORDER BY and DISTINCT. And numbers written `0b101`
+(binary, which csvql did not read) and `nan`, which DuckDB orders after
+every number (csvql dropped it from MAX and comparisons). And ORDER BY over
+stdin, which csvql ignored: it wrote the rows in input order.
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
@@ -58,6 +60,12 @@ QUERIES = [
     ("SELECT k, COUNT(*), SUM(y) FROM '{f}' GROUP BY k", False),
     ("SELECT k, COUNT(*), MIN(s), MAX(x) FROM '{f}' WHERE x > 0 GROUP BY k", False),
     ("SELECT COUNT(*), SUM(y) FROM '{f}' WHERE x > 500", False),
+    # Binary and hex integers, NaN decimals.
+    ("SELECT SUM(b), MIN(b), MAX(b), MAX(f), MIN(f) FROM '{f}'", False),
+    ("SELECT COUNT(*), SUM(b) FROM '{f}' WHERE f > 50 AND b < 100", False),
+    ("SELECT k, MAX(f), MIN(f), MAX(b) FROM '{f}' GROUP BY k", False),
+    ("SELECT id, f FROM '{f}' ORDER BY f DESC, id LIMIT 10", True),
+    ("SELECT id FROM '{f}' ORDER BY b, id LIMIT 10", True),
     ("SELECT COUNT(*), SUM(y) FROM '{f}' WHERE k = 'say \"hi\"'", False),
     ("SELECT id, s FROM '{f}' WHERE x > 990", False),
     ("SELECT id, s, k FROM '{f}' WHERE k = 'multi\nline' AND y > 45", False),
@@ -169,7 +177,7 @@ def field(s, r):
 
 def write_file(path, rows, r):
     with open(path, "w", newline="") as f:
-        f.write("id,s,k,x,y,z,m,n\n")
+        f.write("id,s,k,x,y,z,m,n,b,f\n")
         for i in range(1, rows + 1):
             # Blank lines, which a file with several columns skips: one
             # right after the header, runs of them, and some at the end.
@@ -188,7 +196,14 @@ def write_file(path, rows, r):
             # A number column with empty values, bare and quoted: NULL to DuckDB.
             pick = r.random()
             n = "" if i == 2 or pick < 0.04 else '""' if pick < 0.05 else str(r.randint(-500, 500))
-            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50)), z, m, n]
+            # Integers written in binary and hex now and then, and decimals
+            # with NaN in three spellings.
+            bv = r.randint(0, 300)
+            pick = r.random()
+            b = bin(bv) if pick < 0.05 else hex(bv) if pick < 0.08 else str(bv)
+            pick = r.random()
+            fv = r.choice(["nan", "NaN", "-nan"]) if i == 3 or pick < 0.02 else f"{r.uniform(-100, 100):.2f}"
+            row = [fid, s_out, field(r.choice(KEYS), r), f"{r.uniform(-1000, 1000):.3f}", str(r.randint(-50, 50)), z, m, n, b, fv]
             f.write(",".join(row) + "\n")
         f.write("\n\n")
 
@@ -212,6 +227,12 @@ def norm(v):
     # never writes the text NULL, so the two can be folded together.
     if v == "NULL":
         return ""
+    # DuckDB prints a binary or hex integer in decimal; csvql passes it through.
+    if v[:2] in ("0b", "0x"):
+        return str(int(v, 0))
+    # NaN in any spelling: csvql passes it through, DuckDB prints nan or -nan.
+    if v.lower() in ("nan", "-nan"):
+        return "nan"
     try:
         fv = float(v)
     except ValueError:

@@ -64,15 +64,17 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   with quoted delimiters, `""` escapes, quoted newlines, empty fields, needlessly
   quoted values, literal quotes inside unquoted fields (`ab""c`), blank lines and
   columns DuckDB types as text though most values parse as numbers (zero-padded,
-  `n/a`), sized for each execution path (under 5 MB, 5 to 10 MB, over 10 MB), and
-  compares 41 queries (scalar and `GROUP BY` aggregates, text `MIN`/`MAX`,
+  `n/a`), integers written in binary and hex (`0b101`, `0x1f`) and decimals with
+  `nan`, sized for each execution path (under 5 MB, 5 to 10 MB, over 10 MB), and
+  compares 46 queries (scalar and `GROUP BY` aggregates, text `MIN`/`MAX`,
   `DISTINCT`, filters on quoted values, projections, full and top-N sorts, sorts of
   those text columns, `NULL` ordering with and without `NULLS FIRST`, text top-N
-  past an 8-byte shared prefix, `JOIN` with `ORDER BY`, `DISTINCT`, `OFFSET` and `LIMIT`). Three one-column files with blank lines get 8
+  past an 8-byte shared prefix, `JOIN` with `ORDER BY`, `DISTINCT`, `OFFSET` and `LIMIT`, aggregates, filters
+  and sorts over the binary and NaN columns). Three one-column files with blank lines get 8
   more, since a blank line is a row there. All at `--threads 1`, `3` and the
   default against DuckDB, and every ordered query once more reading the file from
-  stdin: 501 comparisons per seed. Run against the builds before
-  #334, #338, #339, #342, #343, #344, #345, #346 and the stdin `ORDER BY` fix it fails on
+  stdin: 552 comparisons per seed. Run against the builds before
+  #334, #338, #339, #342, #343, #344, #345, #346, #349 and the stdin `ORDER BY` fix it fails on
   each of those bugs.
   `python3 bench/verify_messy.py --seed N --keep DIR` keeps the files to reproduce.
 
