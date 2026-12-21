@@ -206,6 +206,12 @@ jobs:
     - name: Run messy-quoting differential
       run: python3 bench/verify_messy.py --seed 1
 
+    # Text after DuckDB's 20,480-row type sample (a late `n/a`, a zero-padded
+    # number) makes the column text; csvql sorted and aggregated it as a
+    # number. Sequential, mmap, parallel, stdin and JOIN. About 30s.
+    - name: Run late-text differential
+      run: python3 bench/verify_late_text.py --seed 1
+
   # The N-API addon — built AND executed on every platform we publish for.
   #
   # This job exists because of #149: the npm package shipped a binding that

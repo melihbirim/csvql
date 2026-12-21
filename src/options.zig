@@ -23,6 +23,36 @@ pub const TableMode = enum {
 };
 
 /// Runtime options parsed from CLI flags.
+/// A column DuckDB's 20,480-row sample types as a number but that holds text
+/// further on: with every row read (sample_size=-1) DuckDB types it text,
+/// and ORDER BY and MIN/MAX compare strings. `scope` names the file: 0 the
+/// FROM file, i + 1 the i-th JOIN's right file, `materialized_scope` a
+/// JOIN's rows staged for an aggregate.
+pub const TextCol = struct { scope: u16, col: usize };
+pub const materialized_scope: u16 = std.math.maxInt(u16);
+
+/// Where a query's paths report such columns as they find them, from any
+/// thread. engine.execute then runs the query again with them typed text.
+pub const LateText = struct {
+    mutex: std.Thread.Mutex = .{},
+    buf: [64]TextCol = undefined,
+    len: usize = 0,
+
+    pub fn report(self: *LateText, scope: u16, col: usize) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.buf[0..self.len]) |c| if (c.scope == scope and c.col == col) return;
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = .{ .scope = scope, .col = col };
+            self.len += 1;
+        }
+    }
+
+    pub fn cols(self: *const LateText) []const TextCol {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const Options = struct {
     /// Suppress the header row in output.
     no_header: bool = false,
@@ -61,6 +91,13 @@ pub const Options = struct {
     /// ponytail: caps joins only; a huge single-file GROUP BY or ORDER BY can
     /// still use a lot of memory. Add a byte budget if that shows up.
     max_join_rows: u64 = 0,
+    /// Columns typed text whatever their sample says: found holding text past
+    /// it on an earlier run of this query (LateText).
+    forced_text: []const TextCol = &.{},
+    /// Where the query reports such a column; engine.execute sets it.
+    late_text: ?*LateText = null,
+    /// The scope (TextCol) of the file the query's own paths read.
+    text_scope: u16 = 0,
 };
 
 /// Resolve the configured worker count.

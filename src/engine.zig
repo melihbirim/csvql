@@ -160,6 +160,9 @@ const OrderKeySrc = struct {
     /// The key is a text column (text_columns.sample): compare strings, as
     /// DuckDB does, instead of numbers where both values parse as one.
     text: bool = false,
+    /// The source column of a key typed as a number: each value is checked
+    /// for text past the sampled rows (text_columns.lateText).
+    check_col: ?usize = null,
 
     fn value(self: OrderKeySrc, output_row: []const []const u8, record: []const []const u8) []const u8 {
         if (self.out_idx) |oi| return output_row[oi];
@@ -744,36 +747,82 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
         // regress exactly the large-pipe case that path exists for.
         // (Materializing the whole input here still isn't the end state —
         // see #176 for genuinely streaming aggregation with no spool at all.)
-        if (hasAggregates(query) or query.group_by.len > 0) {
+        if (hasAggregates(query) or query.group_by.len > 0 or query.order_by != null) {
+            // ORDER BY needs every row before the first write, and
+            // executeFromStdin streams; aggregates need the dispatch every
+            // file query uses (#175). Spool once: a run that finds a late
+            // text column reads the spool again.
             const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
             defer spool.close();
             try spoolStdinTo(spool);
-            if (query.group_by.len == 0 and hasAggregates(query)) {
-                if (hasRegularColumns(query)) return error.MixedAggregateAndNonAggregateSelect;
-                try executeScalarAgg(allocator, query, output_file, opts, spool);
-            } else {
-                try executeGroupBy(allocator, query, output_file, opts, spool);
-            }
-            return;
-        }
-        // ORDER BY needs every row before the first write, and
-        // executeFromStdin streams: it wrote rows in input order. Spool
-        // and sort on the sequential engine, as a file would.
-        if (query.order_by != null) {
-            const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
-            defer spool.close();
-            try spoolStdinTo(spool);
-            if (hasScalarSelectFunctions(query))
-                try executeSequential(allocator, query, spool, output_file, opts)
-            else
-                try executeOnFile(allocator, query, spool, output_file, opts);
-            return;
+            return executeRetryingLateText(allocator, query, output_file, opts, spool);
         }
         try executeFromStdin(allocator, query, output_file, opts);
         return;
     }
 
-    try executeFileBased(allocator, query, output_file, opts);
+    try executeRetryingLateText(allocator, query, output_file, opts, null);
+}
+
+/// Run the query; when a path finds text in a column the first 20,480 rows
+/// typed as a number (text_columns.lateText), run it again with that column
+/// typed text, as DuckDB types it when it reads every row. A path stops with
+/// error.LateTextColumn before it writes a row, so the output starts over
+/// clean. Every run types at least one more column, so this ends.
+fn executeRetryingLateText(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, spool: ?std.fs.File) !void {
+    var late = options_mod.LateText{};
+    var forced = std.ArrayListUnmanaged(options_mod.TextCol){};
+    defer forced.deinit(allocator);
+    var o = opts;
+    o.late_text = &late;
+    while (true) {
+        o.forced_text = forced.items;
+        late.len = 0;
+        if (spool) |s| try s.seekTo(0);
+        const run = if (spool) |s| executeSpooled(allocator, query, output_file, o, s) else executeFileBased(allocator, query, output_file, o);
+        run catch |err| {
+            if (err != error.LateTextColumn) return err;
+            const before = forced.items.len;
+            for (late.cols()) |c| {
+                for (forced.items) |f| {
+                    if (f.scope == c.scope and f.col == c.col) break;
+                } else try forced.append(allocator, c);
+            }
+            if (forced.items.len == before) return err;
+            continue;
+        };
+        return;
+    }
+}
+
+/// A stdin query that needs every row first (aggregates, GROUP BY, ORDER
+/// BY), over stdin spooled to a memory-backed file.
+fn distinctAsGroupBy(query: parser.Query) bool {
+    return query.distinct and !query.all_columns and !hasScalarSelectFunctions(query);
+}
+
+/// DISTINCT without GROUP BY and without scalar functions is GROUP BY every
+/// select column: the hash-based GROUP BY engine dedups in O(n).
+fn executeDistinctAsGroupBy(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, preopened: ?std.fs.File) !void {
+    var synth_gb = try allocator.alloc([]u8, query.columns.len);
+    defer allocator.free(synth_gb);
+    for (query.columns, 0..) |col, i| synth_gb[i] = @constCast(splitAlias(col).expr);
+    var dq = query;
+    dq.distinct = false;
+    dq.group_by = synth_gb;
+    return executeGroupBy(allocator, dq, output_file, opts, preopened);
+}
+
+fn executeSpooled(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, spool: std.fs.File) !void {
+    if (query.group_by.len == 0 and hasAggregates(query)) {
+        if (hasRegularColumns(query)) return error.MixedAggregateAndNonAggregateSelect;
+        return executeScalarAgg(allocator, query, output_file, opts, spool);
+    }
+    if (hasAggregates(query) or query.group_by.len > 0) return executeGroupBy(allocator, query, output_file, opts, spool);
+    // Same routing as executeFileBased, so stdin answers as a file does.
+    if (distinctAsGroupBy(query)) return executeDistinctAsGroupBy(allocator, query, output_file, opts, spool);
+    if (hasScalarSelectFunctions(query)) return executeSequential(allocator, query, spool, output_file, opts);
+    return executeOnFile(allocator, query, spool, output_file, opts);
 }
 
 /// Copy all of stdin into `dest` (a memory-backed scratch file), unbuffered
@@ -824,19 +873,7 @@ fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.
     // DISTINCT without GROUP BY and without scalar functions: equivalent to
     // GROUP BY all select columns. Route through the fast parallel GROUP BY engine
     // for O(n) hash-based dedup instead of the O(n log n) sort-based fallback.
-    if (query.distinct and !query.all_columns and !hasScalarSelectFunctions(query)) {
-        var synth_gb = try allocator.alloc([]u8, query.columns.len);
-        defer allocator.free(synth_gb);
-        for (query.columns, 0..) |col, i| {
-            const sa = splitAlias(col);
-            synth_gb[i] = @constCast(sa.expr);
-        }
-        var dq = query;
-        dq.distinct = false;
-        dq.group_by = synth_gb;
-        try executeGroupBy(allocator, dq, output_file, opts, null);
-        return;
-    }
+    if (distinctAsGroupBy(query)) return executeDistinctAsGroupBy(allocator, query, output_file, opts, null);
 
     // Scalar SELECT functions (UPPER, LOWER, TRIM, etc.) need per-row eval.
     // For large files on multi-core machines, use the parallel scalar executor.
@@ -1056,13 +1093,18 @@ fn executeSequential(
             try order_keys.append(allocator, try resolveOrderKeySrc(sk.column, sk.order, output_header.items, output_specs.items, lower_header, allocator));
             order_keys.items[order_keys.items.len - 1].nulls_first = sk.nulls_first;
         }
-        const is_text = try text_columns.sampleFile(allocator, input_file, opts);
+        const is_text = try text_columns.sampleFile(allocator, input_file, opts, opts.text_scope);
         defer allocator.free(is_text);
         for (order_keys.items) |*k| {
+            const src: ?usize = if (k.out_idx) |oi| switch (output_specs.items[oi]) {
+                .column => |c| c,
+                .scalar => null,
+            } else k.raw_idx;
             k.text = if (k.out_idx) |oi| switch (output_specs.items[oi]) {
                 .column => |c| text_columns.columnIsText(is_text, c),
                 .scalar => |sc| sc.resultIsText(is_text), // DuckDB's result type
             } else text_columns.columnIsText(is_text, k.raw_idx);
+            if (!k.text) k.check_col = src;
         }
     }
 
@@ -1173,6 +1215,9 @@ fn executeSequential(
 
         // Either buffer for ORDER BY or write directly
         if (sort_offsets) |*offsets| {
+            for (order_keys.items) |k| if (k.check_col) |c| {
+                if (text_columns.lateText(opts, opts.text_scope, c, k.value(output_row, record))) return error.LateTextColumn;
+            };
             // Parse numeric key NOW from the source slice (stable, from record).
             // Then store offsets into the arena — NOT slices — because arena can
             // reallocate and invalidate pointers during later rows.
@@ -1822,7 +1867,15 @@ const JoinCollect = struct {
     /// ORDER BY with LIMIT and no DISTINCT: only the first OFFSET + LIMIT
     /// rows in sort order are kept, not every joined row.
     top: ?*JoinTopRows = null,
+    /// Number-typed ORDER BY source columns, checked for text past the type
+    /// sample (text_columns.lateText) before a row is kept.
+    late: []const JoinLateKey = &.{},
+    text_opts: options_mod.Options = .{},
 };
+
+/// A merged-row column the sample typed as a number: its table's scope and
+/// its index within that table.
+const JoinLateKey = struct { midx: usize, scope: u16, col: usize };
 
 /// A collected JOIN row: output columns then hidden keys (`vals`), each
 /// ORDER BY key's value as a number (`nums`; NaN for a text column, an
@@ -2053,6 +2106,7 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             }
         }
         if (ctx.collect) |c| {
+            for (c.late) |lk| if (text_columns.lateText(c.text_opts, lk.scope, lk.col, merged[lk.midx])) return error.LateTextColumn;
             if (ctx.max_rows > 0) {
                 if (ctx.produced.?.fetchAdd(1, .monotonic) >= ctx.max_rows) return error.JoinRowLimit;
             }
@@ -2133,6 +2187,7 @@ const JoinWorkerCtx = struct {
     /// the merged-row values at `hidden`) in `rows`, sorted by `sort_keys`,
     /// for the main thread to merge. Nothing is written to `file`.
     sort_keys: ?[]const ResolvedOrderKey = null,
+    late: []const JoinLateKey = &.{},
     hidden: []const usize = &.{},
     rows_arena: ?std.heap.ArenaAllocator = null,
     rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
@@ -2191,7 +2246,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     var collect: JoinCollect = undefined;
     if (w.sort_keys != null) {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
-        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.? };
+        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .late = w.late, .text_opts = w.opts };
         ctx.collect = &collect;
     }
 
@@ -2425,6 +2480,7 @@ fn executeJoinThenAggregate(
     stage2_query.order_by = new_order_by;
     var stage2_opts = opts;
     stage2_opts.no_input_header = false;
+    stage2_opts.text_scope = options_mod.materialized_scope;
 
     // Dispatch directly to the leaf function instead of recursing through
     // execute() — avoids a self-recursive call in the middle of execute()'s
@@ -2710,7 +2766,8 @@ fn executeJoinImpl(
     // keys need that SELECT leaves out.
     var join_keys = std.ArrayListUnmanaged(ResolvedOrderKey){};
     var hidden = std.ArrayListUnmanaged(usize){};
-    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{} };
+    var join_late = std.ArrayListUnmanaged(JoinLateKey){};
+    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{}, .text_opts = opts };
     defer collect.rows.deinit(allocator);
     var top: ?JoinTopRows = null;
     defer if (top) |*t| t.deinit(allocator);
@@ -2755,15 +2812,18 @@ fn executeJoinImpl(
                         const path = if (ri == 0) query.file_path else joins[ri - 1].right_file;
                         const f = try std.fs.cwd().openFile(path, .{});
                         defer f.close();
-                        samples[ri] = try text_columns.sampleFile(aa, f, opts);
+                        samples[ri] = try text_columns.sampleFile(aa, f, opts, @intCast(ri));
                     }
-                    break text_columns.columnIsText(samples[ri].?, midx - ar.start);
+                    const is_text = text_columns.columnIsText(samples[ri].?, midx - ar.start);
+                    if (!is_text) try join_late.append(aa, .{ .midx = midx, .scope = @intCast(ri), .col = midx - ar.start });
+                    break is_text;
                 } else false;
                 try join_keys.append(aa, .{ .col_idx = col_idx, .order = k.order, .nulls_first = k.nulls_first, .text = text });
             }
         }
         collect.hidden = hidden.items;
         collect.keys = join_keys.items;
+        collect.late = join_late.items;
     }
 
     // ORDER BY without LIMIT or DISTINCT sorts on the workers and merges.
@@ -2812,6 +2872,7 @@ fn executeJoinImpl(
                     .parent_allocator = allocator,
                     .produced = &join_rows_produced,
                     .sort_keys = if (parallel_sort) join_keys.items else null,
+                    .late = join_late.items,
                     .hidden = hidden.items,
                 };
             }
@@ -3664,7 +3725,7 @@ fn textMerge(ka: Allocator, dst: *CompactAccum, src: *const CompactAccum, i: usi
 /// MIN/MAX of a plain column, as DuckDB does them: over a text column
 /// (text_columns.sample) MIN/MAX compare strings. Arithmetic, CASE and ROUND
 /// arguments stay numeric.
-fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_start: usize, delimiter: u8) !void {
+fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_start: usize, opts: options_mod.Options) !void {
     const eligible = struct {
         fn f(s: AggSpec) bool {
             return (s.func_type == .min or s.func_type == .max) and s.col_idx != null and
@@ -3675,7 +3736,7 @@ fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_
         if (eligible(s)) break;
     } else return;
 
-    const is_text = try text_columns.sample(allocator, data, data_start, delimiter);
+    const is_text = try text_columns.sampleScoped(allocator, data, data_start, opts, opts.text_scope);
     defer allocator.free(is_text);
     for (specs) |*s| {
         if (eligible(s.*) and text_columns.columnIsText(is_text, s.col_idx.?)) s.func_type = if (s.func_type == .min) .min_text else .max_text;
@@ -5170,7 +5231,7 @@ fn executeScalarAgg(
     var ka = std.heap.ArenaAllocator.init(allocator);
     defer ka.deinit();
     const n_aggs = agg_specs.items.len;
-    try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts.delimiter);
+    try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts);
     const empty_keys = try ka.allocator().alloc([]const u8, 0);
     const opt_slots = try OptionalSlots.forSpecs(ka.allocator(), agg_specs.items, n_aggs);
     var accum = try CompactAccum.init(ka.allocator(), empty_keys, n_aggs, opt_slots);
@@ -5250,6 +5311,7 @@ fn executeScalarAgg(
                     .n_aggs = n_aggs,
                     .delimiter = opts.delimiter,
                     .strict = opts.strict,
+                    .text_opts = opts,
                     .arena = std.heap.ArenaAllocator.init(allocator),
                     .partial_accum = undefined,
                     .shared_distinct = shared_sets,
@@ -5456,7 +5518,8 @@ fn executeScalarAgg(
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMin(&accum.mins[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -5469,7 +5532,8 @@ fn executeScalarAgg(
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMax(&accum.maxs[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -5612,6 +5676,8 @@ const GbWorkerCtx = struct {
     n_aggs: usize,
     delimiter: u8,
     strict: bool,
+    /// For text values past the type sample (see text_columns.lateText).
+    text_opts: options_mod.Options = .{},
     // Per-thread outputs (all arena-owned, freed together after merge)
     arena: std.heap.ArenaAllocator,
     /// Shared all-null slot arrays for aggregate kinds this query never uses.
@@ -6050,7 +6116,8 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: [
                     if (cidx < record.len) {
                         if (parseNumericFast(record[cidx])) |val| {
                             numMin(&accum.mins[i], val);
-                        } else |_| {}
+                            if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                        } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                     }
                 } else if (spec.arith) |ex| {
                     if (ex.eval(record)) |val| {
@@ -6063,7 +6130,8 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: [
                     if (cidx < record.len) {
                         if (parseNumericFast(record[cidx])) |val| {
                             numMax(&accum.maxs[i], val);
-                        } else |_| {}
+                            if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                        } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                     }
                 } else if (spec.arith) |ex| {
                     if (ex.eval(record)) |val| {
@@ -6474,6 +6542,8 @@ const ScalarAggWorkerCtx = struct {
     n_aggs: usize,
     delimiter: u8,
     strict: bool,
+    /// For text values past the type sample (see text_columns.lateText).
+    text_opts: options_mod.Options = .{},
     arena: std.heap.ArenaAllocator,
     partial_accum: CompactAccum,
     /// Per-agg-slot shared distinct set, null for slots that are not
@@ -6770,7 +6840,8 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMin(&ctx.partial_accum.mins[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -6783,7 +6854,8 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMax(&ctx.partial_accum.maxs[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -6915,7 +6987,8 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMin(&ctx.partial_accum.mins[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -6928,7 +7001,8 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMax(&ctx.partial_accum.maxs[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -7402,7 +7476,7 @@ fn executeGroupBy(
     try group_map.ensureTotalCapacity(initial_capacity);
 
     const n_aggs = agg_specs.items.len;
-    try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts.delimiter);
+    try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts);
     const opt_slots_gb = try OptionalSlots.forSpecs(ka, agg_specs.items, n_aggs);
 
     // Reusable key builder (grows once, then reused without allocation)
@@ -7473,6 +7547,7 @@ fn executeGroupBy(
                     .n_aggs = n_aggs,
                     .delimiter = opts.delimiter,
                     .strict = opts.strict,
+                    .text_opts = opts,
                     .arena = std.heap.ArenaAllocator.init(allocator),
                     .distinct_keys = if (key_set) |*ks| ks else null,
                     .shared_groups = if (distinct_only) null else &shared_groups,
@@ -7724,7 +7799,8 @@ fn executeGroupBy(
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMin(&accum.mins[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -7737,7 +7813,8 @@ fn executeGroupBy(
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
                                     numMax(&accum.maxs[i], val);
-                                } else |_| {}
+                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
+                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
@@ -7815,7 +7892,7 @@ fn executeGroupBy(
             };
             try order_keys.append(allocator, .{ .col_idx = sidx, .order = sk.order, .nulls_first = sk.nulls_first });
         }
-        const is_text = try text_columns.sample(allocator, data, hinfo.data_start, opts.delimiter);
+        const is_text = try text_columns.sampleScoped(allocator, data, hinfo.data_start, opts, opts.text_scope);
         defer allocator.free(is_text);
         for (order_keys.items) |*k| {
             const groupText = struct {
@@ -7832,6 +7909,24 @@ fn executeGroupBy(
                 .group_key => |gi| groupText(group_specs[gi], is_text),
                 .aggregate => |ai| agg_specs.items[ai].func_type == .min_text or agg_specs.items[ai].func_type == .max_text,
                 else => false,
+            };
+            // A key column the sample typed as a number can still hold text
+            // past the sample. Every group's key is in memory here, so look
+            // at them all before sorting any.
+            if (k.text) continue;
+            const gi: ?usize = if (k.col_idx >= out_len) k.col_idx - out_len else switch (col_kinds.items[k.col_idx]) {
+                .group_key => |g| g,
+                .regular => |c| for (group_specs, 0..) |g, j| {
+                    if (g == .column and g.column == c) break j;
+                } else null,
+                else => null,
+            };
+            if (gi) |g| if (group_specs[g] == .column) {
+                const c = group_specs[g].column;
+                for (sorted_groups) |grp| {
+                    const v = grp.accum.key_values[g];
+                    if (text_columns.lateText(opts, opts.text_scope, c, v)) return error.LateTextColumn;
+                }
             };
         }
     }
@@ -12255,6 +12350,82 @@ test "ORDER BY on the 1-thread mmap path writes the same bytes as the parallel p
         }
         defer for (outs) |o| allocator.free(o);
         try std.testing.expectEqualStrings(outs[1], outs[0]);
+    }
+}
+
+test "text past the type sample makes the column text on every path" {
+    // DuckDB types a column from its first 20,480 rows, and a later value
+    // that is not a number makes the whole column text. csvql typed from the
+    // same sample, so a late "x" (or a zero-padded "007") left the column a
+    // number. Now the first such value stops the query and it runs again
+    // with the column as text.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "jr.csv", .data = "v,tag\nx,T\n994,U\n6993,W\n" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("jr.csv", &rp_buf);
+    // v is (i % 1000) * 7: as numbers 6993 is the largest, as text "994".
+    // z is 100 + i % 1000: as numbers 7 would be the least, as text "007".
+    // w is 20 + i % 1000 with an "x" at row 26,000.
+    const cases = [_][2][]const u8{
+        .{ "SELECT v FROM '{f}' ORDER BY v DESC LIMIT 2", "v\nx\n994\n" },
+        .{ "SELECT id FROM '{f}' ORDER BY z, id LIMIT 1", "id\n30000\n" },
+        .{ "SELECT max(v), min(z) FROM '{f}'", "max(v),min(z)\nx,007\n" },
+        .{ "SELECT g, max(v) FROM '{f}' GROUP BY g ORDER BY g", "g,max(v)\ng0,994\ng1,x\n" },
+        .{ "SELECT max(z) FROM '{f}'", "max(z)\n999\n" },
+        // w is 20 + i % 1000: as numbers 20 is the least, as text "100".
+        .{ "SELECT min(w) FROM '{f}'", "min(w)\n100\n" },
+        .{ "SELECT g, min(w), min(z) FROM '{f}' GROUP BY g ORDER BY g", "g,min(w),min(z)\ng0,100,007\ng1,1001,1001\n" },
+        // Two keys, no LIMIT: z as text puts "999" above "1005".
+        .{ "SELECT id FROM '{f}' WHERE id = 30000 OR (id >= 30895 AND id <= 30905) ORDER BY z DESC, id", "id\n30899\n30898\n30897\n30896\n30895\n30905\n30904\n30903\n30902\n30901\n30900\n30000\n" },
+        .{ "SELECT g, max(z) FROM '{f}' GROUP BY g ORDER BY g", "g,max(z)\ng0,998\ng1,999\n" },
+        .{ "SELECT DISTINCT v FROM '{f}' ORDER BY v DESC LIMIT 2", "v\nx\n994\n" },
+        .{ "SELECT v, count(*) FROM '{f}' GROUP BY v ORDER BY v DESC LIMIT 1", "v,count(*)\nx,1\n" },
+        .{ "SELECT a.v, b.tag FROM '{f}' a JOIN '{r}' b ON a.v = b.v ORDER BY a.v DESC LIMIT 2", "v,tag\nx,T\n994,U\n" },
+    };
+    // Under 5 MB (sequential) and over 10 MB (mmap with 1 thread, parallel).
+    for ([_]struct { rows: usize, pad: []const u8 }{
+        .{ .rows = 40_000, .pad = "p" },
+        .{ .rows = 400_000, .pad = "padding-to-make-the-file-big" },
+    }) |size| {
+        {
+            const f = try tmp.dir.createFile("t.csv", .{});
+            defer f.close();
+            var buf: [64 * 1024]u8 = undefined;
+            var w = f.writer(&buf);
+            try w.interface.writeAll("id,g,v,z,w,pad\n");
+            for (0..size.rows) |i| {
+                try w.interface.print("{d},g{d},", .{ i, i % 2 });
+                if (i == 25_001) try w.interface.writeAll("x") else try w.interface.print("{d}", .{(i % 1000) * 7});
+                if (i == 30_000) try w.interface.writeAll(",007") else try w.interface.print(",{d}", .{100 + i % 1000});
+                if (i == 26_000) try w.interface.writeAll(",x") else try w.interface.print(",{d}", .{20 + i % 1000});
+                try w.interface.print(",{s}\n", .{size.pad});
+            }
+            try w.interface.flush();
+        }
+        var fp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const fp = try tmp.dir.realpath("t.csv", &fp_buf);
+        for (cases) |c| {
+            const with_f = try std.mem.replaceOwned(u8, allocator, c[0], "{f}", fp);
+            defer allocator.free(with_f);
+            const sql = try std.mem.replaceOwned(u8, allocator, with_f, "{r}", rp);
+            defer allocator.free(sql);
+            for ([_]usize{ 1, 4 }) |threads| {
+                var query = try parser.parse(allocator, sql);
+                defer query.deinit();
+                const out_file = try tmp.dir.createFile("out.csv", .{ .read = true });
+                defer out_file.close();
+                try execute(allocator, query, out_file, .{ .threads = threads });
+                try out_file.seekTo(0);
+                const out = try out_file.readToEndAlloc(allocator, 1 << 20);
+                defer allocator.free(out);
+                std.testing.expectEqualStrings(c[1], out) catch |e| {
+                    std.debug.print("rows={d} threads={d}: {s}\n", .{ size.rows, threads, c[0] });
+                    return e;
+                };
+            }
+        }
     }
 }
 

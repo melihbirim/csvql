@@ -220,6 +220,21 @@ asserting parity here would be asserting the wrong thing. The last four rows are
 in as csvql-only regression checks in `bench/verify_correctness.sh` instead of a DuckDB
 diff, since DuckDB's own behavior in each case isn't the property being tested.
 
+### Column types past DuckDB's sample
+
+DuckDB types a CSV column from its first 20,480 rows. A later value that isn't a
+number (`x`, or a zero-padded `007`) makes `read_csv(..., sample_size=-1)` type the
+whole column as text, and the default `read_csv` errors. csvql samples the same rows,
+then checks every value it is about to compare as a number: ORDER BY keys (sequential,
+mmap, parallel, stdin and JOIN), MIN/MAX, and GROUP BY / DISTINCT keys under ORDER BY.
+The first text value stops the query before any row is written, and it runs again with
+that column as text. On the 1 GB benchmark file this costs nothing measurable. `bench/verify_late_text.py`
+(per PR) compares 138 queries with DuckDB's `read_csv(..., sample_size=-1)` across every
+path.
+
+One case still differs: a value in a row that WHERE drops is never compared, so it
+doesn't change csvql's type for the column, while DuckDB's type covers every row.
+
 ## Subqueries
 
 The one supported shape is `col IN (SELECT ...)` / `col NOT IN (SELECT ...)` (#124) —
