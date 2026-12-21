@@ -131,8 +131,9 @@ const RawKey = struct {
 /// values (copies made in file order sit together, so the sort reads less
 /// memory than it would in the mapped file) and either its record in the
 /// mapped file, split again as it is written (row_sort.LineSource), or,
-/// where the output is narrow (copy_out), its output record formatted, so
-/// the scan gives the file's pages back (row_sort.RecordSource). With LIMIT a
+/// where the output is narrow (copy_out), its output values that are not
+/// keys, so the scan gives the file's pages back (row_sort.KeptSource).
+/// With LIMIT a
 /// kept row owns its key values and output values (ownRow), as the heap
 /// frees the rows it pushes out (row_sort.ValuesSource).
 const RowRun = struct {
@@ -150,12 +151,12 @@ const RowRun = struct {
     scratch: std.heap.ArenaAllocator,
     /// Without LIMIT: keep each row's output record (see the type's doc).
     copy_out: bool = false,
-    rec_buf: std.ArrayList(u8) = .empty,
+    /// With copy_out: the output columns that are not keys, in output order.
+    rest_cols: []const usize = &.{},
 
     fn deinit(self: *RowRun, gpa: Allocator) void {
         if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys.len, self.output_indices.len);
         self.rows.deinit(gpa);
-        self.rec_buf.deinit(gpa);
         self.arena.deinit();
         self.scratch.deinit();
     }
@@ -178,11 +179,9 @@ const RowRun = struct {
             return self.offer(ctx.allocator, key_vals, out, at, cap);
         }
         if (self.copy_out) {
-            const out = try sa.alloc([]const u8, self.output_indices.len);
-            for (self.output_indices, out) |c, *v| v.* = if (c < fields.len) simd.unescapeQuotedField(sa, line, fields[c]) else "";
-            self.rec_buf.clearRetainingCapacity();
-            try csv.appendCsvRecord(&self.rec_buf, ctx.allocator, out, ctx.delimiter);
-            return self.rows.append(ctx.allocator, try row_sort.Row.initRecord(self.arena.allocator(), self.keys, key_vals, at, self.rec_buf.items));
+            const rest = try sa.alloc([]const u8, self.rest_cols.len);
+            for (self.rest_cols, rest) |c, *v| v.* = if (c < fields.len) simd.unescapeQuotedField(sa, line, fields[c]) else "";
+            return self.rows.append(ctx.allocator, try row_sort.Row.initRest(self.arena.allocator(), self.keys, key_vals, at, rest));
         }
         const r = try row_sort.Row.init(self.arena.allocator(), 1, self.keys, key_vals, at);
         r.setWord(0, line.ptr);
@@ -1234,8 +1233,21 @@ fn rowSort(
     defer allocator.free(keys);
     for (raw_keys, keys) |rk, *k| k.* = .{ .col_idx = rk.col, .order = rk.order, .nulls_first = rk.nulls_first, .text = rk.text };
     const cap: ?usize = if (query.limit >= 0) @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit)) else null;
+    // Each output column is a key's value or one kept besides the keys.
+    const slots = try allocator.alloc(row_sort.Slot, output_indices.len);
+    defer allocator.free(slots);
+    var rest_cols: std.ArrayList(usize) = .empty;
+    defer rest_cols.deinit(allocator);
+    for (output_indices, slots) |c, *slot| {
+        slot.* = .rest;
+        for (raw_keys, 0..) |rk, i| if (rk.col == c) {
+            slot.* = .{ .key = i };
+            break;
+        };
+        if (slot.* == .rest) try rest_cols.append(allocator, c);
+    }
     const copy_out = cap == null and chunks.len > 0 and
-        try narrowOutput(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter);
+        try narrowOutput(allocator, data, chunks[0].start, data.len, rest_cols.items, opts.delimiter);
 
     const num_threads = chunks.len;
     var failed = std.atomic.Value(bool).init(false); // set only by the entry sort
@@ -1258,6 +1270,7 @@ fn rowSort(
             .output_indices = output_indices,
             .cap = cap,
             .copy_out = copy_out,
+            .rest_cols = rest_cols.items,
         };
         contexts[i] = SortWorkerContext{
             .data = data,
@@ -1293,8 +1306,8 @@ fn rowSort(
 
     const line_src = row_sort.LineSource{ .data = data, .output_indices = output_indices, .delimiter = opts.delimiter };
     const values_src = row_sort.ValuesSource{ .n = output_indices.len, .delimiter = opts.delimiter };
-    const record_src = row_sort.RecordSource{};
-    const src = if (copy_out) record_src.source() else if (cap == null) line_src.source() else values_src.source();
+    const kept_src = row_sort.KeptSource{ .slots = slots, .n_keys = keys.len, .delimiter = opts.delimiter };
+    const src = if (copy_out) kept_src.source() else if (cap == null) line_src.source() else values_src.source();
     try writer.flush(); // the header goes out before any row
     if (query.limit < 0 and query.offset == 0)
         return row_sort.writeMergedRuns(allocator, lists, keys, src, num_threads, output_file);
@@ -1626,11 +1639,12 @@ const SampleRows = struct {
     }
 };
 
-/// Whether sampled rows' output records take at most half the bytes of
-/// their lines, so a full sort keeps them (RowRun.copy_out) and gives the
-/// mapped file back as it scans: a narrow SELECT then holds far less than
-/// the file, where a wide one would hold about as much again.
-fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !bool {
+/// Whether sampled rows' output values that are not keys (`rest_cols`;
+/// the keys are kept anyway) take at most half the bytes of their lines,
+/// so a full sort keeps them (RowRun.copy_out) and gives the mapped file
+/// back as it scans: a narrow SELECT then holds far less than the file,
+/// where a wide one would hold about as much again.
+fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, rest_cols: []const usize, delimiter: u8) !bool {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
@@ -1639,8 +1653,8 @@ fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize
     while (sample.next()) |line| {
         const fields = try splitter.split(line, delimiter);
         line_bytes += line.len + 1;
-        out_bytes += output_indices.len + 4; // delimiters and newline, and the stored length
-        for (output_indices) |c| {
+        out_bytes += 4 * rest_cols.len + 4; // their lengths and their total
+        for (rest_cols) |c| {
             if (c < fields.len) out_bytes += fields[c].len;
         }
     }
