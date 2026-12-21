@@ -70,9 +70,10 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   those text columns, `NULL` ordering with and without `NULLS FIRST`, text top-N
   past an 8-byte shared prefix, `JOIN` with `ORDER BY`, `DISTINCT`, `OFFSET` and `LIMIT`). Three one-column files with blank lines get 8
   more, since a blank line is a row there. All at `--threads 1`, `3` and the
-  default against DuckDB: 441 comparisons per seed. Run against the builds before
-  #334, #338, #339, #342, #343, #344, #345 and the `JOIN` `ORDER BY` fix it fails on each
-  of those bugs.
+  default against DuckDB, and every ordered query once more reading the file from
+  stdin: 501 comparisons per seed. Run against the builds before
+  #334, #338, #339, #342, #343, #344, #345, #346 and the stdin `ORDER BY` fix it fails on
+  each of those bugs.
   `python3 bench/verify_messy.py --seed N --keep DIR` keeps the files to reproduce.
 
 ## Oracle methodology

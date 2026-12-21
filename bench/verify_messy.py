@@ -15,7 +15,8 @@ columns DuckDB's sniffer types as text (a zero-padded value, an `n/a`) though
 most values parse as numbers: csvql sorted them as numbers. And empty values
 in ORDER BY, which DuckDB reads as NULL and sorts last (csvql sorted them
 first), and text top-N, which csvql ordered by the first 8 bytes only. And
-JOIN, which ignored ORDER BY and DISTINCT.
+JOIN, which ignored ORDER BY and DISTINCT. And ORDER BY over stdin, which
+csvql ignored: it wrote the rows in input order.
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
@@ -224,8 +225,8 @@ def rows_of(out):
     return [tuple(norm(v) for v in row) or ("",) for row in csv.reader(io.StringIO(out))]
 
 
-def run(cmd):
-    p = subprocess.run(cmd, capture_output=True, text=True)
+def run(cmd, stdin=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, stdin=stdin)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -259,10 +260,16 @@ def main():
                 return 1
             for sql_t, ordered in queries:
                 sql = sql_t.format(f=path, r=rpath)
-                for threads in THREADS:
+                # Every ordered query also reads the file from stdin, once.
+                variants = THREADS + ([["stdin"]] if ordered and "{r}" not in sql_t else [])
+                for threads in variants:
                     total += 1
                     label = f"{name}.csv {' '.join(threads) or 'default threads'}: {sql_t}"
-                    rc1, o1, e1 = run([args.csvql] + threads + [sql])
+                    if threads == ["stdin"]:
+                        with open(path) as fin:
+                            rc1, o1, e1 = run([args.csvql, sql_t.format(f="-", r=rpath)], stdin=fin)
+                    else:
+                        rc1, o1, e1 = run([args.csvql] + threads + [sql])
                     rc2, o2, e2 = run([args.duckdb, "-csv", "-c", sql])
                     if rc1 or rc2:
                         fails += 1
