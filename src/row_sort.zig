@@ -19,31 +19,48 @@ pub const Key = struct {
     text: bool = false,
 };
 
-/// A row kept for a full sort: its ORDER BY key values (`key_vals`), what
-/// it writes (`line` and `ext`, read by its Source), and its place in input
-/// order (`seq`). Only the keys are copied: a row of the mapped input
-/// writes from its record there, split again as it is written, which kept
-/// a slice per output column (16 bytes each) for every row otherwise.
+/// A row kept for a full sort, in 48 bytes: its first two keys' 8-byte
+/// prefixes (`kv`), its place in input order with their flags (`meta`),
+/// its keys (`blob`), and what it writes (`line` and `ext`, read by its
+/// Source). Rows of the mapped input write from their record there, found
+/// again as they are written, so only the keys are copied.
+///
+/// `blob` holds, for key 2, an 8-byte prefix and a flags byte; then for
+/// every key a 4-byte length and its bytes. Most comparisons read `kv`
+/// alone; ties on it read the blob, never the input.
 pub const Row = struct {
-    key_vals: [*]const []const u8,
-    /// The row's record in the mapped input; empty where `ext` holds the
-    /// output values (ValuesSource).
-    line: []const u8 = "",
+    /// Keys 0 and 1 as 8 bytes each (fastKey).
+    kv: [2]u64 = .{ 0, 0 },
+    /// Bits 0-59: place in input order. Bits 60 + 2i and 61 + 2i, for key
+    /// i < 2: `kv[i]` holds key i (ok); equal `kv[i]` means equal key i
+    /// (exact: a number, NULL, or text of up to 8 bytes with no NUL: its
+    /// prefix is all of it).
+    meta: u64,
+    blob: [*]const u8,
+    /// Where the row's record starts in the mapped input (LineSource,
+    /// JoinLineSource); unused where `ext` holds the output values.
+    line: [*]const u8 = undefined,
     /// The source's data for the row: a JOIN's right rows, or the values.
     ext: ?*const anyopaque = null,
-    seq: u64,
-    /// The first `fast_keys` keys as 8 bytes each that order as keyOrder
-    /// orders them (see fastKey), so most comparisons read nothing outside
-    /// the row. Bit i of `ok` says key i has one; bit i of `exact` says
-    /// equal values mean equal keys (a number, NULL, or text of up to 8
-    /// bytes with no NUL: its prefix is all of it).
-    kv: [fast_keys]u64 = .{ 0, 0, 0 },
-    ok: u8 = 0,
-    exact: u8 = 0,
 
     const fast_keys = 3;
+    /// Keys whose prefix is in the row; the rest of the first fast_keys
+    /// have theirs in the blob.
+    const inline_keys = 2;
+    const seq_mask: u64 = (1 << 60) - 1;
+
+    fn okBit(i: usize) u64 {
+        return @as(u64, 1) << @intCast(60 + 2 * i);
+    }
+    fn exactBit(i: usize) u64 {
+        return @as(u64, 1) << @intCast(61 + 2 * i);
+    }
 
     const Fast = struct { v: u64, ok: bool, exact: bool };
+
+    pub fn seq(self: Row) u64 {
+        return self.meta & seq_mask;
+    }
 
     /// A key's 8 bytes. A NULL goes first or last as the key says, whatever
     /// DESC is (as keyOrder); a number is its order-preserving bit pattern,
@@ -68,55 +85,113 @@ pub const Row = struct {
         return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
     }
 
-    pub fn setFast(self: *Row, keys: []const Key) void {
-        for (keys[0..@min(keys.len, fast_keys)], 0..) |k, i| {
-            const f = fastKey(k, self.key_vals[i]);
-            self.kv[i] = f.v;
-            if (f.ok) self.ok |= @as(u8, 1) << @intCast(i);
-            if (f.exact) self.exact |= @as(u8, 1) << @intCast(i);
+    /// Bytes of the blob's prefix part for `n` keys.
+    fn headLen(n: usize) usize {
+        return 9 * (@as(usize, @min(n, fast_keys)) -| inline_keys);
+    }
+
+    /// Bytes `vals` take as a blob.
+    pub fn blobLen(vals: []const []const u8) usize {
+        var n = headLen(vals.len);
+        for (vals) |v| n += 4 + v.len;
+        return n;
+    }
+
+    /// A row of key values `vals` (one per key) at input place `at`, its
+    /// blob allocated from `a`.
+    pub fn init(a: Allocator, keys: []const Key, vals: []const []const u8, at: u64) !Row {
+        const blob = try a.alloc(u8, blobLen(vals));
+        return initIn(blob, keys, vals, at);
+    }
+
+    /// As init, the blob written to `blob` (blobLen(vals) bytes).
+    pub fn initIn(blob: []u8, keys: []const Key, vals: []const []const u8, at: u64) Row {
+        var r = Row{ .meta = at, .blob = blob.ptr };
+        var pos: usize = 0;
+        for (keys[0..@min(keys.len, fast_keys)], vals[0..@min(keys.len, fast_keys)], 0..) |k, v, i| {
+            const f = fastKey(k, v);
+            if (i < inline_keys) {
+                r.kv[i] = f.v;
+                if (f.ok) r.meta |= okBit(i);
+                if (f.exact) r.meta |= exactBit(i);
+            } else {
+                std.mem.writeInt(u64, blob[pos..][0..8], f.v, .little);
+                blob[pos + 8] = @as(u8, @intFromBool(f.ok)) | @as(u8, @intFromBool(f.exact)) << 1;
+                pos += 9;
+            }
+        }
+        for (vals) |v| {
+            std.mem.writeInt(u32, blob[pos..][0..4], @intCast(v.len), .little);
+            @memcpy(blob[pos + 4 ..][0..v.len], v);
+            pos += 4 + v.len;
+        }
+        return r;
+    }
+
+    /// Key `i`'s 8-byte prefix and its ok and exact flags.
+    inline fn prefix(self: Row, i: usize) Fast {
+        if (i < inline_keys) return .{ .v = self.kv[i], .ok = self.meta & okBit(i) != 0, .exact = self.meta & exactBit(i) != 0 };
+        const p = self.blob + 9 * (i - inline_keys);
+        return .{ .v = std.mem.readInt(u64, p[0..8], .little), .ok = p[8] & 1 != 0, .exact = p[8] & 2 != 0 };
+    }
+
+    /// Key `i`'s value, of `n` keys.
+    pub fn key(self: Row, n: usize, i: usize) []const u8 {
+        var p = self.blob + headLen(n);
+        var j: usize = 0;
+        while (true) : (j += 1) {
+            const len = std.mem.readInt(u32, p[0..4], .little);
+            if (j == i) return p[4..][0..len];
+            p += 4 + len;
         }
     }
 
-    /// keyOrder, deciding on `kv` where it can.
-    pub inline fn order(keys: []const Key, a: Row, b: Row) std.math.Order {
-        const n = @min(keys.len, fast_keys);
-        for (0..n) |i| {
-            const bit = @as(u8, 1) << @intCast(i);
-            if (a.ok & b.ok & bit == 0) return keyOrder(keys, a, b);
-            if (a.kv[i] != b.kv[i]) return std.math.order(a.kv[i], b.kv[i]);
-            if (a.exact & b.exact & bit == 0) return keyOrder(keys, a, b);
-        }
-        return if (keys.len <= fast_keys) .eq else keyOrder(keys, a, b);
+    /// The whole blob of a row of `n` keys, for copying it.
+    pub fn blobBytes(self: Row, n: usize) []const u8 {
+        var p = self.blob + headLen(n);
+        for (0..n) |_| p += 4 + std.mem.readInt(u32, p[0..4], .little);
+        return self.blob[0 .. @intFromPtr(p) - @intFromPtr(self.blob)];
     }
 
-    /// RowSortCtx's order: NULLs (empty) first or last as the key says,
-    /// numbers by value when both are (never for a text key), else bytes.
-    /// Only reached where `kv` does not decide, so the numbers are parsed
-    /// here rather than kept in every row.
-    fn keyOrder(keys: []const Key, a: Row, b: Row) std.math.Order {
-        for (keys, 0..) |k, ki| {
-            const av = a.key_vals[ki];
-            const bv = b.key_vals[ki];
-            if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
-            if (av.len == 0) continue;
-            const an = if (k.text) std.math.nan(f64) else simd.sortNumber(av);
-            const bn = if (k.text) std.math.nan(f64) else simd.sortNumber(bv);
-            const o: std.math.Order = if (!std.math.isNan(an) and !std.math.isNan(bn))
-                std.math.order(an, bn)
-            else
-                std.mem.order(u8, av, bv);
-            if (o != .eq) return if (k.order == .desc) o.invert() else o;
+    /// RowSortCtx's order: per key, its prefixes where they decide, else
+    /// NULLs (empty) first or last as the key says, numbers by value when
+    /// both are (never for a text key), else bytes. Numbers are parsed only
+    /// where the prefixes do not decide, rather than kept in every row.
+    pub fn order(keys: []const Key, a: Row, b: Row) std.math.Order {
+        for (keys, 0..) |k, i| {
+            if (i < fast_keys) {
+                const fa = a.prefix(i);
+                const fb = b.prefix(i);
+                if (fa.ok and fb.ok) {
+                    if (fa.v != fb.v) return std.math.order(fa.v, fb.v);
+                    if (fa.exact and fb.exact) continue;
+                }
+            }
+            const o = valueOrder(k, a.key(keys.len, i), b.key(keys.len, i));
+            if (o != .eq) return o;
         }
         return .eq;
     }
 
-    /// keyOrder, then join order: a total order, so an unstable sort gives
-    /// the stable sort's result.
+    fn valueOrder(k: Key, av: []const u8, bv: []const u8) std.math.Order {
+        if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
+        if (av.len == 0) return .eq;
+        const an = if (k.text) std.math.nan(f64) else simd.sortNumber(av);
+        const bn = if (k.text) std.math.nan(f64) else simd.sortNumber(bv);
+        const o: std.math.Order = if (!std.math.isNan(an) and !std.math.isNan(bn))
+            std.math.order(an, bn)
+        else
+            std.mem.order(u8, av, bv);
+        return if (k.order == .desc) o.invert() else o;
+    }
+
+    /// The order, then input order: a total order, so an unstable sort
+    /// gives the stable sort's result.
     fn before(keys: []const Key, a: Row, b: Row) bool {
         return switch (order(keys, a, b)) {
             .lt => true,
             .gt => false,
-            .eq => a.seq < b.seq,
+            .eq => a.seq() < b.seq(),
         };
     }
 
@@ -128,6 +203,15 @@ pub const Row = struct {
     pub fn values(self: Row, n: usize) []const []const u8 {
         const p: [*]const []const u8 = @ptrCast(@alignCast(self.ext.?));
         return p[0..n];
+    }
+
+    /// The row's record in `data` (the mapped input `line` points into):
+    /// from `line` to the record's end, less a trailing CR.
+    pub fn record(self: Row, data: []const u8, delimiter: u8) []const u8 {
+        const start = @intFromPtr(self.line) - @intFromPtr(data.ptr);
+        var end = csv.findRecordEnd(data, start, delimiter) orelse data.len;
+        if (end > start and data[end - 1] == '\r') end -= 1;
+        return data[start..end];
     }
 };
 
@@ -182,8 +266,9 @@ pub const ValuesSource = struct {
 };
 
 /// Rows of one table that write their record's columns `output_indices`
-/// (a missing column is empty).
+/// (a missing column is empty); `data` is the mapped input.
 pub const LineSource = struct {
+    data: []const u8,
     output_indices: []const usize,
     delimiter: u8,
 
@@ -193,7 +278,7 @@ pub const LineSource = struct {
 
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const LineSource = @ptrCast(@alignCast(ctx));
-        const rec = try s.split(row.line, self.delimiter);
+        const rec = try s.split(row.record(self.data, self.delimiter), self.delimiter);
         try s.out.resize(s.gpa, self.output_indices.len);
         for (self.output_indices, s.out.items) |c, *v| v.* = if (c < rec.len) rec[c] else "";
         try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
@@ -334,6 +419,38 @@ pub fn writeMergedRuns(
     }
 }
 
+test "Row is 48 bytes and orders by its keys" {
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Row));
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    // Keys: text ASC, number DESC NULLS FIRST, text, number (past the
+    // prefixes). Values tie on long prefixes, mix NULLs and numbers with
+    // text, so every way to decide a key is taken.
+    const keys = [_]Key{
+        .{ .col_idx = 0, .order = .asc, .text = true },
+        .{ .col_idx = 1, .order = .desc, .nulls_first = true },
+        .{ .col_idx = 2, .order = .asc, .text = true },
+        .{ .col_idx = 3, .order = .asc },
+    };
+    const t = [_][]const u8{ "Tokyo-Shinjuku", "Tokyo-Shibuya", "Tokyo", "", "\xff\xff\xff\xff\xff\xff\xff\xff", "a\x00" };
+    const n = [_][]const u8{ "1", "-0", "0", "2.5", "", "10", "n/a", "1e2" };
+    var vals: std.ArrayListUnmanaged([4][]const u8) = .empty;
+    for (t) |a| for (n) |b| for (t[0..3]) |c| for (n[0..4]) |d| try vals.append(aa, .{ a, b, c, d });
+    const rows = try aa.alloc(Row, vals.items.len);
+    for (rows, vals.items, 0..) |*r, *v, i| r.* = try Row.init(aa, &keys, v, i);
+    for (rows, vals.items) |r, v| for (0..4) |i| try std.testing.expectEqualStrings(v[i], r.key(4, i));
+    for (rows, vals.items) |ra, va| for (rows, vals.items) |rb, vb| {
+        var want: std.math.Order = .eq;
+        for (keys, 0..) |k, i| {
+            want = Row.valueOrder(k, va[i], vb[i]);
+            if (want != .eq) break;
+        }
+        try std.testing.expectEqual(want, Row.order(&keys, ra, rb));
+    };
+}
+
 test "writeMergedRuns keeps rows tied on every key in run order" {
     // Few distinct keys and more rows than one part: the parts are cut
     // inside tied groups, by run and place, and the samples that set the
@@ -355,8 +472,8 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
             const vals = try aa.alloc([]const u8, 2);
             vals[0] = names[i * names.len / per];
             vals[1] = try std.fmt.allocPrint(aa, "{d}-{d}", .{ r, i });
-            row.* = .{ .key_vals = vals.ptr, .ext = @ptrCast(vals.ptr), .seq = i };
-            row.setFast(&keys);
+            row.* = try Row.init(aa, &keys, vals[0..1], i);
+            row.ext = @ptrCast(vals.ptr);
         }
         run.* = rows;
     }
