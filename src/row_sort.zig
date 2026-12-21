@@ -19,11 +19,13 @@ pub const Key = struct {
     text: bool = false,
 };
 
-/// A row kept for a full sort, in 48 bytes: its first two keys' 8-byte
+/// A row kept for a full sort, in 32 bytes: its first two keys' 8-byte
 /// prefixes (`kv`), its place in input order with their flags (`meta`),
-/// its keys (`blob`), and what it writes (`line` and `ext`, read by its
-/// Source). Rows of the mapped input write from their record there, found
-/// again as they are written, so only the keys are copied.
+/// and its keys (`blob`). What it writes sits just before the blob, read
+/// by its Source: pointer-sized words (`word`: its record in the mapped
+/// input, found again as it is written, or the Source's data), or its
+/// output record (`stored`). The sort moves rows, so the bytes it does not
+/// compare stay out of them.
 ///
 /// `blob` holds, for key 2, an 8-byte prefix and a flags byte; then for
 /// every key a 4-byte length and its bytes. Most comparisons read `kv`
@@ -37,12 +39,6 @@ pub const Row = struct {
     /// prefix is all of it).
     meta: u64,
     blob: [*]const u8,
-    /// Where the row's record starts in the mapped input (LineSource,
-    /// JoinLineSource); unused where `ext` holds the output values.
-    line: [*]const u8 = undefined,
-    /// The source's data for the row: a JOIN's right rows, the values, or
-    /// the output record (RecordSource).
-    ext: ?*const anyopaque = null,
 
     const fast_keys = 3;
     /// Keys whose prefix is in the row; the rest of the first fast_keys
@@ -99,10 +95,36 @@ pub const Row = struct {
     }
 
     /// A row of key values `vals` (one per key) at input place `at`, its
-    /// blob allocated from `a`.
-    pub fn init(a: Allocator, keys: []const Key, vals: []const []const u8, at: u64) !Row {
-        const blob = try a.alloc(u8, blobLen(vals));
-        return initIn(blob, keys, vals, at);
+    /// blob allocated from `a` after `words` words (setWord).
+    pub fn init(a: Allocator, words: usize, keys: []const Key, vals: []const []const u8, at: u64) !Row {
+        const buf = try a.alloc(u8, 8 * words + blobLen(vals));
+        return initIn(buf[8 * words ..], keys, vals, at);
+    }
+
+    /// As init, with the output record `rec` before the blob (stored).
+    pub fn initRecord(a: Allocator, keys: []const Key, vals: []const []const u8, at: u64, rec: []const u8) !Row {
+        const buf = try a.alloc(u8, rec.len + 4 + blobLen(vals));
+        @memcpy(buf[0..rec.len], rec);
+        std.mem.writeInt(u32, buf[rec.len..][0..4], @intCast(rec.len), .little);
+        return initIn(buf[rec.len + 4 ..], keys, vals, at);
+    }
+
+    /// Word `i` before the blob: its Source's data for the row.
+    pub fn word(self: Row, i: usize) ?*const anyopaque {
+        const p = self.blob - 8 * (i + 1);
+        return @ptrFromInt(std.mem.readInt(usize, p[0..@sizeOf(usize)], .little));
+    }
+
+    /// Set word `i` of a row made with init (or whose blob has the room).
+    pub fn setWord(self: Row, i: usize, v: ?*const anyopaque) void {
+        const p: [*]u8 = @constCast(self.blob - 8 * (i + 1));
+        std.mem.writeInt(usize, p[0..@sizeOf(usize)], @intFromPtr(v), .little);
+    }
+
+    /// Where the row's record starts in the mapped input: word 0
+    /// (LineSource, JoinLineSource).
+    pub fn line(self: Row) [*]const u8 {
+        return @ptrCast(self.word(0).?);
     }
 
     /// As init, the blob written to `blob` (blobLen(vals) bytes).
@@ -200,23 +222,23 @@ pub const Row = struct {
         std.sort.pdq(Row, rows, keys, before);
     }
 
-    /// The output values of a row whose `ext` holds them (ValuesSource).
+    /// The output values of a row whose word 0 points to them (ValuesSource).
     pub fn values(self: Row, n: usize) []const []const u8 {
-        const p: [*]const []const u8 = @ptrCast(@alignCast(self.ext.?));
+        const p: [*]const []const u8 = @ptrCast(@alignCast(self.word(0).?));
         return p[0..n];
     }
 
-    /// The output record of a row whose `ext` holds it (RecordSource): a
-    /// 4-byte length, then the record with its newline.
+    /// The output record, with its newline, of a row made by initRecord
+    /// (RecordSource).
     pub fn stored(self: Row) []const u8 {
-        const p: [*]const u8 = @ptrCast(self.ext.?);
-        return p[4..][0..std.mem.readInt(u32, p[0..4], .little)];
+        const len = std.mem.readInt(u32, (self.blob - 4)[0..4], .little);
+        return (self.blob - 4 - len)[0..len];
     }
 
     /// The row's record in `data` (the mapped input `line` points into):
     /// from `line` to the record's end, less a trailing CR.
     pub fn record(self: Row, data: []const u8, delimiter: u8) []const u8 {
-        const start = @intFromPtr(self.line) - @intFromPtr(data.ptr);
+        const start = @intFromPtr(self.line()) - @intFromPtr(data.ptr);
         var end = csv.findRecordEnd(data, start, delimiter) orelse data.len;
         if (end > start and data[end - 1] == '\r') end -= 1;
         return data[start..end];
@@ -258,7 +280,7 @@ pub const Scratch = struct {
     }
 };
 
-/// Rows whose `ext` holds their `n` output values.
+/// Rows whose word 0 points to their `n` output values.
 pub const ValuesSource = struct {
     n: usize,
     delimiter: u8,
@@ -273,7 +295,7 @@ pub const ValuesSource = struct {
     }
 };
 
-/// Rows whose `ext` holds their output record, formatted as they were
+/// Rows made by initRecord: their output record, formatted as they were
 /// kept, so writing them reads nothing of the input.
 pub const RecordSource = struct {
     pub fn source(self: *const RecordSource) Source {
@@ -440,8 +462,8 @@ pub fn writeMergedRuns(
     }
 }
 
-test "Row is 48 bytes and orders by its keys" {
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Row));
+test "Row is 32 bytes and orders by its keys" {
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(Row));
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -460,7 +482,7 @@ test "Row is 48 bytes and orders by its keys" {
     var vals: std.ArrayListUnmanaged([4][]const u8) = .empty;
     for (t) |a| for (n) |b| for (t[0..3]) |c| for (n[0..4]) |d| try vals.append(aa, .{ a, b, c, d });
     const rows = try aa.alloc(Row, vals.items.len);
-    for (rows, vals.items, 0..) |*r, *v, i| r.* = try Row.init(aa, &keys, v, i);
+    for (rows, vals.items, 0..) |*r, *v, i| r.* = try Row.init(aa, 0, &keys, v, i);
     for (rows, vals.items) |r, v| for (0..4) |i| try std.testing.expectEqualStrings(v[i], r.key(4, i));
     for (rows, vals.items) |ra, va| for (rows, vals.items) |rb, vb| {
         var want: std.math.Order = .eq;
@@ -493,8 +515,8 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
             const vals = try aa.alloc([]const u8, 2);
             vals[0] = names[i * names.len / per];
             vals[1] = try std.fmt.allocPrint(aa, "{d}-{d}", .{ r, i });
-            row.* = try Row.init(aa, &keys, vals[0..1], i);
-            row.ext = @ptrCast(vals.ptr);
+            row.* = try Row.init(aa, 1, &keys, vals[0..1], i);
+            row.setWord(0, @ptrCast(vals.ptr));
         }
         run.* = rows;
     }

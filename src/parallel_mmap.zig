@@ -177,19 +177,15 @@ const RowRun = struct {
             for (self.output_indices, out) |c, *v| v.* = if (c < fields.len) simd.unescapeQuotedField(sa, line, fields[c]) else "";
             return self.offer(ctx.allocator, key_vals, out, at, cap);
         }
-        var r = try row_sort.Row.init(self.arena.allocator(), self.keys, key_vals, at);
-        r.line = line.ptr;
         if (self.copy_out) {
             const out = try sa.alloc([]const u8, self.output_indices.len);
             for (self.output_indices, out) |c, *v| v.* = if (c < fields.len) simd.unescapeQuotedField(sa, line, fields[c]) else "";
             self.rec_buf.clearRetainingCapacity();
             try csv.appendCsvRecord(&self.rec_buf, ctx.allocator, out, ctx.delimiter);
-            const rec = self.rec_buf.items;
-            const stored = try self.arena.allocator().alloc(u8, 4 + rec.len);
-            std.mem.writeInt(u32, stored[0..4], @intCast(rec.len), .little);
-            @memcpy(stored[4..], rec);
-            r.ext = @ptrCast(stored.ptr);
+            return self.rows.append(ctx.allocator, try row_sort.Row.initRecord(self.arena.allocator(), self.keys, key_vals, at, self.rec_buf.items));
         }
+        const r = try row_sort.Row.init(self.arena.allocator(), 1, self.keys, key_vals, at);
+        r.setWord(0, line.ptr);
         try self.rows.append(ctx.allocator, r);
     }
 
@@ -239,13 +235,13 @@ const RowRun = struct {
     }
 
     /// A row owning one allocation: its output value slices, then their
-    /// bytes, then its key blob.
+    /// bytes, then a word pointing to the slices, then its key blob.
     fn ownRow(gpa: Allocator, keys: []const row_sort.Key, key_vals: []const []const u8, out: []const []const u8, at: u64) !row_sort.Row {
         var bytes: usize = 0;
         for (out) |v| bytes += v.len;
         const head = out.len * @sizeOf([]const u8);
         const blob_len = row_sort.Row.blobLen(key_vals);
-        const buf = try gpa.alignedAlloc(u8, .@"16", head + bytes + blob_len);
+        const buf = try gpa.alignedAlloc(u8, .@"16", head + bytes + 8 + blob_len);
         const vals: [][]const u8 = @as([*][]const u8, @ptrCast(buf.ptr))[0..out.len];
         var pos = head;
         for (out, vals) |v, *d| {
@@ -253,8 +249,8 @@ const RowRun = struct {
             d.* = buf[pos..][0..v.len];
             pos += v.len;
         }
-        var r = row_sort.Row.initIn(buf[pos..][0..blob_len], keys, key_vals, at);
-        r.ext = @ptrCast(vals.ptr);
+        const r = row_sort.Row.initIn(buf[pos + 8 ..][0..blob_len], keys, key_vals, at);
+        r.setWord(0, @ptrCast(vals.ptr));
         return r;
     }
 
@@ -263,7 +259,7 @@ const RowRun = struct {
         var bytes: usize = 0;
         for (vals) |v| bytes += v.len;
         const base: [*]align(16) u8 = @ptrCast(@alignCast(@constCast(vals.ptr)));
-        gpa.free(base[0 .. n_out * @sizeOf([]const u8) + bytes + r.blobBytes(nk).len]);
+        gpa.free(base[0 .. n_out * @sizeOf([]const u8) + bytes + 8 + r.blobBytes(nk).len]);
     }
 };
 
