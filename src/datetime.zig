@@ -369,6 +369,9 @@ pub fn formatDateTime(allocator: std.mem.Allocator, timestamp: i64) ![]u8 {
 /// returned bytes sliced from the wrong offsets, e.g. "01/20/2026" gave day
 /// "26" instead of "20").
 pub fn applyStrftime(fmt: []const u8, date_str: []const u8, buf: *[64]u8) []const u8 {
+    // An empty value is NULL, and so is STRFTIME of it: not the format's
+    // literal characters (`/` for '%m/%d').
+    if (date_str.len == 0) return "";
     if (parseDateTime(date_str)) |ts| {
         return applyStrftimeParsed(fmt, DateTime.fromTimestamp(ts), buf);
     } else |_| {

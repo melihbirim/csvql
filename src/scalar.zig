@@ -17,6 +17,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const datetime = @import("datetime.zig");
 const arith = @import("arith.zig");
+const csv_mod = @import("csv.zig");
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -282,6 +283,51 @@ pub const ScalarSpec = union(enum) {
             .nested => |a| a.inner.colIdx(),
             .clock => 0,
             .arith => |e| e.firstCol(),
+        };
+    }
+
+    /// Whether DuckDB types this function's result as text (VARCHAR), so
+    /// ORDER BY compares it as a string: `'10' < '100' < '9'`. `is_text` is
+    /// text_columns.sample's answer for the input columns. String functions,
+    /// CAST AS VARCHAR and STRFTIME are text; LENGTH, math and CAST AS a
+    /// number are not; COALESCE, NULLIF, GREATEST, LEAST and CASE take the
+    /// type of their arguments, any text one making the result text.
+    pub fn resultIsText(self: ScalarSpec, is_text: []const bool) bool {
+        const colText = struct {
+            fn f(it: []const bool, c: usize) bool {
+                return c < it.len and it[c];
+            }
+        }.f;
+        const litText = struct {
+            fn f(s: []const u8) bool {
+                return !csv_mod.sniffsAsNumber(s);
+            }
+        }.f;
+        return switch (self) {
+            .upper, .lower, .trim, .ltrim, .rtrim, .reverse, .cast_text => true,
+            .substr, .left, .right, .repeat, .lpad, .rpad, .replace, .split_part, .concat => true,
+            .strftime, .dateadd, .clock => true,
+            .length, .position, .abs, .sign, .ceil, .floor, .mod_op, .math => false,
+            .cast_int, .cast_float, .datediff, .extract, .round_op, .arith, .is_null_check => false,
+            .coalesce => |a| for (a.cols()) |c| {
+                if (colText(is_text, c)) break true;
+            } else litText(a.fallback),
+            .nullif => |a| colText(is_text, a.col_idx),
+            .greatest, .least => |a| for (a.parts()) |p| switch (p) {
+                .col_idx => |c| if (colText(is_text, c)) break true,
+                .literal => |l| if (litText(l)) break true,
+            } else false,
+            .nested => |a| a.outer_fn != .length,
+            .case_when => |a| caseValueText(a.then_val, is_text) or caseValueText(a.else_val, is_text),
+        };
+    }
+
+    fn caseValueText(v: CaseValue, is_text: []const bool) bool {
+        return switch (v) {
+            .string_lit => true,
+            .numeric_lit => false,
+            .col_idx => |c| c < is_text.len and is_text[c],
+            .scalar => |s| s.resultIsText(is_text),
         };
     }
 
@@ -890,18 +936,12 @@ pub fn tryParseScalarAt(
         return .{ .extract = .{ .part = part_raw, .date_col = date_col } };
     }
 
-    // ── STRFTIME('fmt', date_col) (#133) ────────────────────────────────────
+    // ── STRFTIME('fmt', date_col) (#133), or DuckDB's STRFTIME(date_col, 'fmt')
     if (std.mem.eql(u8, fn_lower, "strftime")) {
-        const comma1 = std.mem.indexOfScalar(u8, args_str, ',') orelse return null;
-        const fmt_raw = std.mem.trim(u8, args_str[0..comma1], &std.ascii.whitespace);
-        const fmt = if (fmt_raw.len >= 2 and fmt_raw[0] == '\'' and fmt_raw[fmt_raw.len - 1] == '\'')
-            fmt_raw[1 .. fmt_raw.len - 1]
-        else
-            fmt_raw;
-        const date_str = std.mem.trim(u8, args_str[comma1 + 1 ..], &std.ascii.whitespace);
-        const date_col = try resolveCol(date_str, column_map, allocator) orelse
+        const a = try strftimeArgs(args_str);
+        const date_col = try resolveCol(a.col, column_map, allocator) orelse
             return error.ColumnNotFound;
-        return .{ .strftime = .{ .fmt = fmt, .date_col = date_col } };
+        return .{ .strftime = .{ .fmt = a.fmt, .date_col = date_col } };
     }
 
     return null; // not a recognized scalar function
@@ -1536,6 +1576,16 @@ fn positionSpec(allocator: Allocator, col_idx: usize, raw: []const u8) !ScalarSp
     if (std.mem.indexOf(u8, raw, "''") == null) return .{ .position = .{ .col_idx = col_idx, .needle = raw } };
     const needle = try std.mem.replaceOwned(u8, allocator, raw, "''", "'");
     return .{ .position = .{ .col_idx = col_idx, .needle = needle, .needle_owned = true } };
+}
+
+/// STRFTIME's two arguments in either order: SQLite's `('fmt', col)` or
+/// DuckDB's `(col, 'fmt')`. The quoted one is the format, returned without
+/// its quotes.
+pub fn strftimeArgs(args_str: []const u8) error{InvalidQuery}!struct { fmt: []const u8, col: []const u8 } {
+    const ab = try splitTwoArgs(args_str);
+    if (isQuoted(ab[0])) return .{ .fmt = ab[0][1 .. ab[0].len - 1], .col = ab[1] };
+    if (isQuoted(ab[1])) return .{ .fmt = ab[1][1 .. ab[1].len - 1], .col = ab[0] };
+    return error.InvalidQuery;
 }
 
 fn isQuoted(s: []const u8) bool {
