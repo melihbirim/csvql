@@ -2056,14 +2056,16 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             var key_buf: [32][]const u8 = undefined;
             const key_vals = if (c.keys.len <= key_buf.len) key_buf[0..c.keys.len] else try c.arena.alloc([]const u8, c.keys.len);
             for (c.key_midx, key_vals) |midx, *v| v.* = merged[midx];
-            var sr = try JoinSortRow.init(c.arena, c.keys, key_vals, c.rows.items.len);
+            // Words: the base record and the right rows (JoinLineSource), or
+            // the output values (ValuesSource).
+            const sr = try JoinSortRow.init(c.arena, if (c.lines) 2 else 1, c.keys, key_vals, c.rows.items.len);
             if (c.lines) {
-                sr.line = ctx.base_line.ptr;
-                sr.ext = if (ctx.n_steps > 1) @ptrCast((try c.arena.dupe(?*const [][]const u8, ctx.right_sel)).ptr) else if (ctx.right_sel[0]) |r| @ptrCast(r) else null;
+                sr.setWord(0, ctx.base_line.ptr);
+                sr.setWord(1, if (ctx.n_steps > 1) @ptrCast((try c.arena.dupe(?*const [][]const u8, ctx.right_sel)).ptr) else if (ctx.right_sel[0]) |r| @ptrCast(r) else null);
             } else {
                 const row = try c.arena.alloc([]const u8, n_out);
                 for (ctx.output_indices, row) |midx, *v| v.* = try c.keep(midx, merged[midx]);
-                sr.ext = @ptrCast(row.ptr);
+                sr.setWord(0, @ptrCast(row.ptr));
             }
             try c.rows.append(c.gpa, sr);
             return;
@@ -2124,8 +2126,9 @@ const JoinLineSource = struct {
         try s.vals.resize(s.gpa, self.total_w);
         const merged = s.vals.items;
         for (0..self.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
-        const one: [1]?*const [][]const u8 = .{@ptrCast(@alignCast(row.ext))};
-        const sel: []const ?*const [][]const u8 = if (self.right_ws.len == 1) &one else @as([*]const ?*const [][]const u8, @ptrCast(@alignCast(row.ext.?)))[0..self.right_ws.len];
+        const ext = row.word(1);
+        const one: [1]?*const [][]const u8 = .{@ptrCast(@alignCast(ext))};
+        const sel: []const ?*const [][]const u8 = if (self.right_ws.len == 1) &one else @as([*]const ?*const [][]const u8, @ptrCast(@alignCast(ext.?)))[0..self.right_ws.len];
         var at = self.base_w;
         for (self.right_ws, sel) |rw, r| {
             for (0..rw) |ci| merged[at + ci] = if (r) |rr| (if (ci < rr.len) rr.*[ci] else "") else "";
@@ -3057,7 +3060,12 @@ fn executeJoinImpl(
 
     if (buffered) {
         if (top) |*t| {
-            for (t.sorted()) |e| try collect.rows.append(allocator, .{ .meta = e.seq, .blob = undefined, .ext = @ptrCast(e.row.ptr) });
+            for (t.sorted()) |e| {
+                // No keys: only the word, its output values, before an empty blob.
+                const r = try JoinSortRow.init(collect.arena, 1, &.{}, &.{}, e.seq);
+                r.setWord(0, @ptrCast(e.row.ptr));
+                try collect.rows.append(allocator, r);
+            }
         }
         const rows = collect.rows.items;
         if (top == null and join_keys.items.len > 0) JoinSortRow.sort(join_keys.items, rows);
