@@ -446,6 +446,18 @@ pub fn executeParallelMapped(
                 }
             }
 
+            // A text key, or a number key the entries could not hold, sorts
+            // as rows (rowSort): each worker sorts its own and the runs
+            // merge in parallel. With LIMIT the SortLine top-K below keeps
+            // fewer rows.
+            if (query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256) {
+                const rk = [_]RawKey{.{ .col = order_by_raw_idx, .order = order_by.order, .nulls_first = order_by.nulls_first, .text = order_text }};
+                if (rowSort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, &rk, opts, &writer, output_file)) |_| return else |err| switch (err) {
+                    error.ChunkRetry => continue :retry,
+                    else => return err,
+                }
+            }
+
             var compact_failed = std.atomic.Value(bool).init(false); // only the entry sort sets it
             {
                 const late = try text_columns.WorkerLate.init(allocator, num_threads);

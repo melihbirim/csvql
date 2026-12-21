@@ -13942,10 +13942,10 @@ test "JOIN ORDER BY writes what the same sort of the base table writes" {
     }
 }
 
-test "parallel multi-key ORDER BY with text keys writes what the sequential engine writes" {
-    // Over the 10 MB parallel threshold. Text keys, more keys than an entry
-    // holds, and a number key with a value that is not a number all take
-    // the parallel row sort; LIMIT and OFFSET windows use its top-K heap.
+test "parallel ORDER BY with text keys writes what the sequential engine writes" {
+    // Over the 10 MB parallel threshold. Text keys (one or more), more keys
+    // than an entry holds, and a number key with a value that is not a
+    // number all take the parallel row sort; LIMIT and OFFSET windows use its top-K heap.
     // Keys mix short and long shared-prefix text, 0xFF bytes, NULLs, "",
     // pairs and -0; `m` is a number column until a text value well past the
     // type sample, which makes it text (the query runs again); `z` is text
@@ -13986,6 +13986,13 @@ test "parallel multi-key ORDER BY with text keys writes what the sequential engi
         "SELECT id, u FROM '{s}' ORDER BY u, n DESC, id OFFSET 259990",
         "SELECT id FROM '{s}' ORDER BY t, u LIMIT 0",
         "SELECT id, z FROM '{s}' ORDER BY z, id",
+        // One key: ties keep file order across the merged chunks.
+        "SELECT id, t FROM '{s}' ORDER BY t",
+        "SELECT * FROM '{s}' ORDER BY u DESC NULLS FIRST",
+        "SELECT id FROM '{s}' ORDER BY z DESC",
+        "SELECT id, n FROM '{s}' ORDER BY n NULLS FIRST",
+        "SELECT id, m FROM '{s}' ORDER BY m DESC",
+        "SELECT id, u FROM '{s}' WHERE n >= 0 ORDER BY t",
         "SELECT id, z FROM '{s}' ORDER BY z DESC, n LIMIT 50",
         // Each worker's heap cuts through rows tied on every key: the
         // earliest are kept, as the stable sort keeps them.
