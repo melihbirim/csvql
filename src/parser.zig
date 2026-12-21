@@ -145,8 +145,8 @@ pub const ArithComparison = struct {
     }
 
     pub fn evalRow(self: ArithComparison, row: std.StringHashMap([]const u8)) bool {
-        const l = (if (row.get(self.lhs_text)) |v| std.fmt.parseFloat(f64, std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.lhs.evalRow(row)) orelse return false;
-        const r = (if (row.get(self.rhs_text)) |v| std.fmt.parseFloat(f64, std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.rhs.evalRow(row)) orelse return false;
+        const l = (if (row.get(self.lhs_text)) |v| simd.parseFloatFast(std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.lhs.evalRow(row)) orelse return false;
+        const r = (if (row.get(self.rhs_text)) |v| simd.parseFloatFast(std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.rhs.evalRow(row)) orelse return false;
         return compareNums(self.operator, l, r);
     }
 
@@ -157,14 +157,27 @@ pub const ArithComparison = struct {
     }
 };
 
+/// A numeric comparison as DuckDB makes it: NaN equals NaN and is larger
+/// than every number. Plain IEEE comparisons are false against NaN, which
+/// dropped `nan` rows from `v > 100` and kept them out of `v = 'nan'`.
+pub fn numMatch(op: Operator, a: f64, b: f64) bool {
+    const o: std.math.Order = if (std.math.isNan(a))
+        (if (std.math.isNan(b)) .eq else .gt)
+    else if (std.math.isNan(b)) .lt else std.math.order(a, b);
+    return switch (op) {
+        .equal => o == .eq,
+        .not_equal => o != .eq,
+        .greater => o == .gt,
+        .greater_equal => o != .lt,
+        .less => o == .lt,
+        .less_equal => o != .gt,
+        else => unreachable,
+    };
+}
+
 fn compareNums(op: Operator, l: f64, r: f64) bool {
     return switch (op) {
-        .equal => l == r,
-        .not_equal => l != r,
-        .greater => l > r,
-        .greater_equal => l >= r,
-        .less => l < r,
-        .less_equal => l <= r,
+        .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => numMatch(op, l, r),
         else => false,
     };
 }
@@ -2232,16 +2245,11 @@ pub fn compareValues(comp: Comparison, candidate: []const u8) bool {
     // dividend, matching SQL's % operator semantics (not Zig's @mod, which
     // follows the divisor's sign).
     if (comp.mod_divisor) |divisor| {
-        const val = std.fmt.parseFloat(f64, candidate) catch return false;
+        const val = simd.parseFloatFast(candidate) catch return false;
         const expected = std.fmt.parseFloat(f64, comp.value) catch return false;
         const remainder = @rem(val, divisor);
         return switch (comp.operator) {
-            .equal => remainder == expected,
-            .not_equal => remainder != expected,
-            .greater => remainder > expected,
-            .greater_equal => remainder >= expected,
-            .less => remainder < expected,
-            .less_equal => remainder <= expected,
+            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => numMatch(comp.operator, remainder, expected),
             .like, .ilike, .between, .is_null, .is_not_null => unreachable,
         };
     }
@@ -2267,7 +2275,7 @@ pub fn compareValues(comp: Comparison, candidate: []const u8) bool {
     if (comp.operator == .between) {
         if (comp.numeric_value) |low| {
             const high = comp.between_high_num orelse return false;
-            const val = std.fmt.parseFloat(f64, candidate) catch return false;
+            const val = simd.parseFloatFast(candidate) catch return false;
             return val >= low and val <= high;
         } else {
             const high = comp.between_high orelse return false;
@@ -2285,24 +2293,14 @@ pub fn compareValues(comp: Comparison, candidate: []const u8) bool {
         if (simd.parseIntFast(candidate)) |candidate_int| {
             const candidate_num: f64 = @floatFromInt(candidate_int);
             return switch (comp.operator) {
-                .equal => candidate_num == expected,
-                .not_equal => candidate_num != expected,
-                .greater => candidate_num > expected,
-                .greater_equal => candidate_num >= expected,
-                .less => candidate_num < expected,
-                .less_equal => candidate_num <= expected,
+                .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => numMatch(comp.operator, candidate_num, expected),
                 .like, .ilike, .between, .is_null, .is_not_null => unreachable, // handled above
             };
         } else |_| {
             // Fall back to standard float parsing for decimals or parse errors
-            const candidate_num = std.fmt.parseFloat(f64, candidate) catch return false;
+            const candidate_num = simd.parseFloatFast(candidate) catch return false;
             return switch (comp.operator) {
-                .equal => candidate_num == expected,
-                .not_equal => candidate_num != expected,
-                .greater => candidate_num > expected,
-                .greater_equal => candidate_num >= expected,
-                .less => candidate_num < expected,
-                .less_equal => candidate_num <= expected,
+                .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => numMatch(comp.operator, candidate_num, expected),
                 .like, .ilike, .between, .is_null, .is_not_null => unreachable, // handled above
             };
         }

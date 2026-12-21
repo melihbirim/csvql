@@ -51,7 +51,7 @@ fn appendSortEntry(
     const sort_key_start = a.pos;
     _ = try a.append(sort_val);
     const sort_key_end = a.pos;
-    const numeric_key = if (text) std.math.nan(f64) else simd.parseFloatFast(a.data[sort_key_start..sort_key_end]) catch std.math.nan(f64);
+    const numeric_key = if (text) std.math.nan(f64) else simd.sortNumber(a.data[sort_key_start..sort_key_end]);
 
     const line_buf_start = a.pos;
     switch (format) {
@@ -370,12 +370,7 @@ pub fn executeMapped(
                                     continue;
                                 };
                                 matches = switch (comp.operator) {
-                                    .equal => val == threshold,
-                                    .not_equal => val != threshold,
-                                    .greater => val > threshold,
-                                    .greater_equal => val >= threshold,
-                                    .less => val < threshold,
-                                    .less_equal => val <= threshold,
+                                    .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                     .like => parser.matchLike(field_value, comp.value),
                                     .ilike => parser.matchILike(field_value, comp.value),
                                     .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
