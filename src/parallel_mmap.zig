@@ -398,8 +398,10 @@ pub fn executeParallelMapped(
                 }
             }
 
-            // Sort using hardware-aware strategy (radix/heap/comparison)
-            const limit: ?usize = if (query.limit >= 0) @intCast(query.limit) else null;
+            // Sort using hardware-aware strategy (radix/heap/comparison). With
+            // DISTINCT the duplicates go after the sort, so a LIMIT here kept
+            // too few rows: `SELECT DISTINCT * ... ORDER BY a LIMIT 5` wrote 3.
+            const limit: ?usize = if (query.limit >= 0 and !query.distinct) @intCast(query.limit) else null;
             const sorted = try fast_sort.sortEntries(
                 allocator,
                 all_entries,

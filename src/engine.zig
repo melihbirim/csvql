@@ -757,6 +757,19 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
             try spoolStdinTo(spool);
             return executeRetryingLateText(allocator, query, output_file, opts, spool);
         }
+        // ORDER BY needs every row before the first write, and
+        // executeFromStdin streams: it wrote rows in input order. Spool
+        // and sort on the sequential engine, as a file would.
+        if (query.order_by != null) {
+            const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
+            defer spool.close();
+            try spoolStdinTo(spool);
+            if (hasScalarSelectFunctions(query))
+                try executeSequential(allocator, query, spool, output_file, opts)
+            else
+                try executeOnFile(allocator, query, spool, output_file, opts);
+            return;
+        }
         try executeFromStdin(allocator, query, output_file, opts);
         return;
     }
@@ -12450,6 +12463,56 @@ test "text past the type sample makes the column text on every path" {
     }
 }
 
+test "DISTINCT with ORDER BY and LIMIT on the parallel path keeps LIMIT distinct rows" {
+    // The parallel sort cut to LIMIT rows before the duplicates were dropped,
+    // so a file with repeated rows wrote fewer than LIMIT.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("dup.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var w = f.writer(&buf);
+        try w.interface.writeAll("a,b,pad\n");
+        // 31 x 4 distinct rows, each repeated many times; over 10 MiB.
+        for (0..400_000) |i| {
+            try w.interface.print("{d},{d},padding-to-make-the-file-big\n", .{ i % 31, (i / 31) % 4 });
+        }
+        try w.interface.flush();
+    }
+    var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const in_path = try tmp.dir.realpath("dup.csv", &in_path_buf);
+    const sql = try std.fmt.allocPrint(allocator, "SELECT DISTINCT * FROM '{s}' ORDER BY a DESC LIMIT 6", .{in_path});
+    defer allocator.free(sql);
+
+    for ([_]usize{ 1, 2, 4 }) |threads| {
+        var query = try parser.parse(allocator, sql);
+        defer query.deinit();
+        const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+        defer out_file.close();
+        try execute(allocator, query, out_file, .{ .threads = threads });
+        try out_file.seekTo(0);
+        const out = try out_file.readToEndAlloc(allocator, 1024 * 1024);
+        defer allocator.free(out);
+        // Header, the four a=30 rows in any order, then two a=29 rows.
+        var lines = std.mem.splitScalar(u8, std.mem.trimRight(u8, out, "\n"), '\n');
+        try std.testing.expectEqualStrings("a,b,pad", lines.next().?);
+        var seen = [_]bool{false} ** 4;
+        var n: usize = 0;
+        while (lines.next()) |line| : (n += 1) {
+            const want_a: []const u8 = if (n < 4) "30," else "29,";
+            try std.testing.expect(std.mem.startsWith(u8, line, want_a));
+            if (n < 4) {
+                const b = line[3] - '0';
+                try std.testing.expect(!seen[b]);
+                seen[b] = true;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 6), n);
+    }
+}
+
 test "ORDER BY full sort on the parallel path: complete, ordered and quoted like the serial writer" {
     // Over 10 MiB so it takes parallel_mmap, no LIMIT so every row is written,
     // with more rows than one output batch so batch boundaries are crossed.
@@ -13596,6 +13659,7 @@ test "ORDER BY a function's result sorts it as DuckDB types it" {
         .{ "SELECT length(t) AS v, t FROM '{s}' ORDER BY v DESC, t", "v,t\n4,a100\n3,a10\n2,a9\n1,B\n1,b\n" },
         .{ "SELECT coalesce(n, 5) AS v FROM '{s}' ORDER BY v", "v\n3\n5\n9\n10\n100\n" },
         .{ "SELECT coalesce(t, 'x') AS v FROM '{s}' ORDER BY v", "v\nB\na10\na100\na9\nb\n" },
+        .{ "SELECT coalesce(n, 'x') AS v FROM '{s}' ORDER BY v", "v\n10\n100\n3\n9\nx\n" },
         .{ "SELECT strftime(d, '%m/%d') AS v FROM '{s}' ORDER BY v", "v\n01/05\n01/05\n02/01\n12/31\n\"\"\n" },
         .{ "SELECT strftime('%m/%d', d) AS v FROM '{s}' ORDER BY v DESC", "v\n12/31\n02/01\n01/05\n01/05\n\"\"\n" },
         .{ "SELECT strftime(d, '%Y') AS y, COUNT(*) FROM '{s}' GROUP BY strftime(d, '%Y') ORDER BY y", "y,COUNT(*)\n2022,1\n2023,1\n2024,2\n,1\n" },
@@ -13608,6 +13672,10 @@ test "ORDER BY a function's result sorts it as DuckDB types it" {
             return e;
         };
     }
+    // LENGTH is a number: 2 < 9 < 12, where text would give 12 < 2 < 9.
+    const got = try runQueryForTest(allocator, &tmp, "t\nabcdefghijkl\nab\nabcdefghi\n", "SELECT length(t) AS v FROM '{s}' ORDER BY v");
+    defer allocator.free(got);
+    try std.testing.expectEqualStrings("v\n2\n9\n12\n", got);
 }
 
 test "0b binary and NaN values read as DuckDB does on every path" {

@@ -303,6 +303,12 @@ pub const OrderBy = struct {
     }
 };
 
+/// Whether `operand` is `alias.column` (case-insensitive).
+fn qualifiedBy(operand: []const u8, alias: []const u8) bool {
+    return alias.len > 0 and operand.len > alias.len and operand[alias.len] == '.' and
+        std.ascii.eqlIgnoreCase(operand[0..alias.len], alias);
+}
+
 /// Describes a JOIN between two CSV files
 pub const JoinClause = struct {
     right_file: []u8,
@@ -1014,8 +1020,13 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
                 }
                 return error.InvalidJoinSyntax;
             };
-            const on_left_expr = std.mem.trim(u8, on_cond[0..eq_pos], &std.ascii.whitespace);
-            const on_right_expr = std.mem.trim(u8, on_cond[eq_pos + 1 ..], &std.ascii.whitespace);
+            var on_left_expr = std.mem.trim(u8, on_cond[0..eq_pos], &std.ascii.whitespace);
+            var on_right_expr = std.mem.trim(u8, on_cond[eq_pos + 1 ..], &std.ascii.whitespace);
+            // "ON b.id = a.id" names the joined table first; equality is
+            // symmetric, so put its operand on the right.
+            if (qualifiedBy(on_left_expr, right_info.alias) and !qualifiedBy(on_right_expr, right_info.alias)) {
+                std.mem.swap([]const u8, &on_left_expr, &on_right_expr);
+            }
 
             // Preserve the full ON operand (including alias prefix if present).
             // e.g. "a.dept_id" stays "a.dept_id", not stripped to "dept_id".
@@ -2481,4 +2492,22 @@ test "a doubled single quote in a WHERE literal is one quote (#257)" {
     var dq = try parse(allocator, "SELECT id FROM 't.csv' WHERE s = \"a''b\"");
     defer dq.deinit();
     try std.testing.expectEqualStrings("a''b", dq.where_expr.?.comparison.value);
+}
+
+test "JOIN ON names either table first" {
+    // "ON b.id = a.k" failed with JoinColumnNotFound: the engine looks the
+    // left operand up in the tables before the JOIN and the right one in
+    // the joined table. Equality is symmetric, so the parser swaps them.
+    const allocator = std.testing.allocator;
+    var q = try parse(allocator, "SELECT * FROM 'x.csv' a JOIN 'y.csv' b ON b.id = a.k JOIN 'z.csv' c ON C.id = b.id");
+    defer q.deinit();
+    try std.testing.expectEqualStrings("a.k", q.joins[0].left_col);
+    try std.testing.expectEqualStrings("b.id", q.joins[0].right_col);
+    try std.testing.expectEqualStrings("b.id", q.joins[1].left_col);
+    try std.testing.expectEqualStrings("c.id", q.joins[1].right_col);
+    // Already in order, or unqualified: unchanged.
+    var q2 = try parse(allocator, "SELECT * FROM 'x.csv' a JOIN 'y.csv' b ON k = id");
+    defer q2.deinit();
+    try std.testing.expectEqualStrings("k", q2.joins[0].left_col);
+    try std.testing.expectEqualStrings("id", q2.joins[0].right_col);
 }
