@@ -101,12 +101,21 @@ pub const Row = struct {
         return initIn(buf[8 * words ..], keys, vals, at);
     }
 
-    /// As init, with the output record `rec` before the blob (stored).
-    pub fn initRecord(a: Allocator, keys: []const Key, vals: []const []const u8, at: u64, rec: []const u8) !Row {
-        const buf = try a.alloc(u8, rec.len + 4 + blobLen(vals));
-        @memcpy(buf[0..rec.len], rec);
-        std.mem.writeInt(u32, buf[rec.len..][0..4], @intCast(rec.len), .little);
-        return initIn(buf[rec.len + 4 ..], keys, vals, at);
+    /// As init, with the output values that are not keys, `rest`, before
+    /// the blob (restValue): each a 4-byte length and its bytes, then their
+    /// total length. The keys are not copied twice.
+    pub fn initRest(a: Allocator, keys: []const Key, vals: []const []const u8, at: u64, rest: []const []const u8) !Row {
+        var n: usize = 0;
+        for (rest) |v| n += 4 + v.len;
+        const buf = try a.alloc(u8, n + 4 + blobLen(vals));
+        var pos: usize = 0;
+        for (rest) |v| {
+            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(v.len), .little);
+            @memcpy(buf[pos + 4 ..][0..v.len], v);
+            pos += 4 + v.len;
+        }
+        std.mem.writeInt(u32, buf[n..][0..4], @intCast(n), .little);
+        return initIn(buf[n + 4 ..], keys, vals, at);
     }
 
     /// Word `i` before the blob: its Source's data for the row.
@@ -228,11 +237,18 @@ pub const Row = struct {
         return p[0..n];
     }
 
-    /// The output record, with its newline, of a row made by initRecord
-    /// (RecordSource).
-    pub fn stored(self: Row) []const u8 {
-        const len = std.mem.readInt(u32, (self.blob - 4)[0..4], .little);
-        return (self.blob - 4 - len)[0..len];
+    /// The first of the values a row made by initRest keeps; restNext
+    /// gives each in turn.
+    pub fn restFirst(self: Row) [*]const u8 {
+        return self.blob - 4 - std.mem.readInt(u32, (self.blob - 4)[0..4], .little);
+    }
+
+    /// The value at `p` (from restFirst), and `p` moved to the next.
+    pub fn restNext(p: *[*]const u8) []const u8 {
+        const len = std.mem.readInt(u32, p.*[0..4], .little);
+        const v = p.*[4..][0..len];
+        p.* += 4 + len;
+        return v;
     }
 
     /// The row's record in `data` (the mapped input `line` points into):
@@ -295,16 +311,31 @@ pub const ValuesSource = struct {
     }
 };
 
-/// Rows made by initRecord: their output record, formatted as they were
-/// kept, so writing them reads nothing of the input.
-pub const RecordSource = struct {
-    pub fn source(self: *const RecordSource) Source {
+/// Where an output column's value is in a row made by initRest: key `idx`,
+/// or the next of its other values.
+pub const Slot = union(enum) { key: usize, rest };
+
+/// Rows made by initRest: their output values are kept, so writing them
+/// reads nothing of the input. `slots` has one per output column; `n_keys`
+/// is the number of keys.
+pub const KeptSource = struct {
+    slots: []const Slot,
+    n_keys: usize,
+    delimiter: u8,
+
+    pub fn source(self: *const KeptSource) Source {
         return .{ .ctx = self, .write = write };
     }
 
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
-        _ = ctx;
-        try buf.appendSlice(s.gpa, row.stored());
+        const self: *const KeptSource = @ptrCast(@alignCast(ctx));
+        try s.out.resize(s.gpa, self.slots.len);
+        var p = row.restFirst();
+        for (self.slots, s.out.items) |slot, *v| v.* = switch (slot) {
+            .key => |i| row.key(self.n_keys, i),
+            .rest => Row.restNext(&p),
+        };
+        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
     }
 };
 
