@@ -12263,6 +12263,56 @@ test "ORDER BY on the 1-thread mmap path writes the same bytes as the parallel p
     }
 }
 
+test "DISTINCT with ORDER BY and LIMIT on the parallel path keeps LIMIT distinct rows" {
+    // The parallel sort cut to LIMIT rows before the duplicates were dropped,
+    // so a file with repeated rows wrote fewer than LIMIT.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("dup.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var w = f.writer(&buf);
+        try w.interface.writeAll("a,b,pad\n");
+        // 31 x 4 distinct rows, each repeated many times; over 10 MiB.
+        for (0..400_000) |i| {
+            try w.interface.print("{d},{d},padding-to-make-the-file-big\n", .{ i % 31, (i / 31) % 4 });
+        }
+        try w.interface.flush();
+    }
+    var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const in_path = try tmp.dir.realpath("dup.csv", &in_path_buf);
+    const sql = try std.fmt.allocPrint(allocator, "SELECT DISTINCT * FROM '{s}' ORDER BY a DESC LIMIT 6", .{in_path});
+    defer allocator.free(sql);
+
+    for ([_]usize{ 1, 2, 4 }) |threads| {
+        var query = try parser.parse(allocator, sql);
+        defer query.deinit();
+        const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+        defer out_file.close();
+        try execute(allocator, query, out_file, .{ .threads = threads });
+        try out_file.seekTo(0);
+        const out = try out_file.readToEndAlloc(allocator, 1024 * 1024);
+        defer allocator.free(out);
+        // Header, the four a=30 rows in any order, then two a=29 rows.
+        var lines = std.mem.splitScalar(u8, std.mem.trimRight(u8, out, "\n"), '\n');
+        try std.testing.expectEqualStrings("a,b,pad", lines.next().?);
+        var seen = [_]bool{false} ** 4;
+        var n: usize = 0;
+        while (lines.next()) |line| : (n += 1) {
+            const want_a: []const u8 = if (n < 4) "30," else "29,";
+            try std.testing.expect(std.mem.startsWith(u8, line, want_a));
+            if (n < 4) {
+                const b = line[3] - '0';
+                try std.testing.expect(!seen[b]);
+                seen[b] = true;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 6), n);
+    }
+}
+
 test "ORDER BY full sort on the parallel path: complete, ordered and quoted like the serial writer" {
     // Over 10 MiB so it takes parallel_mmap, no LIMIT so every row is written,
     // with more rows than one output batch so batch boundaries are crossed.
