@@ -19,6 +19,10 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
 const text_columns = @import("text_columns.zig");
+const row_sort = @import("row_sort.zig");
+const ResolvedOrderKey = row_sort.Key;
+const JoinSortRow = row_sort.Row;
+const writeMergedJoinRuns = row_sort.writeMergedRuns;
 
 /// macOS libc sysctl accessor — resolved at link time via linkLibC().
 extern fn sysctlbyname(
@@ -139,16 +143,6 @@ fn csvFieldAtPos(line: []const u8, delimiter: u8, idx: usize) []const u8 {
     }
     return "";
 }
-
-/// Describes one ORDER BY key resolved to an output-column index.
-const ResolvedOrderKey = struct {
-    col_idx: usize,
-    order: parser.SortOrder,
-    nulls_first: bool = false,
-    /// The output column is text in DuckDB's typing (a text column, a text
-    /// MIN/MAX, SUBSTR or STRFTIME): compare strings, never numbers.
-    text: bool = false,
-};
 
 /// One ORDER BY key in executeSequential: read from the projected output row
 /// when the column is SELECTed, otherwise from the raw source record.
@@ -932,8 +926,9 @@ fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, o
     // parallel threshold, run on executeSequential's MultiKeyCtx.
     const multi_key_order = if (query.order_by) |ob| ob.secondary.len > 0 else false;
 
-    // Use parallel memory-mapped I/O for large files (2+ cores, no LIMIT unless ORDER BY)
-    if (query.offset == 0 and file_stat.size > 10 * 1024 * 1024 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
+    // Use parallel memory-mapped I/O for large files (2+ cores, no LIMIT unless
+    // ORDER BY). Of the parallel paths only the multi-key sort applies OFFSET.
+    if ((query.offset == 0 or multi_key_order) and file_stat.size > 10 * 1024 * 1024 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
         const num_threads = options_mod.effectiveThreadCount(opts);
         if (num_threads > 1) {
             if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, opts)) |_| {
@@ -1904,222 +1899,6 @@ const JoinCollect = struct {
 /// A merged-row column the sample typed as a number: its table's scope and
 /// its index within that table.
 const JoinLateKey = struct { midx: usize, scope: u16, col: usize };
-
-/// A collected JOIN row: output columns then hidden keys (`vals`), each
-/// ORDER BY key's value as a number (`nums`; NaN for a text column, an
-/// empty value or text), and its place in join order (`seq`). Parsing once
-/// here, not in every comparison, was most of a full sort's time.
-const JoinSortRow = struct {
-    vals: []const []const u8,
-    nums: []const f64,
-    seq: u64,
-    /// The first `fast_keys` keys as 8 bytes each that order as keyOrder
-    /// orders them (see fastKey), so most comparisons read nothing outside
-    /// the row. Bit i of `ok` says key i has one; bit i of `exact` says
-    /// equal values mean equal keys (a number, NULL, or text of up to 8
-    /// bytes with no NUL: its prefix is all of it).
-    kv: [fast_keys]u64 = .{ 0, 0, 0 },
-    ok: u8 = 0,
-    exact: u8 = 0,
-
-    const fast_keys = 3;
-
-    const Fast = struct { v: u64, ok: bool, exact: bool };
-
-    /// A key's 8 bytes. A NULL goes first or last as the key says, whatever
-    /// DESC is (as keyOrder); a number is its order-preserving bit pattern,
-    /// which no NULL value shares; text is its first 8 bytes, which order
-    /// it unless they are equal. A value of a number key that is not a
-    /// number compares by bytes in keyOrder, so it has none.
-    fn fastKey(k: ResolvedOrderKey, v: []const u8, num: f64) Fast {
-        if (v.len == 0) return .{ .v = if (k.nulls_first) 0 else std.math.maxInt(u64), .ok = true, .exact = true };
-        const desc = k.order == .desc;
-        if (k.text) {
-            var buf = [_]u8{0} ** 8;
-            const n = @min(v.len, 8);
-            @memcpy(buf[0..n], v[0..n]);
-            const p = std.mem.readInt(u64, &buf, .big);
-            // NULL takes 0 and all ones: a text value with those bytes is
-            // not exact, so the two never compare equal on `kv` alone.
-            const whole = v.len <= 8 and std.mem.indexOfScalar(u8, v, 0) == null and p != std.math.maxInt(u64);
-            return .{ .v = if (desc) ~p else p, .ok = true, .exact = whole };
-        }
-        if (std.math.isNan(num)) return .{ .v = 0, .ok = false, .exact = false };
-        return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
-    }
-
-    fn setFast(self: *JoinSortRow, keys: []const ResolvedOrderKey) void {
-        for (keys[0..@min(keys.len, fast_keys)], 0..) |k, i| {
-            const f = fastKey(k, self.vals[k.col_idx], self.nums[i]);
-            self.kv[i] = f.v;
-            if (f.ok) self.ok |= @as(u8, 1) << @intCast(i);
-            if (f.exact) self.exact |= @as(u8, 1) << @intCast(i);
-        }
-    }
-
-    /// keyOrder, deciding on `kv` where it can.
-    inline fn order(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) std.math.Order {
-        const n = @min(keys.len, fast_keys);
-        for (0..n) |i| {
-            const bit = @as(u8, 1) << @intCast(i);
-            if (a.ok & b.ok & bit == 0) return keyOrder(keys, a, b);
-            if (a.kv[i] != b.kv[i]) return std.math.order(a.kv[i], b.kv[i]);
-            if (a.exact & b.exact & bit == 0) return keyOrder(keys, a, b);
-        }
-        return if (keys.len <= fast_keys) .eq else keyOrder(keys, a, b);
-    }
-
-    /// RowSortCtx's order on precomputed numbers: NULLs (empty) first or
-    /// last as the key says, numbers by value when both are, else bytes.
-    fn keyOrder(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) std.math.Order {
-        for (keys, 0..) |k, ki| {
-            const av = a.vals[k.col_idx];
-            const bv = b.vals[k.col_idx];
-            if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
-            if (av.len == 0) continue;
-            const an = a.nums[ki];
-            const bn = b.nums[ki];
-            const o: std.math.Order = if (!std.math.isNan(an) and !std.math.isNan(bn))
-                std.math.order(an, bn)
-            else
-                std.mem.order(u8, av, bv);
-            if (o != .eq) return if (k.order == .desc) o.invert() else o;
-        }
-        return .eq;
-    }
-
-    /// keyOrder, then join order: a total order, so an unstable sort gives
-    /// the stable sort's result.
-    fn before(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) bool {
-        return switch (order(keys, a, b)) {
-            .lt => true,
-            .gt => false,
-            .eq => a.seq < b.seq,
-        };
-    }
-
-    fn sort(keys: []const ResolvedOrderKey, rows: []JoinSortRow) void {
-        std.sort.pdq(JoinSortRow, rows, keys, before);
-    }
-};
-
-/// Write sorted runs of JOIN rows in merged order, as CSV. The merge is cut
-/// into parts at rows sampled from the runs (as fast_sort.planMergeMulti);
-/// `threads` parts at a time are merged and formatted in parallel, then
-/// written in order. A lower run goes first on ties, so rows equal on every
-/// key keep the order of the chunks (file order), as the sequential stable
-/// sort does.
-fn writeMergedJoinRuns(
-    allocator: Allocator,
-    runs: []const []const JoinSortRow,
-    keys: []const ResolvedOrderKey,
-    n_out: usize,
-    delimiter: u8,
-    threads: usize,
-    output_file: std.fs.File,
-) !void {
-    var total: usize = 0;
-    for (runs) |r| total += r.len;
-    if (total == 0) return;
-    const part_rows: usize = 64 * 1024;
-    const parts = @max(threads, (total + part_rows - 1) / part_rows);
-
-    // Bounds: rows sampled from every run, sorted; part p starts at the
-    // first row of each run not below bound p.
-    var samples = std.ArrayListUnmanaged(JoinSortRow){};
-    defer samples.deinit(allocator);
-    const per_run = @min(64 * parts, total);
-    for (runs) |run| {
-        const n = @min(per_run, run.len);
-        for (0..n) |si| try samples.append(allocator, run[si * run.len / n]);
-    }
-    const Less = struct {
-        fn f(ks: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) bool {
-            return JoinSortRow.order(ks, a, b) == .lt;
-        }
-    };
-    std.sort.pdq(JoinSortRow, samples.items, keys, Less.f);
-    const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
-    defer allocator.free(cuts);
-    const Bound = struct {
-        row: JoinSortRow,
-        keys: []const ResolvedOrderKey,
-        fn order(b: @This(), e: JoinSortRow) std.math.Order {
-            return JoinSortRow.order(b.keys, b.row, e);
-        }
-    };
-    for (0..parts + 1) |p| for (runs, 0..) |run, r| {
-        cuts[p * runs.len + r] = if (p == 0)
-            0
-        else if (p == parts)
-            run.len
-        else
-            std.sort.lowerBound(JoinSortRow, run, Bound{ .row = samples.items[p * samples.items.len / parts], .keys = keys }, Bound.order);
-    };
-
-    const Part = struct {
-        runs: []const []const JoinSortRow,
-        keys: []const ResolvedOrderKey,
-        cuts: []const usize,
-        p: usize = 0,
-        n_out: usize,
-        delimiter: u8,
-        allocator: Allocator,
-        buf: std.ArrayList(u8) = .empty,
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            self.merge() catch |e| {
-                self.err = e;
-            };
-        }
-
-        fn merge(self: *@This()) !void {
-            const k = self.runs.len;
-            var heads: [256]usize = undefined;
-            var ends: [256]usize = undefined;
-            for (0..k) |r| {
-                heads[r] = self.cuts[self.p * k + r];
-                ends[r] = self.cuts[(self.p + 1) * k + r];
-            }
-            while (true) {
-                // Smallest head; on a tie the earlier run wins (strict lt).
-                var best: usize = k;
-                for (0..k) |r| {
-                    if (heads[r] == ends[r]) continue;
-                    if (best == k or JoinSortRow.order(self.keys, self.runs[r][heads[r]], self.runs[best][heads[best]]) == .lt) best = r;
-                }
-                if (best == k) return;
-                try csv.appendCsvRecord(&self.buf, self.allocator, self.runs[best][heads[best]].vals[0..self.n_out], self.delimiter);
-                heads[best] += 1;
-            }
-        }
-    };
-    const workers = try allocator.alloc(Part, threads);
-    defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .n_out = n_out, .delimiter = delimiter, .allocator = allocator };
-    defer for (workers) |*w| w.buf.deinit(allocator);
-    const handles = try allocator.alloc(std.Thread, threads);
-    defer allocator.free(handles);
-    var first: usize = 0;
-    while (first < parts) : (first += threads) {
-        const n = @min(threads, parts - first);
-        var spawned: usize = 0;
-        defer for (handles[0..spawned]) |t| t.join();
-        for (workers[0..n], 0..) |*w, i| {
-            w.p = first + i;
-            w.buf.clearRetainingCapacity();
-            handles[i] = try std.Thread.spawn(.{}, Part.run, .{w});
-            spawned += 1;
-        }
-        for (handles[0..spawned]) |t| t.join();
-        spawned = 0;
-        for (workers[0..n]) |*w| {
-            if (w.err) |e| return e;
-            try output_file.writeAll(w.buf.items);
-        }
-    }
-}
 
 /// The best `cap` rows of a JOIN in ORDER BY order, as a heap whose root is
 /// the worst row kept. Rows equal on every key keep join order (`seq`), so
@@ -14160,6 +13939,68 @@ test "JOIN ORDER BY writes what the same sort of the base table writes" {
                 };
             }
         }
+    }
+}
+
+test "parallel multi-key ORDER BY with text keys writes what the sequential engine writes" {
+    // Over the 10 MB parallel threshold. Text keys, more keys than an entry
+    // holds, and a number key with a value that is not a number all take
+    // the parallel row sort; LIMIT and OFFSET windows use its top-K heap.
+    // Keys mix short and long shared-prefix text, 0xFF bytes, NULLs, "",
+    // pairs and -0; `m` is a number column until a text value well past the
+    // type sample, which makes it text (the query runs again); `z` is text
+    // to DuckDB ("007"), so "10" sorts before "9".
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,t,n,m,u,z,pad\n");
+        var prng = std.Random.DefaultPrng.init(7);
+        const r = prng.random();
+        const texts = [_][]const u8{ "Tokyo", "Osaka", "Tokyo-Shinjuku-Nishi", "Tokyo-Shinjuku-Higashi", "\xff\xff\xff\xff\xff\xff\xff\xff", "\xff\xff\xff\xff\xff\xff\xff\xff\xff", "", "a", "\"x, y\"", "\"say \"\"hi\"\"\"", "zz" };
+        const nums = [_][]const u8{ "1", "-0", "0", "2.5", "", "10", "-3", "n/a", "1e2", "7" };
+        const zs = [_][]const u8{ "007", "10", "9", "100", "08" };
+        for (0..260_000) |i| {
+            const m: []const u8 = if (i == 150_000) "x9" else nums[r.uintLessThan(usize, 6)];
+            try w.print("{d},{s},{s},{s},{s},{s},padding-to-make-it-big-enough\n", .{ i, texts[r.uintLessThan(usize, texts.len)], nums[r.uintLessThan(usize, nums.len)], m, texts[r.uintLessThan(usize, texts.len)], zs[r.uintLessThan(usize, zs.len)] });
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 << 20);
+    const queries = [_][]const u8{
+        "SELECT id, t, n FROM '{s}' ORDER BY t, n DESC, id",
+        "SELECT * FROM '{s}' ORDER BY t DESC NULLS FIRST, u, id",
+        "SELECT id FROM '{s}' ORDER BY u, t",
+        "SELECT id, t FROM '{s}' ORDER BY n, t NULLS FIRST, u DESC, m, id",
+        "SELECT id, n FROM '{s}' ORDER BY n DESC NULLS FIRST, id",
+        "SELECT id, m FROM '{s}' ORDER BY m, id",
+        "SELECT id, t, u FROM '{s}' WHERE n > 1 ORDER BY t, u",
+        "SELECT id, t, u FROM '{s}' WHERE t LIKE 'Tokyo%' OR n = 7 ORDER BY u DESC, t",
+        "SELECT id, t FROM '{s}' ORDER BY t, id LIMIT 25",
+        "SELECT id, t FROM '{s}' ORDER BY t DESC, n LIMIT 40 OFFSET 1000",
+        "SELECT id, u FROM '{s}' ORDER BY u, n DESC, id OFFSET 259990",
+        "SELECT id FROM '{s}' ORDER BY t, u LIMIT 0",
+        "SELECT id, z FROM '{s}' ORDER BY z, id",
+        "SELECT id, z FROM '{s}' ORDER BY z DESC, n LIMIT 50",
+        // Each worker's heap cuts through rows tied on every key: the
+        // earliest are kept, as the stable sort keeps them.
+        "SELECT id, t FROM '{s}' ORDER BY t DESC, n DESC LIMIT 300 OFFSET 2",
+        "SELECT id, n FROM '{s}' ORDER BY n, id LIMIT 30 OFFSET 5",
+    };
+    for (queries) |sql| {
+        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        defer allocator.free(want);
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 4 });
+        defer allocator.free(got);
+        std.testing.expectEqualStrings(want, got) catch |e| {
+            std.debug.print("{s}\n", .{sql});
+            return e;
+        };
     }
 }
 
