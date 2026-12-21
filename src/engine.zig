@@ -2166,10 +2166,18 @@ const JoinWorkerCtx = struct {
     sort_keys: ?[]const ResolvedOrderKey = null,
     key_midx: []const usize = &.{},
     late: []const JoinLateKey = &.{},
+    /// ORDER BY with LIMIT: keep only this chunk's best `top_cap` rows
+    /// (OFFSET + LIMIT, output columns then the merged-row values at
+    /// `hidden`) in `top`, for the main thread to merge.
+    top_cap: ?usize = null,
+    hidden: []const usize = &.{},
+    top: ?JoinTopRows = null,
     rows_arena: ?std.heap.ArenaAllocator = null,
     rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
 
     fn freeRows(self: *JoinWorkerCtx) void {
+        if (self.top) |*t| t.deinit(self.parent_allocator);
+        self.top = null;
         self.rows.deinit(self.parent_allocator);
         self.rows = .empty;
         if (self.rows_arena) |*a| a.deinit();
@@ -2221,7 +2229,11 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         .produced = w.produced,
     };
     var collect: JoinCollect = undefined;
-    if (w.sort_keys != null) {
+    if (w.top_cap) |cap| {
+        w.top = .{ .cap = cap, .keys = w.sort_keys.?, .view = try wa.alloc([]const u8, w.output_indices.len + w.hidden.len) };
+        collect = .{ .arena = wa, .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .top = &w.top.?, .late = w.late, .text_opts = w.opts, .base_w = w.base_w };
+        ctx.collect = &collect;
+    } else if (w.sort_keys != null) {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
         collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
         ctx.collect = &collect;
@@ -2260,7 +2272,9 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     }
     // This loop reads past chunk_end to finish its last record.
     w.stop = @min(pos, w.data.len);
-    if (w.sort_keys) |keys| {
+    if (w.top) |*t| {
+        _ = t.sorted();
+    } else if (w.sort_keys) |keys| {
         w.rows = collect.rows;
         // Rows equal on every key keep file order in the chunk (seq).
         JoinSortRow.sort(keys, w.rows.items);
@@ -2814,14 +2828,20 @@ fn executeJoinImpl(
         collect.late = join_late.items;
     }
 
-    // ORDER BY without LIMIT or DISTINCT sorts on the workers and merges.
-    const parallel_sort = query.order_by != null and query.limit < 0 and !query.distinct;
+    // ORDER BY without LIMIT or DISTINCT sorts on the workers and merges;
+    // with LIMIT each worker keeps its best OFFSET + LIMIT rows (JoinTopRows)
+    // and the window is merged from those.
+    // A window past `max_top` rows is cut from the full sort instead: a heap
+    // that large compares far more than the sort does.
+    const max_top = 1 << 13;
+    const window: usize = if (query.limit >= 0) @as(usize, @intCast(query.limit)) + @as(usize, @intCast(@max(query.offset, 0))) else std.math.maxInt(usize);
+    const parallel_top = query.order_by != null and !query.distinct and window <= max_top;
+    const parallel_sort = query.order_by != null and !query.distinct and !parallel_top;
     parallel: {
-        if (buffered and !parallel_sort) break :parallel;
+        if (buffered and !parallel_sort and !parallel_top) break :parallel;
         if (opts.format != .csv) break :parallel;
         if (opts.no_input_header) break :parallel;
-        if (query.limit >= 0) break :parallel;
-        if (query.offset > 0) break :parallel;
+        if (!buffered and (query.limit >= 0 or query.offset > 0)) break :parallel;
         const nthreads = options_mod.effectiveThreadCount(opts);
         if (nthreads <= 1) break :parallel;
         if (nthreads > 256) break :parallel; // writeMergedJoinRuns merges up to 256 runs
@@ -2862,9 +2882,11 @@ fn executeJoinImpl(
                     .opts = late.opts(opts, i),
                     .parent_allocator = allocator,
                     .produced = &join_rows_produced,
-                    .sort_keys = if (parallel_sort) join_keys.items else null,
+                    .sort_keys = if (parallel_sort or parallel_top) join_keys.items else null,
                     .key_midx = key_midx.items,
                     .late = join_late.items,
+                    .top_cap = if (parallel_top) window else null,
+                    .hidden = hidden.items,
                 };
             }
             for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
@@ -2887,6 +2909,35 @@ fn executeJoinImpl(
                 }
                 return e;
             };
+            if (parallel_top) {
+                defer for (workers) |*wk| {
+                    wk.file.close();
+                    wk.freeRows();
+                };
+                // Each worker's rows are sorted; on a tie the earlier chunk
+                // wins, so ties keep file order as the sequential heap does.
+                const n_out = output_indices.items.len;
+                const rsc = RowSortCtx{ .keys = join_keys.items };
+                const heads = try aa.alloc(usize, nthreads);
+                @memset(heads, 0);
+                const start: usize = @intCast(@max(query.offset, 0));
+                const end = window;
+                var n: usize = 0;
+                while (n < end) : (n += 1) {
+                    var best: usize = nthreads;
+                    for (workers, 0..) |wk, r| {
+                        const h = wk.top.?.heap.items;
+                        if (heads[r] == h.len) continue;
+                        if (best == nthreads or RowSortCtx.lessThan(rsc, h[heads[r]].row, workers[best].top.?.heap.items[heads[best]].row)) best = r;
+                    }
+                    if (best == nthreads) break;
+                    if (n >= start) try writer.writeRecord(workers[best].top.?.heap.items[heads[best]].row[0..n_out]);
+                    heads[best] += 1;
+                }
+                try writer.finish();
+                try writer.flush();
+                return;
+            }
             if (parallel_sort) {
                 defer for (workers) |*wk| {
                     wk.file.close();
@@ -2896,7 +2947,37 @@ fn executeJoinImpl(
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
                 const src = JoinLineSource{ .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
-                try writeMergedJoinRuns(allocator, runs, join_keys.items, src.source(), nthreads, output_file);
+                if (query.limit < 0 and query.offset <= 0) {
+                    try writeMergedJoinRuns(allocator, runs, join_keys.items, src.source(), nthreads, output_file);
+                } else {
+                    // The OFFSET/LIMIT window: merge heads, earlier run first
+                    // on ties.
+                    const heads = try aa.alloc(usize, nthreads);
+                    @memset(heads, 0);
+                    var scratch = row_sort.Scratch.init(allocator);
+                    defer scratch.deinit();
+                    var buf: std.ArrayList(u8) = .empty;
+                    defer buf.deinit(allocator);
+                    const start: usize = @intCast(@max(query.offset, 0));
+                    var n: usize = 0;
+                    while (n < window) : (n += 1) {
+                        var best: usize = nthreads;
+                        for (runs, 0..) |l, r| {
+                            if (heads[r] == l.len) continue;
+                            if (best == nthreads or JoinSortRow.order(join_keys.items, l[heads[r]], runs[best][heads[best]]) == .lt) best = r;
+                        }
+                        if (best == nthreads) break;
+                        if (n >= start) {
+                            try JoinLineSource.write(&src, &scratch, runs[best][heads[best]], &buf);
+                            if (buf.items.len >= 1 << 20) {
+                                try output_file.writeAll(buf.items);
+                                buf.clearRetainingCapacity();
+                            }
+                        }
+                        heads[best] += 1;
+                    }
+                    try output_file.writeAll(buf.items);
+                }
                 try writer.finish();
                 try writer.flush();
                 return;
@@ -13979,6 +14060,13 @@ test "JOIN ORDER BY writes what the same sort of the base table writes" {
         // Ties on every key: file order, across the merged chunks too.
         "t",
         "n DESC",
+        // LIMIT and OFFSET windows: small ones from each worker's heap,
+        // cut through tied rows too; large ones from the full sort.
+        "t LIMIT 25",
+        "n DESC, t LIMIT 40 OFFSET 1000",
+        "t DESC NULLS FIRST LIMIT 9000 OFFSET 3",
+        "n, id OFFSET 219990",
+        "t LIMIT 0",
     };
     for (orders) |ob| {
         // "t, n DESC" -> "a.t, a.n DESC" for the join.
