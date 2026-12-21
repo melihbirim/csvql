@@ -129,8 +129,10 @@ const RawKey = struct {
 
 /// A worker's rows for rowSort. Without LIMIT a row keeps copies of its key
 /// values (copies made in file order sit together, so the sort reads less
-/// memory than it would in the mapped file) and its record in the mapped
-/// file, split again as it is written (row_sort.LineSource). With LIMIT a
+/// memory than it would in the mapped file) and either its record in the
+/// mapped file, split again as it is written (row_sort.LineSource), or,
+/// where the output is narrow (copy_out), its output record formatted, so
+/// the scan gives the file's pages back (row_sort.RecordSource). With LIMIT a
 /// kept row owns its key values and output values (ownRow), as the heap
 /// frees the rows it pushes out (row_sort.ValuesSource).
 const RowRun = struct {
@@ -146,10 +148,14 @@ const RowRun = struct {
     seq: u64 = 0,
     /// The row being offered to the heap, before it is known to be kept.
     scratch: std.heap.ArenaAllocator,
+    /// Without LIMIT: keep each row's output record (see the type's doc).
+    copy_out: bool = false,
+    rec_buf: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *RowRun, gpa: Allocator) void {
         if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys.len, self.output_indices.len);
         self.rows.deinit(gpa);
+        self.rec_buf.deinit(gpa);
         self.arena.deinit();
         self.scratch.deinit();
     }
@@ -173,6 +179,17 @@ const RowRun = struct {
         }
         var r = try row_sort.Row.init(self.arena.allocator(), self.keys, key_vals, at);
         r.line = line.ptr;
+        if (self.copy_out) {
+            const out = try sa.alloc([]const u8, self.output_indices.len);
+            for (self.output_indices, out) |c, *v| v.* = if (c < fields.len) simd.unescapeQuotedField(sa, line, fields[c]) else "";
+            self.rec_buf.clearRetainingCapacity();
+            try csv.appendCsvRecord(&self.rec_buf, ctx.allocator, out, ctx.delimiter);
+            const rec = self.rec_buf.items;
+            const stored = try self.arena.allocator().alloc(u8, 4 + rec.len);
+            std.mem.writeInt(u32, stored[0..4], @intCast(rec.len), .little);
+            @memcpy(stored[4..], rec);
+            r.ext = @ptrCast(stored.ptr);
+        }
         try self.rows.append(ctx.allocator, r);
     }
 
@@ -1221,6 +1238,8 @@ fn rowSort(
     defer allocator.free(keys);
     for (raw_keys, keys) |rk, *k| k.* = .{ .col_idx = rk.col, .order = rk.order, .nulls_first = rk.nulls_first, .text = rk.text };
     const cap: ?usize = if (query.limit >= 0) @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit)) else null;
+    const copy_out = cap == null and chunks.len > 0 and
+        try narrowOutput(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter);
 
     const num_threads = chunks.len;
     var failed = std.atomic.Value(bool).init(false); // set only by the entry sort
@@ -1242,6 +1261,7 @@ fn rowSort(
             .raw_keys = raw_keys,
             .output_indices = output_indices,
             .cap = cap,
+            .copy_out = copy_out,
         };
         contexts[i] = SortWorkerContext{
             .data = data,
@@ -1277,7 +1297,8 @@ fn rowSort(
 
     const line_src = row_sort.LineSource{ .data = data, .output_indices = output_indices, .delimiter = opts.delimiter };
     const values_src = row_sort.ValuesSource{ .n = output_indices.len, .delimiter = opts.delimiter };
-    const src = if (cap == null) line_src.source() else values_src.source();
+    const record_src = row_sort.RecordSource{};
+    const src = if (copy_out) record_src.source() else if (cap == null) line_src.source() else values_src.source();
     try writer.flush(); // the header goes out before any row
     if (query.limit < 0 and query.offset == 0)
         return row_sort.writeMergedRuns(allocator, lists, keys, src, num_threads, output_file);
@@ -1570,37 +1591,83 @@ fn fillPayload(words: []u64, fields: []const []const u8, output_indices: []const
 
 const payload_none: u8 = 0xFF;
 
+/// Rows sampled at evenly spaced points of the file (not only at its start,
+/// where values such as row ids are shorter than further on), up to 256 at
+/// each point, without their line ends.
+const SampleRows = struct {
+    data: []const u8,
+    start: usize,
+    end: usize,
+    delimiter: u8,
+    point: usize = 0,
+    pos: usize = 0,
+    taken: usize = 0,
+
+    const points = 16;
+
+    fn next(self: *SampleRows) ?[]const u8 {
+        while (self.point < points) {
+            if (self.taken == 0 and self.pos == 0) {
+                var pos = self.start + (self.end - self.start) / points * self.point;
+                // Start at a record boundary, except at the very start.
+                if (self.point > 0) pos = (csv.findRecordEnd(self.data, pos, self.delimiter) orelse self.end) + 1;
+                self.pos = pos;
+            }
+            while (self.pos < self.end and self.taken < 256) {
+                const rec_end = csv.findRecordEnd(self.data, self.pos, self.delimiter) orelse self.end;
+                var line = self.data[self.pos..@min(rec_end, self.end)];
+                self.pos = rec_end + 1;
+                if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                if (line.len == 0) continue;
+                self.taken += 1;
+                return line;
+            }
+            self.point += 1;
+            self.pos = 0;
+            self.taken = 0;
+        }
+        return null;
+    }
+};
+
+/// Whether sampled rows' output records take at most half the bytes of
+/// their lines, so a full sort keeps them (RowRun.copy_out) and gives the
+/// mapped file back as it scans: a narrow SELECT then holds far less than
+/// the file, where a wide one would hold about as much again.
+fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !bool {
+    var splitter = simd.FieldSplitter.init(allocator);
+    defer splitter.deinit();
+    var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
+    var line_bytes: usize = 0;
+    var out_bytes: usize = 0;
+    while (sample.next()) |line| {
+        const fields = try splitter.split(line, delimiter);
+        line_bytes += line.len + 1;
+        out_bytes += output_indices.len + 4; // delimiters and newline, and the stored length
+        for (output_indices) |c| {
+            if (c < fields.len) out_bytes += fields[c].len;
+        }
+    }
+    return line_bytes > 0 and out_bytes * 2 <= line_bytes;
+}
+
 /// Payload words for a query: the fewest (2 or 4) that hold nearly every
-/// sampled row's output record, or 0 when the output is too wide or needs
-/// quoting too often, so carrying it would only slow the sort. Rows are
-/// sampled at evenly spaced points of the file, not only at its start,
-/// where values such as row ids are shorter than further on.
+/// sampled row's output record (SampleRows), or 0 when the output is too
+/// wide or needs quoting too often, so carrying it would only slow the sort.
 fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !usize {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var buf: [max_payload_words * 8]u8 = undefined;
     var rows: usize = 0;
     var fit = [_]usize{ 0, 0 }; // within 2 words, within 4 words
-    const points = 16;
-    for (0..points) |p| {
-        var pos = start + (end - start) / points * p;
-        // Start at a record boundary, except at the very start.
-        if (p > 0) pos = (csv.findRecordEnd(data, pos, delimiter) orelse end) + 1;
-        var taken: usize = 0;
-        while (pos < end and taken < 256) {
-            const rec_end = csv.findRecordEnd(data, pos, delimiter) orelse end;
-            var line = data[pos..@min(rec_end, end)];
-            pos = rec_end + 1;
-            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (line.len == 0) continue;
-            taken += 1;
-            const fields = try splitter.split(line, delimiter);
-            if (formatInline(buf[0 .. 4 * 8 - 1], fields, output_indices, delimiter)) |n| {
-                if (n <= 2 * 8 - 1) fit[0] += 1;
-                fit[1] += 1;
-            }
+    var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
+    while (sample.next()) |line| {
+        rows += 1;
+        const fields = try splitter.split(line, delimiter);
+        if (formatInline(buf[0 .. 4 * 8 - 1], fields, output_indices, delimiter)) |n| {
+            if (n <= 2 * 8 - 1) fit[0] += 1;
+            fit[1] += 1;
         }
-        rows += taken;
     }
     if (rows == 0) return 0;
     if (fit[0] * 100 >= rows * 95) return 2;
@@ -1624,8 +1691,10 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
     defer eval_wide.deinit(ctx.allocator);
 
     // A full sort writes its rows from the file afterwards, so only a
-    // LIMIT's top-K gives its pages back as it goes.
-    var release = file_map.Releaser.init(if (ctx.query.limit >= 0) ctx.data else &.{}, ctx.chunk.start);
+    // LIMIT's top-K, or rows that keep their output (copy_out), give its
+    // pages back as they go.
+    const copies = if (ctx.row_run) |run| run.copy_out else false;
+    var release = file_map.Releaser.init(if (ctx.query.limit >= 0 or copies) ctx.data else &.{}, ctx.chunk.start);
     var line_start: usize = 0;
     while (line_start < chunk_data.len) {
         release.at(chunk_data.ptr + line_start);

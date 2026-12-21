@@ -40,7 +40,8 @@ pub const Row = struct {
     /// Where the row's record starts in the mapped input (LineSource,
     /// JoinLineSource); unused where `ext` holds the output values.
     line: [*]const u8 = undefined,
-    /// The source's data for the row: a JOIN's right rows, or the values.
+    /// The source's data for the row: a JOIN's right rows, the values, or
+    /// the output record (RecordSource).
     ext: ?*const anyopaque = null,
 
     const fast_keys = 3;
@@ -205,6 +206,13 @@ pub const Row = struct {
         return p[0..n];
     }
 
+    /// The output record of a row whose `ext` holds it (RecordSource): a
+    /// 4-byte length, then the record with its newline.
+    pub fn stored(self: Row) []const u8 {
+        const p: [*]const u8 = @ptrCast(self.ext.?);
+        return p[4..][0..std.mem.readInt(u32, p[0..4], .little)];
+    }
+
     /// The row's record in `data` (the mapped input `line` points into):
     /// from `line` to the record's end, less a trailing CR.
     pub fn record(self: Row, data: []const u8, delimiter: u8) []const u8 {
@@ -262,6 +270,19 @@ pub const ValuesSource = struct {
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const ValuesSource = @ptrCast(@alignCast(ctx));
         try csv.appendCsvRecord(buf, s.gpa, row.values(self.n), self.delimiter);
+    }
+};
+
+/// Rows whose `ext` holds their output record, formatted as they were
+/// kept, so writing them reads nothing of the input.
+pub const RecordSource = struct {
+    pub fn source(self: *const RecordSource) Source {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
+        _ = ctx;
+        try buf.appendSlice(s.gpa, row.stored());
     }
 };
 
