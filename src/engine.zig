@@ -13386,6 +13386,7 @@ test "ORDER BY a function's result sorts it as DuckDB types it" {
         .{ "SELECT length(t) AS v, t FROM '{s}' ORDER BY v DESC, t", "v,t\n4,a100\n3,a10\n2,a9\n1,B\n1,b\n" },
         .{ "SELECT coalesce(n, 5) AS v FROM '{s}' ORDER BY v", "v\n3\n5\n9\n10\n100\n" },
         .{ "SELECT coalesce(t, 'x') AS v FROM '{s}' ORDER BY v", "v\nB\na10\na100\na9\nb\n" },
+        .{ "SELECT coalesce(n, 'x') AS v FROM '{s}' ORDER BY v", "v\n10\n100\n3\n9\nx\n" },
         .{ "SELECT strftime(d, '%m/%d') AS v FROM '{s}' ORDER BY v", "v\n01/05\n01/05\n02/01\n12/31\n\"\"\n" },
         .{ "SELECT strftime('%m/%d', d) AS v FROM '{s}' ORDER BY v DESC", "v\n12/31\n02/01\n01/05\n01/05\n\"\"\n" },
         .{ "SELECT strftime(d, '%Y') AS y, COUNT(*) FROM '{s}' GROUP BY strftime(d, '%Y') ORDER BY y", "y,COUNT(*)\n2022,1\n2023,1\n2024,2\n,1\n" },
@@ -13398,6 +13399,10 @@ test "ORDER BY a function's result sorts it as DuckDB types it" {
             return e;
         };
     }
+    // LENGTH is a number: 2 < 9 < 12, where text would give 12 < 2 < 9.
+    const got = try runQueryForTest(allocator, &tmp, "t\nabcdefghijkl\nab\nabcdefghi\n", "SELECT length(t) AS v FROM '{s}' ORDER BY v");
+    defer allocator.free(got);
+    try std.testing.expectEqualStrings("v\n2\n9\n12\n", got);
 }
 
 test "0b binary and NaN values read as DuckDB does on every path" {
