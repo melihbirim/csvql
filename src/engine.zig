@@ -2051,18 +2051,18 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             // Key values are copied: the sort reads them, and copies made in
             // join order sit together, where the mapped file's are spread over
             // all of it.
-            const key_vals = try c.arena.alloc([]const u8, c.keys.len);
-            for (c.key_midx, key_vals) |midx, *v| v.* = try c.arena.dupe(u8, merged[midx]);
-            var sr = JoinSortRow{ .key_vals = key_vals.ptr, .seq = c.rows.items.len };
+            var key_buf: [32][]const u8 = undefined;
+            const key_vals = if (c.keys.len <= key_buf.len) key_buf[0..c.keys.len] else try c.arena.alloc([]const u8, c.keys.len);
+            for (c.key_midx, key_vals) |midx, *v| v.* = merged[midx];
+            var sr = try JoinSortRow.init(c.arena, c.keys, key_vals, c.rows.items.len);
             if (c.lines) {
-                sr.line = ctx.base_line;
+                sr.line = ctx.base_line.ptr;
                 sr.ext = if (ctx.n_steps > 1) @ptrCast((try c.arena.dupe(?*const [][]const u8, ctx.right_sel)).ptr) else if (ctx.right_sel[0]) |r| @ptrCast(r) else null;
             } else {
                 const row = try c.arena.alloc([]const u8, n_out);
                 for (ctx.output_indices, row) |midx, *v| v.* = try c.keep(midx, merged[midx]);
                 sr.ext = @ptrCast(row.ptr);
             }
-            sr.setFast(c.keys);
             try c.rows.append(c.gpa, sr);
             return;
         }
@@ -2104,6 +2104,8 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
 /// split again, each step's right row (empty for a LEFT JOIN miss), then
 /// the output columns of that merged row.
 const JoinLineSource = struct {
+    /// The mapped base table.
+    data: []const u8,
     base_w: usize,
     total_w: usize,
     right_ws: []const usize,
@@ -2116,7 +2118,7 @@ const JoinLineSource = struct {
 
     fn write(ctx: *const anyopaque, s: *row_sort.Scratch, row: JoinSortRow, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const JoinLineSource = @ptrCast(@alignCast(ctx));
-        const rec = try s.split(row.line, self.delimiter);
+        const rec = try s.split(row.record(self.data, self.delimiter), self.delimiter);
         try s.vals.resize(s.gpa, self.total_w);
         const merged = s.vals.items;
         for (0..self.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
@@ -2946,7 +2948,7 @@ fn executeJoinImpl(
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
-                const src = JoinLineSource{ .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
+                const src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
                 if (query.limit < 0 and query.offset <= 0) {
                     try writeMergedJoinRuns(allocator, runs, join_keys.items, src.source(), nthreads, output_file);
                 } else {
@@ -3053,7 +3055,7 @@ fn executeJoinImpl(
 
     if (buffered) {
         if (top) |*t| {
-            for (t.sorted()) |e| try collect.rows.append(allocator, .{ .key_vals = e.row.ptr, .ext = @ptrCast(e.row.ptr), .seq = e.seq });
+            for (t.sorted()) |e| try collect.rows.append(allocator, .{ .meta = e.seq, .blob = undefined, .ext = @ptrCast(e.row.ptr) });
         }
         const rows = collect.rows.items;
         if (top == null and join_keys.items.len > 0) JoinSortRow.sort(join_keys.items, rows);
