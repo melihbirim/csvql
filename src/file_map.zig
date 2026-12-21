@@ -34,6 +34,45 @@ const win = struct {
     extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: *const anyopaque) callconv(.winapi) windows.BOOL;
 };
 
+/// Gives back a worker's mapped pages once it has read past them, so the
+/// mapped file does not count whole in the process's memory: a scan of a
+/// 1 GB file held 1 GB of file pages to the end. The pages stay in the OS
+/// cache; a slice kept into a released page reads it again from there, so
+/// releasing never changes what is read, only what it costs to read it
+/// again. Call `at` with the worker's read position, in or out of `data`.
+pub const Releaser = struct {
+    data: []const u8,
+    /// Offset in `data` below which this worker's pages are released.
+    from: usize,
+
+    /// Bytes read between releases: one madvise per step.
+    const step = 16 << 20;
+
+    pub fn init(data: []const u8, start: usize) Releaser {
+        return .{ .data = data, .from = start };
+    }
+
+    /// The worker has read up to `p`. Ignored where `p` is not in `data`
+    /// (a pread or seam buffer).
+    pub inline fn at(self: *Releaser, p: [*]const u8) void {
+        const off = @intFromPtr(p) -% @intFromPtr(self.data.ptr);
+        if (off <= self.data.len and off -% self.from >= step and off > self.from) self.release(off);
+    }
+
+    fn release(self: *Releaser, off: usize) void {
+        if (builtin.os.tag == .windows) return;
+        const page = std.heap.pageSize();
+        const base = @intFromPtr(self.data.ptr);
+        const lo = std.mem.alignForward(usize, base + self.from, page);
+        const hi = std.mem.alignBackward(usize, base + off, page);
+        if (hi > lo) {
+            const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(lo);
+            std.posix.madvise(ptr, hi - lo, std.posix.MADV.DONTNEED) catch {};
+        }
+        self.from = off;
+    }
+};
+
 /// Map `size` bytes of `file` read-only. Release with `unmap`.
 /// A zero-length file yields an empty slice (neither OS can map 0 bytes).
 pub fn map(file: std.fs.File, size: u64) ![]const u8 {
@@ -85,4 +124,46 @@ test "map of an empty file is an empty slice" {
     const data = try map(f, 0);
     defer unmap(data);
     try std.testing.expectEqual(@as(usize, 0), data.len);
+}
+
+test "Releaser gives pages back and they read the same again" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 3 * Releaser.step + 12345;
+    {
+        const f = try tmp.dir.createFile("big.bin", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var written: usize = 0;
+        while (written < n) {
+            const len = @min(buf.len, n - written);
+            for (buf[0..len], written..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
+            try f.writeAll(buf[0..len]);
+            written += len;
+        }
+    }
+    const f = try tmp.dir.openFile("big.bin", .{});
+    defer f.close();
+    const data = try map(f, n);
+    defer unmap(data);
+    var r = Releaser.init(data, 100);
+    var sum: u64 = 0;
+    for (0..n) |i| {
+        r.at(data.ptr + i);
+        sum +%= data[i];
+    }
+    try std.testing.expect(r.from > 2 * Releaser.step);
+    // Pointers outside the mapping are ignored.
+    const other = [_]u8{0} ** 8;
+    const before = r.from;
+    r.at(&other);
+    try std.testing.expectEqual(before, r.from);
+    // Every byte, released or not, reads as written.
+    var again: u64 = 0;
+    for (data, 0..) |b, i| {
+        try std.testing.expectEqual(@as(u8, @truncate(i *% 2654435761 >> 7)), b);
+        again +%= b;
+    }
+    try std.testing.expectEqual(sum, again);
 }

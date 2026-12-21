@@ -1474,6 +1474,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
     defer splitter.deinit();
 
     var file_pos: usize = ctx.chunk_start;
+    var release = file_map.Releaser.init(ctx.mapped orelse &.{}, ctx.chunk_start);
     while (file_pos < ctx.chunk_end) {
         var work: []const u8 = undefined;
         if (ctx.mapped) |m| {
@@ -1504,6 +1505,7 @@ fn scalarProcessChunk(ctx: *ScalarWorkerCtx) !void {
 
         var scan: usize = 0;
         while (scan < work.len) {
+            release.at(work.ptr + scan);
             // Fused single-pass scan (same technique as scalarAggWorkerScan
             // and gbWorkerScan, #139 follow-up): finds the record end, every
             // delimiter position, and whether a quote is present in one SIMD
@@ -6425,6 +6427,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
     defer unescape_arena.deinit();
 
     var file_pos: usize = ctx.chunk_start;
+    var release = file_map.Releaser.init(ctx.mapped orelse &.{}, ctx.chunk_start);
     while (file_pos < ctx.chunk_end) {
         var work: []const u8 = undefined;
         if (ctx.mapped) |m| {
@@ -6455,6 +6458,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
 
         var scan: usize = 0;
         while (scan < work.len) {
+            release.at(work.ptr + scan);
             // Fused single-pass scan (same technique as scalarAggWorkerScan,
             // #139 follow-up): finds the record end, every delimiter
             // position, and whether a quote is present in one SIMD sweep,
@@ -6674,6 +6678,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
     defer unescape_arena.deinit();
 
     var file_pos: usize = ctx.chunk_start;
+    var release = file_map.Releaser.init(ctx.mapped orelse &.{}, ctx.chunk_start);
     while (file_pos < ctx.chunk_end) {
         var work: []const u8 = undefined;
         if (ctx.mapped) |m| {
@@ -6706,6 +6711,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
 
         var scan: usize = 0;
         while (scan < work.len) {
+            release.at(work.ptr + scan);
             // Fused single-pass scan (#139 follow-up): finds the record end,
             // every comma position, and whether a quote is present all in
             // one SIMD sweep, replacing findRecordEnd's own newline+quote
@@ -14086,6 +14092,60 @@ test "JOIN ORDER BY writes what the same sort of the base table writes" {
                 defer allocator.free(got);
                 std.testing.expectEqualStrings(want, got) catch |e| {
                     std.debug.print("threads={d}: {s}\n", .{ threads, sql });
+                    return e;
+                };
+            }
+        }
+    }
+}
+
+test "streamed scan writes what one thread writes, and finishes a file of quoted newlines" {
+    // Over 30 MB: the scan is written piece by piece as workers finish
+    // (parallel_mmap.streamScan). The first part is plain rows, so its
+    // pieces stream; quoted fields holding newlines and lines that look
+    // like records then start, so a planned piece start lands inside one
+    // and the rest of the file runs in checked chunks (finishScan). The
+    // output must be what one thread writes, as CSV, JSON and JSONL.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,t,n\n");
+        var prng = std.Random.DefaultPrng.init(11);
+        const r = prng.random();
+        for (0..900_000) |i| {
+            const n = r.uintLessThan(u32, 100);
+            if (i < 600_000) {
+                try w.print("{d},plain-{d}-padding-padding,{d}\n", .{ i, i, n });
+            } else if (r.uintLessThan(u32, 4) == 0) {
+                try w.print("{d},\"one\n{d},looks,like a row\n\"\"q\"\" end\",{d}\n", .{ i, i, n });
+            } else {
+                try w.print("{d},plain-{d},{d}\n", .{ i, i, n });
+            }
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 30 << 20);
+    const queries = [_][]const u8{
+        "SELECT * FROM '{s}'",
+        "SELECT id, n FROM '{s}' WHERE n > 50",
+        "SELECT t FROM '{s}' WHERE n < 3",
+        "SELECT id FROM '{s}' WHERE n > 1000",
+    };
+    for (queries) |sql| {
+        for ([_]options_mod.OutputFormat{ .csv, .json, .jsonl }) |format| {
+            const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1, .format = format });
+            defer allocator.free(want);
+            for ([_]usize{ 2, 4 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads, .format = format });
+                defer allocator.free(got);
+                std.testing.expectEqualStrings(want, got) catch |e| {
+                    std.debug.print("threads={d} format={s}: {s}\n", .{ threads, @tagName(format), sql });
                     return e;
                 };
             }
