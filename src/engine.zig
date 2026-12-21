@@ -1880,10 +1880,25 @@ const JoinCollect = struct {
     /// ORDER BY with LIMIT and no DISTINCT: only the first OFFSET + LIMIT
     /// rows in sort order are kept, not every joined row.
     top: ?*JoinTopRows = null,
+    /// Values that outlive the query need no copy: right-table values (merged
+    /// index `base_w` and up, arena-owned for the whole query) and, on the
+    /// parallel path, base values that point into the mapped file
+    /// (`base_data`). Others are only valid for their base row.
+    base_w: usize = std.math.maxInt(usize),
+    base_data: []const u8 = &.{},
     /// Number-typed ORDER BY source columns, checked for text past the type
     /// sample (text_columns.lateText) before a row is kept.
     late: []const JoinLateKey = &.{},
     text_opts: options_mod.Options = .{},
+
+    /// `v`, merged-row column `midx`, as a slice that lives as long as the
+    /// collected rows: copied unless it already does.
+    fn keep(c: *const JoinCollect, midx: usize, v: []const u8) ![]const u8 {
+        if (midx >= c.base_w) return v;
+        const d = c.base_data;
+        if (d.len > 0 and @intFromPtr(v.ptr) >= @intFromPtr(d.ptr) and @intFromPtr(v.ptr) + v.len <= @intFromPtr(d.ptr) + d.len) return v;
+        return c.arena.dupe(u8, v);
+    }
 };
 
 /// A merged-row column the sample typed as a number: its table's scope and
@@ -1898,6 +1913,61 @@ const JoinSortRow = struct {
     vals: []const []const u8,
     nums: []const f64,
     seq: u64,
+    /// The first `fast_keys` keys as 8 bytes each that order as keyOrder
+    /// orders them (see fastKey), so most comparisons read nothing outside
+    /// the row. Bit i of `ok` says key i has one; bit i of `exact` says
+    /// equal values mean equal keys (a number, NULL, or text of up to 8
+    /// bytes with no NUL: its prefix is all of it).
+    kv: [fast_keys]u64 = .{ 0, 0, 0 },
+    ok: u8 = 0,
+    exact: u8 = 0,
+
+    const fast_keys = 3;
+
+    const Fast = struct { v: u64, ok: bool, exact: bool };
+
+    /// A key's 8 bytes. A NULL goes first or last as the key says, whatever
+    /// DESC is (as keyOrder); a number is its order-preserving bit pattern,
+    /// which no NULL value shares; text is its first 8 bytes, which order
+    /// it unless they are equal. A value of a number key that is not a
+    /// number compares by bytes in keyOrder, so it has none.
+    fn fastKey(k: ResolvedOrderKey, v: []const u8, num: f64) Fast {
+        if (v.len == 0) return .{ .v = if (k.nulls_first) 0 else std.math.maxInt(u64), .ok = true, .exact = true };
+        const desc = k.order == .desc;
+        if (k.text) {
+            var buf = [_]u8{0} ** 8;
+            const n = @min(v.len, 8);
+            @memcpy(buf[0..n], v[0..n]);
+            const p = std.mem.readInt(u64, &buf, .big);
+            // NULL takes 0 and all ones: a text value with those bytes is
+            // not exact, so the two never compare equal on `kv` alone.
+            const whole = v.len <= 8 and std.mem.indexOfScalar(u8, v, 0) == null and p != std.math.maxInt(u64);
+            return .{ .v = if (desc) ~p else p, .ok = true, .exact = whole };
+        }
+        if (std.math.isNan(num)) return .{ .v = 0, .ok = false, .exact = false };
+        return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
+    }
+
+    fn setFast(self: *JoinSortRow, keys: []const ResolvedOrderKey) void {
+        for (keys[0..@min(keys.len, fast_keys)], 0..) |k, i| {
+            const f = fastKey(k, self.vals[k.col_idx], self.nums[i]);
+            self.kv[i] = f.v;
+            if (f.ok) self.ok |= @as(u8, 1) << @intCast(i);
+            if (f.exact) self.exact |= @as(u8, 1) << @intCast(i);
+        }
+    }
+
+    /// keyOrder, deciding on `kv` where it can.
+    inline fn order(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) std.math.Order {
+        const n = @min(keys.len, fast_keys);
+        for (0..n) |i| {
+            const bit = @as(u8, 1) << @intCast(i);
+            if (a.ok & b.ok & bit == 0) return keyOrder(keys, a, b);
+            if (a.kv[i] != b.kv[i]) return std.math.order(a.kv[i], b.kv[i]);
+            if (a.exact & b.exact & bit == 0) return keyOrder(keys, a, b);
+        }
+        return if (keys.len <= fast_keys) .eq else keyOrder(keys, a, b);
+    }
 
     /// RowSortCtx's order on precomputed numbers: NULLs (empty) first or
     /// last as the key says, numbers by value when both are, else bytes.
@@ -1921,7 +1991,7 @@ const JoinSortRow = struct {
     /// keyOrder, then join order: a total order, so an unstable sort gives
     /// the stable sort's result.
     fn before(keys: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) bool {
-        return switch (keyOrder(keys, a, b)) {
+        return switch (order(keys, a, b)) {
             .lt => true,
             .gt => false,
             .eq => a.seq < b.seq,
@@ -1933,62 +2003,121 @@ const JoinSortRow = struct {
     }
 };
 
-/// Write sorted runs of JOIN rows in merged order: a heap of each run's next
-/// row, a lower run first on ties, so rows equal on every key keep the
-/// order of the chunks (file order), as the sequential stable sort does.
+/// Write sorted runs of JOIN rows in merged order, as CSV. The merge is cut
+/// into parts at rows sampled from the runs (as fast_sort.planMergeMulti);
+/// `threads` parts at a time are merged and formatted in parallel, then
+/// written in order. A lower run goes first on ties, so rows equal on every
+/// key keep the order of the chunks (file order), as the sequential stable
+/// sort does.
 fn writeMergedJoinRuns(
     allocator: Allocator,
     runs: []const []const JoinSortRow,
     keys: []const ResolvedOrderKey,
     n_out: usize,
-    writer: *csv.RecordWriter,
+    delimiter: u8,
+    threads: usize,
+    output_file: std.fs.File,
 ) !void {
-    const Head = struct { run: usize, at: usize };
-    const Ctx = struct {
-        runs: []const []const JoinSortRow,
-        keys: []const ResolvedOrderKey,
-        fn first(c: @This(), a: Head, b: Head) bool {
-            return switch (JoinSortRow.keyOrder(c.keys, c.runs[a.run][a.at], c.runs[b.run][b.at])) {
-                .lt => true,
-                .gt => false,
-                .eq => a.run < b.run,
-            };
+    var total: usize = 0;
+    for (runs) |r| total += r.len;
+    if (total == 0) return;
+    const part_rows: usize = 64 * 1024;
+    const parts = @max(threads, (total + part_rows - 1) / part_rows);
+
+    // Bounds: rows sampled from every run, sorted; part p starts at the
+    // first row of each run not below bound p.
+    var samples = std.ArrayListUnmanaged(JoinSortRow){};
+    defer samples.deinit(allocator);
+    const per_run = @min(64 * parts, total);
+    for (runs) |run| {
+        const n = @min(per_run, run.len);
+        for (0..n) |si| try samples.append(allocator, run[si * run.len / n]);
+    }
+    const Less = struct {
+        fn f(ks: []const ResolvedOrderKey, a: JoinSortRow, b: JoinSortRow) bool {
+            return JoinSortRow.order(ks, a, b) == .lt;
         }
     };
-    const c = Ctx{ .runs = runs, .keys = keys };
-    var heap = std.ArrayListUnmanaged(Head){};
-    defer heap.deinit(allocator);
-    for (runs, 0..) |r, ri| if (r.len > 0) try heap.append(allocator, .{ .run = ri, .at = 0 });
-    // Min-heap on `first`.
-    const siftDown = struct {
-        fn f(h: []Head, ctx: Ctx, start: usize) void {
-            var i = start;
+    std.sort.pdq(JoinSortRow, samples.items, keys, Less.f);
+    const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
+    defer allocator.free(cuts);
+    const Bound = struct {
+        row: JoinSortRow,
+        keys: []const ResolvedOrderKey,
+        fn order(b: @This(), e: JoinSortRow) std.math.Order {
+            return JoinSortRow.order(b.keys, b.row, e);
+        }
+    };
+    for (0..parts + 1) |p| for (runs, 0..) |run, r| {
+        cuts[p * runs.len + r] = if (p == 0)
+            0
+        else if (p == parts)
+            run.len
+        else
+            std.sort.lowerBound(JoinSortRow, run, Bound{ .row = samples.items[p * samples.items.len / parts], .keys = keys }, Bound.order);
+    };
+
+    const Part = struct {
+        runs: []const []const JoinSortRow,
+        keys: []const ResolvedOrderKey,
+        cuts: []const usize,
+        p: usize = 0,
+        n_out: usize,
+        delimiter: u8,
+        allocator: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.merge() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn merge(self: *@This()) !void {
+            const k = self.runs.len;
+            var heads: [256]usize = undefined;
+            var ends: [256]usize = undefined;
+            for (0..k) |r| {
+                heads[r] = self.cuts[self.p * k + r];
+                ends[r] = self.cuts[(self.p + 1) * k + r];
+            }
             while (true) {
-                var m = i;
-                const l = 2 * i + 1;
-                const r = l + 1;
-                if (l < h.len and ctx.first(h[l], h[m])) m = l;
-                if (r < h.len and ctx.first(h[r], h[m])) m = r;
-                if (m == i) return;
-                std.mem.swap(Head, &h[i], &h[m]);
-                i = m;
+                // Smallest head; on a tie the earlier run wins (strict lt).
+                var best: usize = k;
+                for (0..k) |r| {
+                    if (heads[r] == ends[r]) continue;
+                    if (best == k or JoinSortRow.order(self.keys, self.runs[r][heads[r]], self.runs[best][heads[best]]) == .lt) best = r;
+                }
+                if (best == k) return;
+                try csv.appendCsvRecord(&self.buf, self.allocator, self.runs[best][heads[best]].vals[0..self.n_out], self.delimiter);
+                heads[best] += 1;
             }
         }
-    }.f;
-    var i = heap.items.len / 2;
-    while (i > 0) {
-        i -= 1;
-        siftDown(heap.items, c, i);
-    }
-    while (heap.items.len > 0) {
-        const top = &heap.items[0];
-        try writer.writeRecord(runs[top.run][top.at].vals[0..n_out]);
-        top.at += 1;
-        if (top.at == runs[top.run].len) {
-            heap.items[0] = heap.items[heap.items.len - 1];
-            heap.items.len -= 1;
+    };
+    const workers = try allocator.alloc(Part, threads);
+    defer allocator.free(workers);
+    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .n_out = n_out, .delimiter = delimiter, .allocator = allocator };
+    defer for (workers) |*w| w.buf.deinit(allocator);
+    const handles = try allocator.alloc(std.Thread, threads);
+    defer allocator.free(handles);
+    var first: usize = 0;
+    while (first < parts) : (first += threads) {
+        const n = @min(threads, parts - first);
+        var spawned: usize = 0;
+        defer for (handles[0..spawned]) |t| t.join();
+        for (workers[0..n], 0..) |*w, i| {
+            w.p = first + i;
+            w.buf.clearRetainingCapacity();
+            handles[i] = try std.Thread.spawn(.{}, Part.run, .{w});
+            spawned += 1;
         }
-        siftDown(heap.items, c, 0);
+        for (handles[0..spawned]) |t| t.join();
+        spawned = 0;
+        for (workers[0..n]) |*w| {
+            if (w.err) |e| return e;
+            try output_file.writeAll(w.buf.items);
+        }
     }
 }
 
@@ -2129,13 +2258,20 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 for (c.hidden, 0..) |midx, hi| t.view[n_out + hi] = merged[midx];
                 return t.offer(c.gpa);
             }
-            // Base-row slices are only valid for this row: copy every value.
             const row = try c.arena.alloc([]const u8, n_out + c.hidden.len);
-            for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.arena.dupe(u8, merged[midx]);
+            for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.keep(midx, merged[midx]);
+            // Key values are copied: the sort reads them, and copies made in
+            // join order sit together, where the mapped file's are spread over
+            // all of it.
+            for (c.keys) |k| if (k.col_idx < n_out) {
+                row[k.col_idx] = try c.arena.dupe(u8, row[k.col_idx]);
+            };
             for (c.hidden, 0..) |midx, hi| row[n_out + hi] = try c.arena.dupe(u8, merged[midx]);
             const nums = try c.arena.alloc(f64, c.keys.len);
             for (c.keys, nums) |k, *n| n.* = if (k.text) std.math.nan(f64) else simd.sortNumber(row[k.col_idx]);
-            try c.rows.append(c.gpa, .{ .vals = row, .nums = nums, .seq = c.rows.items.len });
+            var sr = JoinSortRow{ .vals = row, .nums = nums, .seq = c.rows.items.len };
+            sr.setFast(c.keys);
+            try c.rows.append(c.gpa, sr);
             return;
         }
         if (ctx.limit == 0) return error.LimitReached; // stop before the first write (#111)
@@ -2259,7 +2395,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     var collect: JoinCollect = undefined;
     if (w.sort_keys != null) {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
-        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .late = w.late, .text_opts = w.opts };
+        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
         ctx.collect = &collect;
     }
 
@@ -2780,7 +2916,7 @@ fn executeJoinImpl(
     var join_keys = std.ArrayListUnmanaged(ResolvedOrderKey){};
     var hidden = std.ArrayListUnmanaged(usize){};
     var join_late = std.ArrayListUnmanaged(JoinLateKey){};
-    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{}, .text_opts = opts };
+    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{}, .text_opts = opts, .base_w = base_w };
     defer collect.rows.deinit(allocator);
     var top: ?JoinTopRows = null;
     defer if (top) |*t| t.deinit(allocator);
@@ -2849,6 +2985,7 @@ fn executeJoinImpl(
         if (query.offset > 0) break :parallel;
         const nthreads = options_mod.effectiveThreadCount(opts);
         if (nthreads <= 1) break :parallel;
+        if (nthreads > 256) break :parallel; // writeMergedJoinRuns merges up to 256 runs
         const base_size = (base_file.stat() catch break :parallel).size;
         if (base_size < 8 * 1024 * 1024) break :parallel; // small base: sequential is fine
 
@@ -2918,7 +3055,8 @@ fn executeJoinImpl(
                 };
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
-                try writeMergedJoinRuns(allocator, runs, join_keys.items, output_indices.items.len, &writer);
+                try writer.flush(); // the header
+                try writeMergedJoinRuns(allocator, runs, join_keys.items, output_indices.items.len, opts.delimiter, nthreads, output_file);
                 try writer.finish();
                 try writer.flush();
                 return;
@@ -13956,6 +14094,72 @@ test "NULLS FIRST survives the alias rewrite of a JOIN with GROUP BY" {
         const got = try runLargeQueryForTest(allocator, &tmp, sql, .{});
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "JOIN ORDER BY writes what the same sort of the base table writes" {
+    // Each base row matches exactly one right row, so the join's rows are
+    // the base table's: its ORDER BY must write what the single-table
+    // engine writes for the same ORDER BY (a separate sort), on every path
+    // of each. Over 8 MB so
+    // the parallel probe sorts per chunk and merges; keys mix short and
+    // long text, text that is all 0xFF bytes, NULLs, numbers with text
+    // among them, -0, and quoted values.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,t,n,k,pad\n");
+        var prng = std.Random.DefaultPrng.init(42);
+        const r = prng.random();
+        const texts = [_][]const u8{ "Tokyo", "Osaka", "Tokyo-Shinjuku", "Tokyo-Shibuya", "\xff\xff\xff\xff\xff\xff\xff\xff", "", "a", "\"x, y\"", "\"say \"\"hi\"\"\"", "zz" };
+        const nums = [_][]const u8{ "1", "-0", "0", "2.5", "", "10", "-3", "n/a", "1e2", "7" };
+        for (0..220_000) |i| {
+            try w.print("{d},{s},{s},k{d},padding-to-make-it-big\n", .{ i, texts[r.uintLessThan(usize, texts.len)], nums[r.uintLessThan(usize, nums.len)], i % 3 });
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 8 << 20);
+    try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,tag\nk0,x\nk1,y\nk2,z\n" });
+    var bp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bp = try tmp.dir.realpath("input.csv", &bp_buf);
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    const orders = [_][]const u8{
+        "t, n DESC, id",
+        "t DESC NULLS FIRST, id",
+        "n, id",
+        "n DESC NULLS FIRST, t, id",
+        "t NULLS FIRST, n NULLS FIRST, id DESC",
+        // Ties on every key: file order, across the merged chunks too.
+        "t",
+        "n DESC",
+    };
+    for (orders) |ob| {
+        // "t, n DESC" -> "a.t, a.n DESC" for the join.
+        const keys = try std.mem.replaceOwned(u8, allocator, ob, ", ", ", a.");
+        defer allocator.free(keys);
+        const qualified = try std.fmt.allocPrint(allocator, "SELECT a.id, a.t, a.n FROM '{s}' a JOIN '{s}' b ON a.k = b.k ORDER BY a.{s}", .{ bp, rp, keys });
+        defer allocator.free(qualified);
+        const base_sql = try std.fmt.allocPrint(allocator, "SELECT id, t, n FROM '{s}' ORDER BY {s}", .{ bp, ob });
+        defer allocator.free(base_sql);
+        const want = try runLargeQueryForTest(allocator, &tmp, base_sql, .{ .threads = 1 });
+        defer allocator.free(want);
+        for ([_]usize{ 1, 4 }) |threads| {
+            for ([_][]const u8{ qualified, base_sql }) |sql| {
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+                defer allocator.free(got);
+                std.testing.expectEqualStrings(want, got) catch |e| {
+                    std.debug.print("threads={d}: {s}\n", .{ threads, sql });
+                    return e;
+                };
+            }
+        }
     }
 }
 
