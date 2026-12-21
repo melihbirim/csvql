@@ -1041,11 +1041,10 @@ fn executeSequential(
         const is_text = try text_columns.sampleFile(allocator, input_file, opts);
         defer allocator.free(is_text);
         for (order_keys.items) |*k| {
-            const raw: ?usize = if (k.out_idx) |oi| switch (output_specs.items[oi]) {
-                .column => |c| c,
-                .scalar => null, // a function's result keeps the numeric-aware order
-            } else k.raw_idx;
-            k.text = if (raw) |c| text_columns.columnIsText(is_text, c) else false;
+            k.text = if (k.out_idx) |oi| switch (output_specs.items[oi]) {
+                .column => |c| text_columns.columnIsText(is_text, c),
+                .scalar => |sc| sc.resultIsText(is_text), // DuckDB's result type
+            } else text_columns.columnIsText(is_text, k.raw_idx);
         }
     }
 
@@ -3344,20 +3343,16 @@ fn applySubstr(spec: SubstrSpec, s: []const u8) []const u8 {
     return tail;
 }
 
-/// Parse a STRFTIME('fmt', col) expression.  Returns an allocator-owned StrftimeSpec
+/// Parse a STRFTIME('fmt', col) or STRFTIME(col, 'fmt') expression.  Returns an allocator-owned StrftimeSpec
 /// on success, or null if `raw` is not a STRFTIME call.  The fmt and header fields
 /// must be freed by the caller via allocator.free when no longer needed.
 fn parseStrftimeRaw(allocator: Allocator, raw: []const u8, column_map: std.StringHashMap(usize)) !?StrftimeSpec {
     if (raw.len < 11 or !std.ascii.startsWithIgnoreCase(raw, "STRFTIME(")) return null;
     const after = raw[9..]; // skip "STRFTIME("
-    // Quoted format string: find the pair of single-quotes
-    const q1 = std.mem.indexOfScalar(u8, after, '\'') orelse return error.InvalidQuery;
-    const q2 = std.mem.indexOfScalarPos(u8, after, q1 + 1, '\'') orelse return error.InvalidQuery;
-    const fmt = after[q1 + 1 .. q2];
-    // Column name: after the comma, before the last ')'
-    const comma = std.mem.indexOfScalarPos(u8, after, q2 + 1, ',') orelse return error.InvalidQuery;
     const close = std.mem.lastIndexOfScalar(u8, after, ')') orelse return error.InvalidQuery;
-    const col_raw = std.mem.trim(u8, after[comma + 1 .. close], &std.ascii.whitespace);
+    const args = try scalar.strftimeArgs(after[0..close]);
+    const fmt = args.fmt;
+    const col_raw = args.col;
     const col_lower = try allocator.alloc(u8, col_raw.len);
     defer allocator.free(col_lower);
     _ = std.ascii.lowerString(col_lower, col_raw);
@@ -13408,6 +13403,41 @@ test "quoted header names and --no-input-header read the same on every engine pa
                 return e;
             };
         }
+    }
+}
+
+test "ORDER BY a function's result sorts it as DuckDB types it" {
+    // DuckDB types CAST AS VARCHAR, REPLACE, CONCAT, STRFTIME and a CASE with
+    // string results as text, LENGTH and ABS as numbers, and COALESCE by its
+    // arguments. csvql sorted every function's result as a number when it
+    // looked like one: `10 < 100 < 3 < 9` came out `3 < 9 < 10 < 100`.
+    // STRFTIME also takes DuckDB's argument order, and of an empty date is
+    // NULL, not the format's literal characters.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "n,t,d\n10,b,2024-01-05\n9,B,2023-12-31\n100,a10,2024-01-05\n,a9,\n3,a100,2022-02-01\n";
+    const cases = [_][2][]const u8{
+        .{ "SELECT CAST(n AS VARCHAR) AS v FROM '{s}' ORDER BY v", "v\n10\n100\n3\n9\n\"\"\n" },
+        .{ "SELECT CAST(n AS VARCHAR) AS v FROM '{s}' ORDER BY v DESC", "v\n9\n3\n100\n10\n\"\"\n" },
+        .{ "SELECT replace(t, 'a', '') AS v FROM '{s}' ORDER BY v", "v\n10\n100\n9\nB\nb\n" },
+        .{ "SELECT concat(n, 'x') AS v FROM '{s}' ORDER BY v", "v\n100x\n10x\n3x\n9x\nx\n" },
+        .{ "SELECT CASE WHEN n > 9 THEN '5' ELSE '10' END AS v, n FROM '{s}' ORDER BY v, n", "v,n\n10,3\n10,9\n10,\n5,10\n5,100\n" },
+        .{ "SELECT CASE WHEN n > 9 THEN 5 ELSE 10 END AS v, n FROM '{s}' ORDER BY v, n", "v,n\n5,10\n5,100\n10,3\n10,9\n10,\n" },
+        .{ "SELECT length(t) AS v, t FROM '{s}' ORDER BY v DESC, t", "v,t\n4,a100\n3,a10\n2,a9\n1,B\n1,b\n" },
+        .{ "SELECT coalesce(n, 5) AS v FROM '{s}' ORDER BY v", "v\n3\n5\n9\n10\n100\n" },
+        .{ "SELECT coalesce(t, 'x') AS v FROM '{s}' ORDER BY v", "v\nB\na10\na100\na9\nb\n" },
+        .{ "SELECT strftime(d, '%m/%d') AS v FROM '{s}' ORDER BY v", "v\n01/05\n01/05\n02/01\n12/31\n\"\"\n" },
+        .{ "SELECT strftime('%m/%d', d) AS v FROM '{s}' ORDER BY v DESC", "v\n12/31\n02/01\n01/05\n01/05\n\"\"\n" },
+        .{ "SELECT strftime(d, '%Y') AS y, COUNT(*) FROM '{s}' GROUP BY strftime(d, '%Y') ORDER BY y", "y,COUNT(*)\n2022,1\n2023,1\n2024,2\n,1\n" },
+    };
+    for (cases) |c| {
+        const got = try runQueryForTest(allocator, &tmp, data, c[0]);
+        defer allocator.free(got);
+        std.testing.expectEqualStrings(c[1], got) catch |e| {
+            std.debug.print("sql={s}\n", .{c[0]});
+            return e;
+        };
     }
 }
 
