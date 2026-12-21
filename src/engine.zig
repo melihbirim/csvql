@@ -808,8 +808,6 @@ fn executeRetryingLateText(allocator: Allocator, query: parser.Query, output_fil
     }
 }
 
-/// A stdin query that needs every row first (aggregates, GROUP BY, ORDER
-/// BY), over stdin spooled to a memory-backed file.
 fn distinctAsGroupBy(query: parser.Query) bool {
     return query.distinct and !query.all_columns and !hasScalarSelectFunctions(query);
 }
@@ -826,6 +824,8 @@ fn executeDistinctAsGroupBy(allocator: Allocator, query: parser.Query, output_fi
     return executeGroupBy(allocator, dq, output_file, opts, preopened);
 }
 
+/// A stdin query that needs every row first (aggregates, GROUP BY, ORDER
+/// BY), over stdin spooled to a memory-backed file.
 fn executeSpooled(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, spool: std.fs.File) !void {
     if (query.group_by.len == 0 and hasAggregates(query)) {
         if (hasRegularColumns(query)) return error.MixedAggregateAndNonAggregateSelect;
