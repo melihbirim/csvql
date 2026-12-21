@@ -137,21 +137,27 @@ pub fn writeMergedRuns(
     const part_rows: usize = 64 * 1024;
     const parts = @max(threads, (total + part_rows - 1) / part_rows);
 
-    // Bounds: rows sampled from every run, sorted; part p starts at the
-    // first row of each run not below bound p.
-    var samples = std.ArrayListUnmanaged(Row){};
+    // Bounds: rows sampled from every run, sorted in merge order (keys, then
+    // run, then place in the run); part p starts at the first row of each
+    // run not before bound p. Rows tied on every key are cut by run and
+    // place too: with few distinct keys (ORDER BY city) a cut on keys alone
+    // left whole tied groups in one part, merged by one thread.
+    const Sample = struct { row: Row, run: usize, at: usize };
+    var samples = std.ArrayListUnmanaged(Sample){};
     defer samples.deinit(allocator);
     const per_run = @min(64 * parts, total);
-    for (runs) |run| {
+    for (runs, 0..) |run, r| {
         const n = @min(per_run, run.len);
-        for (0..n) |si| try samples.append(allocator, run[si * run.len / n]);
+        for (0..n) |si| try samples.append(allocator, .{ .row = run[si * run.len / n], .run = r, .at = si * run.len / n });
     }
     const Less = struct {
-        fn f(ks: []const Key, a: Row, b: Row) bool {
-            return Row.order(ks, a, b) == .lt;
+        fn f(ks: []const Key, a: Sample, b: Sample) bool {
+            return Row.order(ks, a.row, b.row) == .lt;
         }
     };
-    std.sort.pdq(Row, samples.items, keys, Less.f);
+    // Stable: samples are taken run by run, each run in order, so ties
+    // stay in merge order.
+    std.sort.block(Sample, samples.items, keys, Less.f);
     const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
     defer allocator.free(cuts);
     const Bound = struct {
@@ -166,8 +172,16 @@ pub fn writeMergedRuns(
             0
         else if (p == parts)
             run.len
-        else
-            std.sort.lowerBound(Row, run, Bound{ .row = samples.items[p * samples.items.len / parts], .keys = keys }, Bound.order);
+        else blk: {
+            const s = samples.items[p * samples.items.len / parts];
+            const b = Bound{ .row = s.row, .keys = keys };
+            // An earlier run's rows tied with the bound all come before
+            // it, a later run's after it, and in its own run those before
+            // its place.
+            if (r < s.run) break :blk std.sort.upperBound(Row, run, b, Bound.order);
+            if (r > s.run) break :blk std.sort.lowerBound(Row, run, b, Bound.order);
+            break :blk s.at;
+        };
     };
 
     const Part = struct {
@@ -232,4 +246,46 @@ pub fn writeMergedRuns(
             try output_file.writeAll(w.buf.items);
         }
     }
+}
+
+test "writeMergedRuns keeps rows tied on every key in run order" {
+    // Few distinct keys and more rows than one part: the parts are cut
+    // inside tied groups, by run and place, and the samples that set the
+    // cuts come from runs that each hold every key, so their sort must order
+    // ties by run and place as the merge does.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const keys = [_]Key{.{ .col_idx = 0, .order = .asc, .text = true }};
+    const per = 70_000;
+    const names = [_][]const u8{ "a", "b", "c" };
+    var runs: [4][]const Row = undefined;
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    for (&runs, 0..) |*run, r| {
+        const rows = try aa.alloc(Row, per);
+        for (rows, 0..) |*row, i| {
+            const vals = try aa.alloc([]const u8, 2);
+            vals[0] = names[i * names.len / per];
+            vals[1] = try std.fmt.allocPrint(aa, "{d}-{d}", .{ r, i });
+            const nums = try aa.alloc(f64, 1);
+            nums[0] = std.math.nan(f64);
+            row.* = .{ .vals = vals, .nums = nums, .seq = i };
+            row.setFast(&keys);
+        }
+        run.* = rows;
+    }
+    for (0..names.len) |k| for (0..runs.len) |r| for (0..per) |i| {
+        if (i * names.len / per == k) try want.print(gpa, "{s},{d}-{d}\n", .{ names[k], r, i });
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile("out.csv", .{ .read = true });
+    defer f.close();
+    try writeMergedRuns(gpa, &runs, &keys, 2, ',', 4, f);
+    try f.seekTo(0);
+    const got = try f.readToEndAlloc(gpa, 64 << 20);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(want.items, got);
 }

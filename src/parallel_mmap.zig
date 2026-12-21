@@ -1413,6 +1413,15 @@ fn multiKeySortK(
 }
 
 fn sortWorkerThread(ctx: *SortWorkerContext) void {
+    if (ctx.row_run) |run| if (run.cap == null) {
+        // One allocation for the chunk's rows, sized from the lines in its
+        // first MB, so the list is not copied as it grows.
+        const chunk = ctx.data[ctx.chunk.start..ctx.chunk.end];
+        const probe = chunk[0..@min(chunk.len, 1 << 20)];
+        const lines = std.mem.count(u8, probe, "\n") + 1;
+        const est = chunk.len / @max(1, probe.len / lines) * 9 / 8 + 64;
+        run.rows.ensureTotalCapacity(ctx.allocator, est) catch {};
+    };
     processSortChunk(ctx) catch |err| {
         ctx.err = err;
         return;
