@@ -199,8 +199,8 @@ const MultiKeyCtx = struct {
             // direction (NULLS LAST unless the key says NULLS FIRST).
             if ((a_val.len == 0) != (b_val.len == 0)) return (a_val.len == 0) == k.nulls_first;
             if (a_val.len == 0) continue;
-            const a_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(a_val) catch std.math.nan(f64);
-            const b_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(b_val) catch std.math.nan(f64);
+            const a_num = if (k.text) std.math.nan(f64) else simd.sortNumber(a_val);
+            const b_num = if (k.text) std.math.nan(f64) else simd.sortNumber(b_val);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
                 if (a_num < b_num) return k.order != .desc;
                 if (a_num > b_num) return k.order == .desc;
@@ -229,8 +229,8 @@ const RowSortCtx = struct {
             // direction (NULLS LAST unless the key says NULLS FIRST).
             if ((a_val.len == 0) != (b_val.len == 0)) return (a_val.len == 0) == k.nulls_first;
             if (a_val.len == 0) continue;
-            const a_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(a_val) catch std.math.nan(f64);
-            const b_num = if (k.text) std.math.nan(f64) else simd.parseFloatFast(b_val) catch std.math.nan(f64);
+            const a_num = if (k.text) std.math.nan(f64) else simd.sortNumber(a_val);
+            const b_num = if (k.text) std.math.nan(f64) else simd.sortNumber(b_val);
             if (!std.math.isNan(a_num) and !std.math.isNan(b_num)) {
                 if (a_num < b_num) return k.order != .desc;
                 if (a_num > b_num) return k.order == .desc;
@@ -1099,12 +1099,7 @@ fn executeSequential(
                                 continue; // Skip invalid rows
                             };
                             matches = switch (comp.operator) {
-                                .equal => val == threshold,
-                                .not_equal => val != threshold,
-                                .greater => val > threshold,
-                                .greater_equal => val >= threshold,
-                                .less => val < threshold,
-                                .less_equal => val <= threshold,
+                                .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                 .like => parser.matchLike(field_value, comp.value),
                                 .ilike => parser.matchILike(field_value, comp.value),
                                 .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
@@ -1166,7 +1161,7 @@ fn executeSequential(
             // reallocate and invalidate pointers during later rows.
             const sort_val = order_keys.items[0].value(output_row, record);
             // NaN sorts as a string: every key of a text column does.
-            const numeric_key = if (order_keys.items[0].text) std.math.nan(f64) else simd.parseFloatFast(sort_val) catch std.math.nan(f64);
+            const numeric_key = if (order_keys.items[0].text) std.math.nan(f64) else simd.sortNumber(sort_val);
             const a = &(arena.?);
             const sort_key_start = a.pos;
             if (order_keys.items.len > 1) {
@@ -1351,12 +1346,7 @@ fn scalarProcessRecord(ctx: *ScalarWorkerCtx, row_arena: *std.heap.ArenaAllocato
                 if (comp.numeric_value) |threshold| {
                     const val = simd.parseFloatFast(fv) catch return;
                     const ok = switch (comp.operator) {
-                        .equal => val == threshold,
-                        .not_equal => val != threshold,
-                        .greater => val > threshold,
-                        .greater_equal => val >= threshold,
-                        .less => val < threshold,
-                        .less_equal => val <= threshold,
+                        .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                         .like => parser.matchLike(fv, comp.value),
                         .ilike => parser.matchILike(fv, comp.value),
                         .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -2029,12 +2019,7 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 const ok = if (comp.numeric_value) |thr| blk: {
                     const v = simd.parseFloatFast(fv) catch return;
                     break :blk switch (comp.operator) {
-                        .equal => v == thr,
-                        .not_equal => v != thr,
-                        .greater => v > thr,
-                        .greater_equal => v >= thr,
-                        .less => v < thr,
-                        .less_equal => v <= thr,
+                        .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, v, thr),
                         .like => parser.matchLike(fv, comp.value),
                         .ilike => parser.matchILike(fv, comp.value),
                         .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -2065,7 +2050,7 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             for (ctx.output_indices, 0..) |midx, oi| row[oi] = try c.arena.dupe(u8, merged[midx]);
             for (c.hidden, 0..) |midx, hi| row[n_out + hi] = try c.arena.dupe(u8, merged[midx]);
             const nums = try c.arena.alloc(f64, c.keys.len);
-            for (c.keys, nums) |k, *n| n.* = if (k.text) std.math.nan(f64) else simd.parseFloatFast(row[k.col_idx]) catch std.math.nan(f64);
+            for (c.keys, nums) |k, *n| n.* = if (k.text) std.math.nan(f64) else simd.sortNumber(row[k.col_idx]);
             try c.rows.append(c.gpa, .{ .vals = row, .nums = nums, .seq = c.rows.items.len });
             return;
         }
@@ -3125,12 +3110,7 @@ fn executeFromStdin(
                                 continue; // Skip invalid rows
                             };
                             matches = switch (comp.operator) {
-                                .equal => val == threshold,
-                                .not_equal => val != threshold,
-                                .greater => val > threshold,
-                                .greater_equal => val >= threshold,
-                                .less => val < threshold,
-                                .less_equal => val <= threshold,
+                                .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                 .like => parser.matchLike(field_value, comp.value),
                                 .ilike => parser.matchILike(field_value, comp.value),
                                 .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
@@ -3855,6 +3835,20 @@ inline fn unquoteField(arena: Allocator, f: []const u8) []const u8 {
     const v = f[1 .. f.len - 1];
     if (!simd.hasDoubledQuote(v)) return v;
     return simd.unescapeQuotes(arena, v) catch v;
+}
+
+/// MIN as DuckDB orders numbers: NaN is larger than every number, so it is
+/// the minimum only of values that are all NaN. `m` starts at +inf, which
+/// is also what a worker that saw no value merges in.
+inline fn numMin(m: *f64, v: f64) void {
+    if (v < m.* or (std.math.isNan(m.*) and v < std.math.inf(f64))) {
+        m.* = v;
+    } else if (std.math.isNan(v) and m.* == std.math.inf(f64)) m.* = v;
+}
+
+/// MAX as DuckDB orders numbers: one NaN makes it NaN. `m` starts at -inf.
+inline fn numMax(m: *f64, v: f64) void {
+    if (v > m.* or std.math.isNan(v)) m.* = v;
 }
 
 inline fn parseNumericFast(s: []const u8) !f64 {
@@ -4863,12 +4857,7 @@ fn executeDistinct(
                         continue;
                     };
                     matches = switch (comp.operator) {
-                        .equal => val == threshold,
-                        .not_equal => val != threshold,
-                        .greater => val > threshold,
-                        .greater_equal => val >= threshold,
-                        .less => val < threshold,
-                        .less_equal => val <= threshold,
+                        .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                         .like => parser.matchLike(fv, comp.value),
                         .ilike => parser.matchILike(fv, comp.value),
                         .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -4907,7 +4896,7 @@ fn executeDistinct(
                 const ri = order_by_raw_idx.?;
                 break :blk if (ri < record.len) record[ri] else "";
             };
-            const numeric_key = simd.parseFloatFast(sort_val) catch std.math.nan(f64);
+            const numeric_key = simd.sortNumber(sort_val);
             const sort_key_start = a.pos;
             _ = try a.append(sort_val);
             const sort_key_len = a.pos - sort_key_start;
@@ -5283,8 +5272,8 @@ fn executeScalarAgg(
                     sumMerge(accum.sums, accum.sum_comps, partial.sums[i], partial.sum_comps[i], i);
                     welfordMerge(&accum.means[i], &accum.sum_sqs[i], accum.sum_counts[i], partial.means[i], partial.sum_sqs[i], partial.sum_counts[i]);
                     accum.sum_counts[i] += partial.sum_counts[i];
-                    if (partial.mins[i] < accum.mins[i]) accum.mins[i] = partial.mins[i];
-                    if (partial.maxs[i] > accum.maxs[i]) accum.maxs[i] = partial.maxs[i];
+                    numMin(&accum.mins[i], partial.mins[i]);
+                    numMax(&accum.maxs[i], partial.maxs[i]);
                     try textMerge(ka.allocator(), &accum, partial, i);
                     // Union distinct sets for COUNT(DISTINCT)
                     if (partial.distinct_sets[i] != null) {
@@ -5348,12 +5337,7 @@ fn executeScalarAgg(
                             continue;
                         };
                         matches = switch (comp.operator) {
-                            .equal => val == threshold,
-                            .not_equal => val != threshold,
-                            .greater => val > threshold,
-                            .greater_equal => val >= threshold,
-                            .less => val < threshold,
-                            .less_equal => val <= threshold,
+                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
                             .ilike => parser.matchILike(fv, comp.value),
                             .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -5458,12 +5442,12 @@ fn executeScalarAgg(
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val < accum.mins[i]) accum.mins[i] = val;
+                                    numMin(&accum.mins[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val < accum.mins[i]) accum.mins[i] = val;
+                                numMin(&accum.mins[i], val);
                             }
                         }
                     },
@@ -5471,12 +5455,12 @@ fn executeScalarAgg(
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val > accum.maxs[i]) accum.maxs[i] = val;
+                                    numMax(&accum.maxs[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val > accum.maxs[i]) accum.maxs[i] = val;
+                                numMax(&accum.maxs[i], val);
                             }
                         }
                     },
@@ -5526,14 +5510,14 @@ fn executeScalarAgg(
             },
             .min => blk: {
                 const v = accum.mins[i];
-                break :blk if (v < std.math.inf(f64))
+                break :blk if (v < std.math.inf(f64) or std.math.isNan(v))
                     try fmtAggrF64(allocator, v, spec.round_digits)
                 else
                     try allocator.dupe(u8, "");
             },
             .max => blk: {
                 const v = accum.maxs[i];
-                break :blk if (v > -std.math.inf(f64))
+                break :blk if (v > -std.math.inf(f64) or std.math.isNan(v))
                     try fmtAggrF64(allocator, v, spec.round_digits)
                 else
                     try allocator.dupe(u8, "");
@@ -5787,8 +5771,8 @@ fn foldPartialGroup(
             sumMerge(accum.sums, accum.sum_comps, partial.sums[i], partial.sum_comps[i], i);
             welfordMerge(&accum.means[i], &accum.sum_sqs[i], accum.sum_counts[i], partial.means[i], partial.sum_sqs[i], partial.sum_counts[i]);
             accum.sum_counts[i] += partial.sum_counts[i];
-            if (partial.mins[i] < accum.mins[i]) accum.mins[i] = partial.mins[i];
-            if (partial.maxs[i] > accum.maxs[i]) accum.maxs[i] = partial.maxs[i];
+            numMin(&accum.mins[i], partial.mins[i]);
+            numMax(&accum.maxs[i], partial.maxs[i]);
             try textMerge(ka, accum, partial, i);
             // Union distinct sets for COUNT(DISTINCT)
             if (partial.distinct_sets[i] != null) {
@@ -6052,12 +6036,12 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: [
                 if (spec.col_idx) |cidx| {
                     if (cidx < record.len) {
                         if (parseNumericFast(record[cidx])) |val| {
-                            if (val < accum.mins[i]) accum.mins[i] = val;
+                            numMin(&accum.mins[i], val);
                         } else |_| {}
                     }
                 } else if (spec.arith) |ex| {
                     if (ex.eval(record)) |val| {
-                        if (val < accum.mins[i]) accum.mins[i] = val;
+                        numMin(&accum.mins[i], val);
                     }
                 }
             },
@@ -6065,12 +6049,12 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: [
                 if (spec.col_idx) |cidx| {
                     if (cidx < record.len) {
                         if (parseNumericFast(record[cidx])) |val| {
-                            if (val > accum.maxs[i]) accum.maxs[i] = val;
+                            numMax(&accum.maxs[i], val);
                         } else |_| {}
                     }
                 } else if (spec.arith) |ex| {
                     if (ex.eval(record)) |val| {
-                        if (val > accum.maxs[i]) accum.maxs[i] = val;
+                        numMax(&accum.maxs[i], val);
                     }
                 }
             },
@@ -6112,12 +6096,7 @@ fn gbProcessRecordCore(
                     return;
                 };
                 const matches = switch (comp.operator) {
-                    .equal => val == threshold,
-                    .not_equal => val != threshold,
-                    .greater => val > threshold,
-                    .greater_equal => val >= threshold,
-                    .less => val < threshold,
-                    .less_equal => val <= threshold,
+                    .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                     .like => parser.matchLike(fv, comp.value),
                     .ilike => parser.matchILike(fv, comp.value),
                     .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -6623,12 +6602,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                                     continue;
                                 };
                                 matches = switch (comp.operator) {
-                                    .equal => val == threshold,
-                                    .not_equal => val != threshold,
-                                    .greater => val > threshold,
-                                    .greater_equal => val >= threshold,
-                                    .less => val < threshold,
-                                    .less_equal => val <= threshold,
+                                    .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                     .like => parser.matchLike(fv, comp.value),
                                     .ilike => parser.matchILike(fv, comp.value),
                                     .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -6677,12 +6651,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             continue;
                         };
                         matches = switch (comp.operator) {
-                            .equal => val == threshold,
-                            .not_equal => val != threshold,
-                            .greater => val > threshold,
-                            .greater_equal => val >= threshold,
-                            .less => val < threshold,
-                            .less_equal => val <= threshold,
+                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
                             .ilike => parser.matchILike(fv, comp.value),
                             .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -6787,12 +6756,12 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val < ctx.partial_accum.mins[i]) ctx.partial_accum.mins[i] = val;
+                                    numMin(&ctx.partial_accum.mins[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val < ctx.partial_accum.mins[i]) ctx.partial_accum.mins[i] = val;
+                                numMin(&ctx.partial_accum.mins[i], val);
                             }
                         }
                     },
@@ -6800,12 +6769,12 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val > ctx.partial_accum.maxs[i]) ctx.partial_accum.maxs[i] = val;
+                                    numMax(&ctx.partial_accum.maxs[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val > ctx.partial_accum.maxs[i]) ctx.partial_accum.maxs[i] = val;
+                                numMax(&ctx.partial_accum.maxs[i], val);
                             }
                         }
                     },
@@ -6831,12 +6800,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     if (comp.numeric_value) |threshold| {
                         const val = parseNumericFast(fv) catch break :row;
                         const matches = switch (comp.operator) {
-                            .equal => val == threshold,
-                            .not_equal => val != threshold,
-                            .greater => val > threshold,
-                            .greater_equal => val >= threshold,
-                            .less => val < threshold,
-                            .less_equal => val <= threshold,
+                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
                             .ilike => parser.matchILike(fv, comp.value),
                             .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -6937,12 +6901,12 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val < ctx.partial_accum.mins[i]) ctx.partial_accum.mins[i] = val;
+                                    numMin(&ctx.partial_accum.mins[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val < ctx.partial_accum.mins[i]) ctx.partial_accum.mins[i] = val;
+                                numMin(&ctx.partial_accum.mins[i], val);
                             }
                         }
                     },
@@ -6950,12 +6914,12 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val > ctx.partial_accum.maxs[i]) ctx.partial_accum.maxs[i] = val;
+                                    numMax(&ctx.partial_accum.maxs[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val > ctx.partial_accum.maxs[i]) ctx.partial_accum.maxs[i] = val;
+                                numMax(&ctx.partial_accum.maxs[i], val);
                             }
                         }
                     },
@@ -7589,12 +7553,7 @@ fn executeGroupBy(
                             continue;
                         };
                         matches = switch (comp.operator) {
-                            .equal => val == threshold,
-                            .not_equal => val != threshold,
-                            .greater => val > threshold,
-                            .greater_equal => val >= threshold,
-                            .less => val < threshold,
-                            .less_equal => val <= threshold,
+                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
                             .ilike => parser.matchILike(fv, comp.value),
                             .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
@@ -7751,12 +7710,12 @@ fn executeGroupBy(
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val < accum.mins[i]) accum.mins[i] = val;
+                                    numMin(&accum.mins[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val < accum.mins[i]) accum.mins[i] = val;
+                                numMin(&accum.mins[i], val);
                             }
                         }
                     },
@@ -7764,12 +7723,12 @@ fn executeGroupBy(
                         if (spec.col_idx) |cidx| {
                             if (cidx < record.len) {
                                 if (parseNumericFast(record[cidx])) |val| {
-                                    if (val > accum.maxs[i]) accum.maxs[i] = val;
+                                    numMax(&accum.maxs[i], val);
                                 } else |_| {}
                             }
                         } else if (spec.arith) |ex| {
                             if (ex.eval(record)) |val| {
-                                if (val > accum.maxs[i]) accum.maxs[i] = val;
+                                numMax(&accum.maxs[i], val);
                             }
                         }
                     },
@@ -7916,14 +7875,14 @@ fn executeGroupBy(
                 },
                 .min => blk: {
                     const v = accum.mins[i];
-                    break :blk if (v < std.math.inf(f64))
+                    break :blk if (v < std.math.inf(f64) or std.math.isNan(v))
                         try fmtAggrF64(sra, v, spec.round_digits)
                     else
                         try sra.dupe(u8, "");
                 },
                 .max => blk: {
                     const v = accum.maxs[i];
-                    break :blk if (v > -std.math.inf(f64))
+                    break :blk if (v > -std.math.inf(f64) or std.math.isNan(v))
                         try fmtAggrF64(sra, v, spec.round_digits)
                     else
                         try sra.dupe(u8, "");
@@ -13405,6 +13364,147 @@ test "quoted header names and --no-input-header read the same on every engine pa
             defer allocator.free(out);
             std.testing.expectEqualStrings(r.want, out) catch |e| {
                 std.debug.print("rows={d} threads={d} {s}\n", .{ cs[0], cs[1], r.sql });
+                return e;
+            };
+        }
+    }
+}
+
+test "0b binary and NaN values read as DuckDB does on every path" {
+    // DuckDB reads `0b101` as 5 and orders NaN (`nan`, `NaN`, `-nan`) after
+    // every number and equal to itself: MAX is NaN, `v > k` keeps NaN rows.
+    // csvql skipped binary values, sorted `-nan` before every number and let
+    // NaN drop out of comparisons. Sizes for the sequential, mmap and
+    // parallel engines; full sorts, top-N, WHERE and aggregates.
+    const allocator = std.testing.allocator;
+    const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
+        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
+        .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
+    };
+    const Kind = enum { num, nan, empty };
+    const Row = struct { id: usize, kind: Kind, v: i64 };
+    for (sizes) |size| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var rows: std.ArrayList(Row) = .empty;
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,v,pad\n");
+            const nans = [_][]const u8{ "nan", "NaN", "-nan" };
+            for (0..size.rows) |i| {
+                const half: i64 = @intCast(size.rows / 2);
+                const nv: i64 = @as(i64, @intCast((i * 7919) % size.rows)) - half;
+                if (i % 23 == 11) {
+                    try rows.append(aa, .{ .id = i, .kind = .empty, .v = 0 });
+                    try w.print("{d},,padding-to-make-the-file-large\n", .{i});
+                } else if (i % 13 == 3) {
+                    try rows.append(aa, .{ .id = i, .kind = .nan, .v = 0 });
+                    try w.print("{d},{s},padding-to-make-the-file-large\n", .{ i, nans[i % 3] });
+                } else {
+                    try rows.append(aa, .{ .id = i, .kind = .num, .v = nv });
+                    if (nv >= 0 and i % 17 == 5)
+                        try w.print("{d},0b{b},padding-to-make-the-file-large\n", .{ i, nv })
+                    else
+                        try w.print("{d},{d},padding-to-make-the-file-large\n", .{ i, nv });
+                }
+            }
+            try w.flush();
+        }
+        const file_size = (try tmp.dir.statFile("input.csv")).size;
+        try std.testing.expect(file_size >= size.min and file_size < size.max);
+
+        const Ord = struct {
+            // ASC: numbers, NaN, then NULL; ties by id.
+            fn asc(_: void, a: Row, b: Row) bool {
+                if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+                if (a.kind == .num and a.v != b.v) return a.v < b.v;
+                return a.id < b.id;
+            }
+            // DESC: NaN, numbers high to low, then NULL; ties by id.
+            fn desc(_: void, a: Row, b: Row) bool {
+                const ra: u8 = switch (a.kind) {
+                    .nan => 0,
+                    .num => 1,
+                    .empty => 2,
+                };
+                const rb: u8 = switch (b.kind) {
+                    .nan => 0,
+                    .num => 1,
+                    .empty => 2,
+                };
+                if (ra != rb) return ra < rb;
+                if (a.kind == .num and a.v != b.v) return a.v > b.v;
+                return a.id < b.id;
+            }
+        };
+        const asc = try aa.dupe(Row, rows.items);
+        std.mem.sort(Row, asc, {}, Ord.asc);
+        const desc = try aa.dupe(Row, rows.items);
+        std.mem.sort(Row, desc, {}, Ord.desc);
+        var asc_ids: std.ArrayList(u8) = .empty;
+        try asc_ids.appendSlice(aa, "id\n");
+        for (asc) |r| try asc_ids.print(aa, "{d}\n", .{r.id});
+        var desc_ids: std.ArrayList(u8) = .empty;
+        try desc_ids.appendSlice(aa, "id\n");
+        for (desc) |r| try desc_ids.print(aa, "{d}\n", .{r.id});
+        var desc_top: std.ArrayList(u8) = .empty;
+        try desc_top.appendSlice(aa, "id\n");
+        for (desc[0..4]) |r| try desc_top.print(aa, "{d}\n", .{r.id});
+        var asc_top: std.ArrayList(u8) = .empty;
+        try asc_top.appendSlice(aa, "id\n");
+        for (asc[0..4]) |r| try asc_top.print(aa, "{d}\n", .{r.id});
+
+        const k: i64 = @intCast(size.rows / 4);
+        var above: usize = 0;
+        var sum: i64 = 0;
+        var lo: i64 = std.math.maxInt(i64);
+        var lo3: i64 = std.math.maxInt(i64); // rows from id 3, a NaN, on
+        var hi: i64 = std.math.minInt(i64);
+        for (rows.items) |r| switch (r.kind) {
+            .nan => above += 1,
+            .num => {
+                if (r.v > k) above += 1;
+                sum += r.v;
+                lo = @min(lo, r.v);
+                if (r.id >= 3) lo3 = @min(lo3, r.v);
+                hi = @max(hi, r.v);
+            },
+            .empty => {},
+        };
+        const cases = [_][2][]const u8{
+            .{ "SELECT id FROM '{s}' ORDER BY v, id", asc_ids.items },
+            .{ "SELECT id FROM '{s}' ORDER BY v DESC, id", desc_ids.items },
+            .{ "SELECT id FROM '{s}' ORDER BY v DESC, id LIMIT 4", desc_top.items },
+            .{ "SELECT id FROM '{s}' ORDER BY v, id LIMIT 4", asc_top.items },
+            .{ "SELECT MAX(v), MIN(v) FROM '{s}'", try std.fmt.allocPrint(aa, "MAX(v),MIN(v)\nnan,{d}\n", .{lo}) },
+            .{ "SELECT MAX(v) FROM '{s}' WHERE v < 1e300", try std.fmt.allocPrint(aa, "MAX(v)\n{d}\n", .{hi}) },
+            .{ "SELECT SUM(v) FROM '{s}' WHERE v <= 1e300", try std.fmt.allocPrint(aa, "SUM(v)\n{d}\n", .{sum}) },
+            .{ "SELECT COUNT(*) FROM '{s}' WHERE v > {k}", try std.fmt.allocPrint(aa, "COUNT(*)\n{d}\n", .{above}) },
+            .{ "SELECT MIN(v) FROM '{s}' WHERE v > 1e300", "MIN(v)\nnan\n" },
+            .{ "SELECT MIN(v) FROM '{s}' WHERE id >= 3", try std.fmt.allocPrint(aa, "MIN(v)\n{d}\n", .{lo3}) },
+        };
+        var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+        for (cases) |c| {
+            const with_path = try std.mem.replaceOwned(u8, aa, c[0], "{s}", in_path);
+            const sql = try std.mem.replaceOwned(u8, aa, with_path, "{k}", try std.fmt.allocPrint(aa, "{d}", .{k}));
+            var query = try parser.parse(allocator, sql);
+            defer query.deinit();
+            const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+            defer out_file.close();
+            try execute(allocator, query, out_file, .{});
+            try out_file.seekTo(0);
+            const got = try out_file.readToEndAlloc(aa, 64 << 20);
+            std.testing.expectEqualStrings(c[1], got) catch |e| {
+                std.debug.print("rows={d} sql={s}\n", .{ size.rows, c[0] });
                 return e;
             };
         }
