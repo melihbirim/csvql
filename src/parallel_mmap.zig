@@ -2069,10 +2069,19 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 
 /// An unlimited scan without DISTINCT, written as it is made: the input is
 /// cut into pieces of about `piece` bytes (8 MB), workers render them in order of
-/// piece, and this thread writes each one once those before it are out,
-/// then frees it and gives its mapped pages back (file_map.Releaser).
-/// Workers stay at most `window` pieces ahead, so the output held is a few
-/// pieces, not the whole result as when each worker kept its chunk's.
+/// piece and give the piece's mapped pages back as soon as it is rendered
+/// (file_map.releaseRange), and this thread writes each one once those
+/// before it are out, then frees it. Workers stay at most `window` pieces
+/// ahead, so the output held is a few pieces, not the whole result as when
+/// each worker kept its chunk's.
+///
+/// The pages went back only once a piece was written. A worker slowed by
+/// other processes then held up the pieces after its own, each with its
+/// output and its pages, up to the window: `SELECT * WHERE price > 900` on
+/// a 1 GB file peaked at 71-91 MB alone and at up to 194 MB on a busy
+/// machine. With the pages given back at once and a window of two pieces a
+/// thread (it was four), it peaks at 69-72 MB alone and 71-85 MB with two
+/// of four CPUs busy.
 ///
 /// A planned start is a guess (csv.ChunkPlan) that can sit inside a quoted
 /// field: each piece is checked against where the one before it really
@@ -2120,6 +2129,11 @@ fn streamScan(
                 processChunk(&st.slots[i]) catch |e| {
                     st.slots[i].err = e;
                 };
+                // The output is rendered: the piece's pages are not read
+                // again, unless the hand-off check finds it misplaced, and
+                // then they read the same from the page cache.
+                const c = &st.slots[i];
+                file_map.releaseRange(c.data, c.chunk.start, @max(c.chunk.end, c.stop));
                 st.mutex.lock();
                 st.done[i] = true;
                 if (st.slots[i].err != null) st.failed = true;
@@ -2138,7 +2152,7 @@ fn streamScan(
         c.chunk = .{ .start = plan.start(i), .end = plan.end(i), .thread_id = i };
     }
     defer for (slots) |*c| c.output_buf.deinit(allocator);
-    var st = Stream{ .slots = slots, .done = done, .window = 4 * num_threads };
+    var st = Stream{ .slots = slots, .done = done, .window = 2 * num_threads };
 
     const threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
@@ -2155,7 +2169,6 @@ fn streamScan(
         spawned += 1;
     }
 
-    var release = file_map.Releaser.init(data, data_start);
     var expected = data_start; // where the next piece must start
     var any = false;
     for (slots, 0..) |*c, k| {
@@ -2188,7 +2201,6 @@ fn streamScan(
             any = true;
         }
         c.output_buf.clearAndFree(allocator);
-        release.at(data.ptr + @min(expected, data.len));
         st.mutex.lock();
         st.written = k + 1;
         st.cond.broadcast();
