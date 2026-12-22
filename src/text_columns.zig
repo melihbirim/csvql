@@ -20,6 +20,14 @@ pub const sample_rows = 20_480;
 /// One entry per column of the widest sampled row, true for a text column.
 /// A column past a row's end counts as empty there.
 pub fn sample(allocator: Allocator, data: []const u8, data_start: usize, delimiter: u8) ![]bool {
+    return sampleColumns(allocator, data, data_start, delimiter, null);
+}
+
+/// `sample` for the columns in `cols` only; null types every column. The
+/// other columns stay false and their values are never looked at: on a wide
+/// file, typing every field of every sampled row cost several times the scan
+/// of a query that reads one column.
+pub fn sampleColumns(allocator: Allocator, data: []const u8, data_start: usize, delimiter: u8, cols: ?[]const usize) ![]bool {
     var is_text: std.ArrayList(bool) = .empty;
     errdefer is_text.deinit(allocator);
     var splitter = simd.FieldSplitter.init(allocator);
@@ -34,6 +42,15 @@ pub fn sample(allocator: Allocator, data: []const u8, data_start: usize, delimit
         if (end > start and data[end - 1] == '\r') end -= 1;
         if (end <= start) continue;
         const rec = try splitter.split(data[start..end], delimiter);
+        if (cols) |wanted| {
+            for (wanted) |c| {
+                if (c >= rec.len) continue;
+                if (c >= is_text.items.len) try is_text.appendNTimes(allocator, false, c + 1 - is_text.items.len);
+                const v = rec[c];
+                if (!is_text.items[c] and v.len > 0 and !csv.sniffsAsNumber(v)) is_text.items[c] = true;
+            }
+            continue;
+        }
         if (rec.len > is_text.items.len) try is_text.appendNTimes(allocator, false, rec.len - is_text.items.len);
         for (rec, is_text.items[0..rec.len]) |v, *t| {
             if (!t.* and v.len > 0 and !csv.sniffsAsNumber(v)) t.* = true;
@@ -46,6 +63,12 @@ pub fn sample(allocator: Allocator, data: []const u8, data_start: usize, delimit
 /// typed text too: they held text past the sampled rows on an earlier run.
 pub fn sampleScoped(allocator: Allocator, data: []const u8, data_start: usize, opts: options_mod.Options, scope: u16) ![]bool {
     var is_text = try sample(allocator, data, data_start, opts.delimiter);
+    return force(allocator, &is_text, opts, scope);
+}
+
+/// `sampleScoped` for the columns in `cols` only (sampleColumns).
+pub fn sampleScopedColumns(allocator: Allocator, data: []const u8, data_start: usize, opts: options_mod.Options, scope: u16, cols: []const usize) ![]bool {
+    var is_text = try sampleColumns(allocator, data, data_start, opts.delimiter, cols);
     return force(allocator, &is_text, opts, scope);
 }
 
@@ -161,4 +184,41 @@ test "sample: a column is text when a sampled value is not a number" {
     defer a.free(got);
     try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, got);
     try std.testing.expect(!columnIsText(got, 9));
+}
+
+test "sampleColumns: types only the columns asked for" {
+    const a = std.testing.allocator;
+    const data = "n,t,z,e\n1,10,00012,\n2.5,zeta,7,\n-3,9,8\n";
+    const got = try sampleColumns(a, data, 8, ',', &.{ 2, 0 });
+    defer a.free(got);
+    try std.testing.expect(!columnIsText(got, 0));
+    try std.testing.expect(columnIsText(got, 2));
+    // t is text, but nobody asked.
+    try std.testing.expect(!columnIsText(got, 1));
+    // A column no sampled row has is not text.
+    const far = try sampleColumns(a, data, 8, ',', &.{9});
+    defer a.free(far);
+    try std.testing.expect(!columnIsText(far, 9));
+}
+
+test "sampleColumns: a text column past the 256th field of a wide row" {
+    const a = std.testing.allocator;
+    var data: std.ArrayListUnmanaged(u8) = .{};
+    defer data.deinit(a);
+    for (0..3) |r| {
+        for (0..300) |c| {
+            if (c > 0) try data.append(a, ',');
+            if (r == 1 and c == 299) try data.appendSlice(a, "zeta") else try data.print(a, "{d}", .{r + c});
+        }
+        try data.append(a, '\n');
+    }
+    const got = try sampleColumns(a, data.items, 0, ',', &.{ 298, 299 });
+    defer a.free(got);
+    try std.testing.expect(!columnIsText(got, 298));
+    try std.testing.expect(columnIsText(got, 299));
+    // The same answer as typing every column.
+    const all = try sample(a, data.items, 0, ',');
+    defer a.free(all);
+    try std.testing.expectEqual(columnIsText(all, 298), columnIsText(got, 298));
+    try std.testing.expectEqual(columnIsText(all, 299), columnIsText(got, 299));
 }
