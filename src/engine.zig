@@ -3825,11 +3825,17 @@ fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_
                 s.arith == null and s.case_when == null and s.round_digits == null;
         }
     }.f;
+    // Only the MIN/MAX columns are typed: the sample reads up to 20,480 rows
+    // on this one thread before the scan starts, and typing every column of
+    // a wide file took longer than the scan.
+    var cols: std.ArrayListUnmanaged(usize) = .{};
+    defer cols.deinit(allocator);
     for (specs) |s| {
-        if (eligible(s)) break;
-    } else return;
+        if (eligible(s)) try cols.append(allocator, s.col_idx.?);
+    }
+    if (cols.items.len == 0) return;
 
-    const is_text = try text_columns.sampleScoped(allocator, data, data_start, opts, opts.text_scope);
+    const is_text = try text_columns.sampleScopedColumns(allocator, data, data_start, opts, opts.text_scope, cols.items);
     defer allocator.free(is_text);
     for (specs) |*s| {
         if (eligible(s.*) and text_columns.columnIsText(is_text, s.col_idx.?)) s.func_type = if (s.func_type == .min) .min_text else .max_text;

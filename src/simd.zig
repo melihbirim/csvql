@@ -634,13 +634,17 @@ pub fn parseCSVFieldsPrefix(line: []const u8, buf: [][]const u8, delimiter: u8) 
 pub const max_static_fields: usize = 256;
 
 /// Splits records into fields with no column limit. Rows of up to
-/// max_static_fields fields go into a fixed array as before; a wider row goes
-/// into a list that grows as needed and is kept for the next wide row. The
-/// returned fields are valid until the next call.
+/// max_static_fields fields go into a fixed array as before; a wider row, and
+/// the row after one, goes into a list that grows as needed and is kept for
+/// the next wide row. The returned fields are valid until the next call.
 pub const FieldSplitter = struct {
     allocator: std.mem.Allocator,
     fixed: [max_static_fields][]const u8 = undefined,
     wide: std.ArrayListUnmanaged([]const u8) = .{},
+    /// The row before this one was wider than `fixed`. The rows of a file are
+    /// nearly all one width, so the next goes straight to the list instead of
+    /// being scanned into `fixed` first only to overflow it.
+    last_wide: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) FieldSplitter {
         return .{ .allocator = allocator };
@@ -652,18 +656,41 @@ pub const FieldSplitter = struct {
 
     /// Same fields as parseCSVFieldsStatic, for a row of any width.
     pub fn split(self: *FieldSplitter, line: []const u8, delimiter: u8) ![][]const u8 {
-        if (parseCSVFieldsStatic(line, &self.fixed, delimiter)) |n| {
-            return self.fixed[0..n];
-        } else |_| {}
-        return self.splitWide(line, delimiter);
+        if (!self.last_wide) {
+            if (parseCSVFieldsStatic(line, &self.fixed, delimiter)) |n| {
+                return self.fixed[0..n];
+            } else |_| {}
+        }
+        const fields = try self.splitWide(line, delimiter);
+        self.last_wide = fields.len > max_static_fields;
+        return fields;
     }
 
     /// Splits into the growable list; for callers that already know the row
     /// is wider than max_static_fields.
     pub fn splitWide(self: *FieldSplitter, line: []const u8, delimiter: u8) ![][]const u8 {
         self.wide.clearRetainingCapacity();
-        var it = FieldIterator.init(line, delimiter);
-        while (it.next()) |f| try self.wide.append(self.allocator, f);
+        if (std.mem.indexOfScalar(u8, line, '"') != null) {
+            var it = FieldIterator.init(line, delimiter);
+            while (it.next()) |f| try self.wide.append(self.allocator, f);
+            return self.wide.items;
+        }
+        // No quote: every delimiter ends a field, as on parseCSVFieldsStatic's
+        // fast path. Find them a block at a time with the same SIMD scan; a
+        // search per field cost several times the scan of the whole row.
+        var positions: [max_static_fields]usize = undefined;
+        var start: usize = 0;
+        while (true) {
+            const base = start;
+            const n = findCommasSIMD(line[base..], &positions, delimiter);
+            try self.wide.ensureUnusedCapacity(self.allocator, n + 1);
+            for (positions[0..n]) |p| {
+                self.wide.appendAssumeCapacity(line[start .. base + p]);
+                start = base + p + 1;
+            }
+            if (n < positions.len) break;
+        }
+        self.wide.appendAssumeCapacity(line[start..]);
         return self.wide.items;
     }
 };
@@ -1000,6 +1027,39 @@ test "FieldSplitter matches parseCSVFieldsStatic and splits rows of any width" {
         const want = if (k % 7 == 0) try std.fmt.bufPrint(&expect_buf, "q,{d}", .{k}) else try std.fmt.bufPrint(&expect_buf, "{d}", .{k});
         try std.testing.expectEqualStrings(want, f);
     }
-    // A narrow row after a wide one uses the fixed array again.
+    // A narrow row after a wide one splits as a narrow row.
     try std.testing.expectEqual(@as(usize, 3), (try sp.split("a,b,c", ',')).len);
+}
+
+test "FieldSplitter: unquoted rows of any width split as FieldIterator splits them" {
+    const allocator = std.testing.allocator;
+    var sp = FieldSplitter.init(allocator);
+    defer sp.deinit();
+    var row: std.ArrayListUnmanaged(u8) = .{};
+    defer row.deinit(allocator);
+    // Delimiter positions are found 256 at a time, so the widths sit on and
+    // around one and two blocks. Every fifth field is empty: the row opens
+    // with an empty field and, at 1, 256, 261 and 516 fields, ends with one.
+    // The widths are not in order, so split() goes from wide rows to narrow
+    // ones and back.
+    for ([_]usize{ 700, 1, 257, 2, 256, 258, 261, 3, 512, 513, 514, 516 }) |n| {
+        for ([_]u8{ ',', '\t' }) |delim| {
+            row.clearRetainingCapacity();
+            for (0..n) |k| {
+                if (k > 0) try row.append(allocator, delim);
+                if (k % 5 != 0) try row.print(allocator, "v{d}", .{k});
+            }
+            for ([_]bool{ true, false }) |wide_only| {
+                const got = if (wide_only) try sp.splitWide(row.items, delim) else try sp.split(row.items, delim);
+                try std.testing.expectEqual(n, got.len);
+                var it = FieldIterator.init(row.items, delim);
+                for (got) |g| {
+                    const want = it.next().?;
+                    try std.testing.expectEqual(want.ptr, g.ptr);
+                    try std.testing.expectEqual(want.len, g.len);
+                }
+                try std.testing.expect(it.next() == null);
+            }
+        }
+    }
 }
