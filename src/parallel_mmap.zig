@@ -1608,7 +1608,11 @@ const RecordCopier = struct {
     /// its word: the address above the low 16 bits, the length in them. A
     /// record of len_none bytes or more, or one at an address that does
     /// not fit 48 bits, is not copied (none).
-    fn copy(records: Allocator, line: []const u8, fields: []const []const u8, output_indices: []const usize, delimiter: u8) !u64 {
+    ///
+    /// Not inlined: processSortChunk's loop serves every sort, and with
+    /// this inlined into it a text-key sort that never copies ran 15%
+    /// slower (id, city ORDER BY city: 1.42 s -> 1.66 s on 14M rows).
+    noinline fn copy(records: Allocator, line: []const u8, fields: []const []const u8, output_indices: []const usize, delimiter: u8) !u64 {
         const n = output_indices.len;
         var len: usize = n -| 1;
         for (output_indices) |idx| len += fieldLen(line, fieldAt(fields, idx), delimiter, n);
