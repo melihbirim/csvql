@@ -443,7 +443,7 @@ pub fn executeParallelMapped(
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices.items, opts.delimiter);
                 const done = switch (payload_words) {
-                    inline 0, 2, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, opts, &writer, output_file, &cols, &desc),
+                    inline 0, 2, 3, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, opts, &writer, output_file, &cols, &desc),
                     else => unreachable,
                 };
                 if (done) |_| return else |err| switch (err) {
@@ -1200,7 +1200,7 @@ fn executeMultiKeySort(
         0;
     switch (num_keys) {
         inline 2...max_multi_keys => |K| switch (payload_words) {
-            inline 0, 2, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]) catch |err| switch (err) {
+            inline 0, 2, 3, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]) catch |err| switch (err) {
                 error.MultiKeyFallback => rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, raw_keys, opts, writer, output_file),
                 else => err,
             },
@@ -1477,7 +1477,7 @@ fn sortWorkerThread(ctx: *SortWorkerContext) void {
     if (ctx.multi_cols.len > 0 and !ctx.compact_failed.load(.monotonic)) {
         switch (ctx.multi_cols.len) {
             inline 1...max_multi_keys => |K| switch (ctx.payload_words) {
-                inline 0, 2, 4 => |W| {
+                inline 0, 2, 3, 4 => |W| {
                     const E = fast_sort.MultiKeyEntry(K, W);
                     const items = multiEntries(E, ctx.multi.items);
                     if (K == 1) {
@@ -1661,27 +1661,30 @@ fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize
     return line_bytes > 0 and out_bytes * 2 <= line_bytes;
 }
 
-/// Payload words for a query: the fewest (2 or 4) that hold nearly every
-/// sampled row's output record (SampleRows), or 0 when the output is too
-/// wide or needs quoting too often, so carrying it would only slow the sort.
+/// Payload words for a query: the fewest (2, 3 or 4) that hold nearly
+/// every sampled row's output record (SampleRows), or 0 when the output is
+/// too wide or needs quoting too often, so carrying it would only slow the
+/// sort. Each word less is 8 bytes less per row.
 fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !usize {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var buf: [max_payload_words * 8]u8 = undefined;
     var rows: usize = 0;
-    var fit = [_]usize{ 0, 0 }; // within 2 words, within 4 words
+    var fit = [_]usize{0} ** (max_payload_words + 1); // fit[w]: within w words
     var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
     while (sample.next()) |line| {
         rows += 1;
         const fields = try splitter.split(line, delimiter);
-        if (formatInline(buf[0 .. 4 * 8 - 1], fields, output_indices, delimiter)) |n| {
-            if (n <= 2 * 8 - 1) fit[0] += 1;
-            fit[1] += 1;
+        if (formatInline(buf[0 .. max_payload_words * 8 - 1], fields, output_indices, delimiter)) |n| {
+            for (2..max_payload_words + 1) |w| {
+                if (n <= w * 8 - 1) fit[w] += 1;
+            }
         }
     }
     if (rows == 0) return 0;
-    if (fit[0] * 100 >= rows * 95) return 2;
-    if (fit[1] * 100 >= rows * 95) return 4;
+    for (2..max_payload_words + 1) |w| {
+        if (fit[w] * 100 >= rows * 95) return w;
+    }
     return 0;
 }
 
@@ -1701,9 +1704,11 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
     defer eval_wide.deinit(ctx.allocator);
 
     // A full sort writes its rows from the file afterwards, so only a
-    // LIMIT's top-K, or rows that keep their output (copy_out), give its
-    // pages back as they go.
-    const copies = if (ctx.row_run) |run| run.copy_out else false;
+    // LIMIT's top-K, or rows that keep their output (copy_out, or entries
+    // with payload words), give its pages back as they go. An entry whose
+    // output did not fit its payload reads its line again from the page
+    // cache: released pages read the same (file_map.Releaser).
+    const copies = if (ctx.row_run) |run| run.copy_out else ctx.payload_words > 0;
     var release = file_map.Releaser.init(if (ctx.query.limit >= 0 or copies) ctx.data else &.{}, ctx.chunk.start);
     var line_start: usize = 0;
     while (line_start < chunk_data.len) {
