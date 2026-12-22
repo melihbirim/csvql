@@ -88,21 +88,27 @@ fn force(allocator: Allocator, is_text: *[]bool, opts: options_mod.Options, scop
 /// `sampleScoped` over a file the caller reads another way. Only the forced
 /// columns are text when the file cannot be mapped.
 pub fn sampleFile(allocator: Allocator, file: std.fs.File, opts: options_mod.Options, scope: u16) ![]bool {
-    var is_text = sampleMapped(allocator, file, opts) catch |e| switch (e) {
+    return sampleFileColumns(allocator, file, opts, scope, null);
+}
+
+/// `sampleFile` for the columns in `cols` only (sampleColumns); null types
+/// every column.
+pub fn sampleFileColumns(allocator: Allocator, file: std.fs.File, opts: options_mod.Options, scope: u16, cols: ?[]const usize) ![]bool {
+    var is_text = sampleMapped(allocator, file, opts, cols) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => try allocator.alloc(bool, 0),
     };
     return force(allocator, &is_text, opts, scope);
 }
 
-fn sampleMapped(allocator: Allocator, file: std.fs.File, opts: options_mod.Options) ![]bool {
+fn sampleMapped(allocator: Allocator, file: std.fs.File, opts: options_mod.Options, cols: ?[]const usize) ![]bool {
     const size = (try file.stat()).size;
     if (size == 0) return allocator.alloc(bool, 0);
     const data = try file_map.map(file, size);
     defer file_map.unmap(data);
     const hinfo = try csv.resolveMmapHeader(allocator, data, opts);
     defer hinfo.deinit(allocator);
-    return sample(allocator, data, hinfo.data_start, opts.delimiter);
+    return sampleColumns(allocator, data, hinfo.data_start, opts.delimiter, cols);
 }
 
 /// Whether `v`, a value of column `col` the sample typed as a number, is
@@ -169,10 +175,10 @@ pub fn columnIsText(is_text: []const bool, c: usize) bool {
     return c < is_text.len and is_text[c];
 }
 
-/// Whether one column is text (sampleScoped). Numeric-aware (false) if
-/// sampling fails.
+/// Whether one column is text (sampleScopedColumns: only that column is
+/// typed). Numeric-aware (false) if sampling fails.
 pub fn isText(allocator: Allocator, data: []const u8, data_start: usize, opts: options_mod.Options, scope: u16, c: usize) bool {
-    const is_text = sampleScoped(allocator, data, data_start, opts, scope) catch return false;
+    const is_text = sampleScopedColumns(allocator, data, data_start, opts, scope, &.{c}) catch return false;
     defer allocator.free(is_text);
     return columnIsText(is_text, c);
 }
