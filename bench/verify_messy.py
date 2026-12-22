@@ -237,6 +237,11 @@ def norm(v):
         fv = float(v)
     except ValueError:
         return v
+    # -0 and 0 are one number. DuckDB keeps the sign (SELECT x prints
+    # -0.0) except where it sorts on the column: ORDER BY x writes it back
+    # as 0.0. csvql writes the file's own text, -0.000.
+    if fv == 0 and v.startswith("-"):
+        v, fv = v[1:], 0.0
     return f"{fv:.6g}" if ("." in v or "e" in v.lower()) else v
 
 
