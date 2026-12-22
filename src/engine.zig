@@ -2260,8 +2260,13 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     // and deliberately not reset per row (no-per-row-alloc hot loop).
     var unescape_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
     defer unescape_arena.deinit();
+    // Pages go back as the scan passes them, unless the full sort keeps
+    // rows by their record in the file (JoinCollect.lines): written rows
+    // and the top-K heap's copies do not read it again.
+    var release = file_map.Releaser.init(if (w.sort_keys == null or w.top_cap != null) w.data else &.{}, w.chunk_start);
     var pos = w.chunk_start;
     while (pos < w.chunk_end) {
+        release.at(w.data.ptr + pos);
         const nl = csv.findRecordEnd(w.data, pos, w.delimiter) orelse w.data.len;
         var end = nl;
         if (end > pos and w.data[end - 1] == '\r') end -= 1;
