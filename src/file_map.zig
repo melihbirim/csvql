@@ -60,18 +60,24 @@ pub const Releaser = struct {
     }
 
     fn release(self: *Releaser, off: usize) void {
-        if (builtin.os.tag == .windows) return;
-        const page = std.heap.pageSize();
-        const base = @intFromPtr(self.data.ptr);
-        const lo = std.mem.alignForward(usize, base + self.from, page);
-        const hi = std.mem.alignBackward(usize, base + off, page);
-        if (hi > lo) {
-            const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(lo);
-            std.posix.madvise(ptr, hi - lo, std.posix.MADV.DONTNEED) catch {};
-        }
+        releaseRange(self.data, self.from, off);
         self.from = off;
     }
 };
+
+/// Give back the whole pages of `data` from offset `from` to `to`, as
+/// Releaser does: they read the same again, from the page cache.
+pub fn releaseRange(data: []const u8, from: usize, to: usize) void {
+    if (builtin.os.tag == .windows) return;
+    const page = std.heap.pageSize();
+    const base = @intFromPtr(data.ptr);
+    const lo = std.mem.alignForward(usize, base + from, page);
+    const hi = std.mem.alignBackward(usize, base + @min(to, data.len), page);
+    if (hi > lo) {
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(lo);
+        std.posix.madvise(ptr, hi - lo, std.posix.MADV.DONTNEED) catch {};
+    }
+}
 
 /// Map `size` bytes of `file` read-only. Release with `unmap`.
 /// A zero-length file yields an empty slice (neither OS can map 0 bytes).
