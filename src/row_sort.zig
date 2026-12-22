@@ -265,6 +265,9 @@ pub const Row = struct {
 pub const Source = struct {
     ctx: *const anyopaque,
     write: *const fn (ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void,
+    /// Word 0 of a row is its record in the mapped input (Row.line), which
+    /// the merge asks for ahead of time (writeMergedRuns).
+    lines: bool = false,
 };
 
 /// A writing thread's buffers, reused from row to row.
@@ -347,7 +350,7 @@ pub const LineSource = struct {
     delimiter: u8,
 
     pub fn source(self: *const LineSource) Source {
-        return .{ .ctx = self, .write = write };
+        return .{ .ctx = self, .write = write, .lines = true };
     }
 
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
@@ -358,6 +361,14 @@ pub const LineSource = struct {
         try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
     }
 };
+
+/// How far ahead in a run writeMergedRuns asks for a row's blob and words,
+/// and for its record in the file. Per run, so with a run per thread the
+/// merge asks about that many times as many rows ahead. The JOIN
+/// `SELECT * ... ORDER BY price DESC, id` on 14M rows took 4.7 s with no
+/// prefetch, 3.35 s at 4 and 2, and 3.45-3.5 s at 16 and 8.
+const blob_ahead = 4;
+const line_ahead = 2;
 
 /// Write sorted runs of rows in merged order, as CSV. The merge is cut
 /// into parts at rows sampled from the runs (as fast_sort.planMergeMulti);
@@ -427,7 +438,11 @@ pub fn writeMergedRuns(
     };
 
     const Part = struct {
-        runs: []const []const Row,
+        /// Each thread writes its Part's buffers with every row, so Parts
+        /// start on cache lines of their own: packed together, they shared
+        /// lines across threads, and the merge of `SELECT * ... ORDER BY
+        /// name` on 14M rows took 1.05 s, not 0.79 s.
+        runs: []const []const Row align(std.atomic.cache_line),
         keys: []const Key,
         cuts: []const usize,
         p: usize = 0,
@@ -459,6 +474,21 @@ pub fn writeMergedRuns(
                     if (best == k or Row.order(self.keys, self.runs[r][heads[r]], self.runs[best][heads[best]]) == .lt) best = r;
                 }
                 if (best == k) return;
+                // A run's rows are in sort order, so what they point to (their
+                // blob, and the record in the file) is spread over all of
+                // memory. Ask for the rows a few places ahead in this run now:
+                // their blob first, then, once it is in cache, their record.
+                const run_rows = self.runs[best];
+                const h = heads[best];
+                if (h + blob_ahead < ends[best]) {
+                    @prefetch(run_rows[h + blob_ahead].blob - 16, .{});
+                    @prefetch(run_rows[h + blob_ahead].blob, .{});
+                }
+                if (self.src.lines and h + line_ahead < ends[best]) {
+                    const l = run_rows[h + line_ahead].line();
+                    @prefetch(l, .{});
+                    @prefetch(l + 64, .{});
+                }
                 try self.src.write(self.src.ctx, &self.scratch, self.runs[best][heads[best]], &self.buf);
                 heads[best] += 1;
             }

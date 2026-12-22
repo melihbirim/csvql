@@ -2140,7 +2140,7 @@ const JoinLineSource = struct {
     delimiter: u8,
 
     fn source(self: *const JoinLineSource) row_sort.Source {
-        return .{ .ctx = self, .write = write };
+        return .{ .ctx = self, .write = write, .lines = true };
     }
 
     fn write(ctx: *const anyopaque, s: *row_sort.Scratch, row: JoinSortRow, buf: *std.ArrayList(u8)) anyerror!void {
