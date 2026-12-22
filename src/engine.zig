@@ -1894,6 +1894,10 @@ const JoinCollect = struct {
     key_midx: []const usize = &.{},
     /// Keep rows by record (parallel probe), not by output values.
     lines: bool = false,
+    /// With `lines`: keep instead the output values that are not keys,
+    /// these merged-row columns (row_sort.Row.initRest, KeptSource), so
+    /// the scan can give the file's pages back.
+    rest_midx: ?[]const usize = null,
     rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
     /// ORDER BY with LIMIT and no DISTINCT: only the first OFFSET + LIMIT
     /// rows in sort order are kept, not every joined row.
@@ -1918,6 +1922,9 @@ const JoinCollect = struct {
         return c.arena.dupe(u8, v);
     }
 };
+
+/// Most output values besides the keys a JOIN row keeps (JoinCollect.rest_midx).
+const max_kept_rest = 64;
 
 /// A merged-row column the sample typed as a number: its table's scope and
 /// its index within that table.
@@ -2068,6 +2075,12 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             for (c.key_midx, key_vals) |midx, *v| v.* = merged[midx];
             // Words: the base record and the right rows (JoinLineSource), or
             // the output values (ValuesSource).
+            if (c.rest_midx) |rm| {
+                var rest_buf: [max_kept_rest][]const u8 = undefined;
+                for (rm, rest_buf[0..rm.len]) |midx, *v| v.* = merged[midx];
+                try c.rows.append(c.gpa, try JoinSortRow.initRest(c.arena, c.keys, key_vals, c.rows.items.len, rest_buf[0..rm.len]));
+                return;
+            }
             const sr = try JoinSortRow.init(c.arena, if (c.lines) 2 else 1, c.keys, key_vals, c.rows.items.len);
             if (c.lines) {
                 sr.setWord(0, ctx.base_line.ptr);
@@ -2191,6 +2204,9 @@ const JoinWorkerCtx = struct {
     top: ?JoinTopRows = null,
     rows_arena: ?std.heap.ArenaAllocator = null,
     rows: std.ArrayListUnmanaged(JoinSortRow) = .empty,
+    /// Full sort: keep these output values with each row, not its record
+    /// (JoinCollect.rest_midx).
+    rest_midx: ?[]const usize = null,
 
     fn freeRows(self: *JoinWorkerCtx) void {
         if (self.top) |*t| t.deinit(self.parent_allocator);
@@ -2252,7 +2268,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         ctx.collect = &collect;
     } else if (w.sort_keys != null) {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
-        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
+        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .rest_midx = w.rest_midx, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
         ctx.collect = &collect;
         ctx.right_sel = try wa.alloc(?*const [][]const u8, w.n_steps);
         // One allocation for about the chunk's rows, sized from the lines in
@@ -2270,8 +2286,13 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     // and deliberately not reset per row (no-per-row-alloc hot loop).
     var unescape_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
     defer unescape_arena.deinit();
+    // Pages go back as the scan passes them, unless the full sort keeps
+    // rows by their record in the file (JoinCollect.lines): written rows,
+    // the top-K heap's copies and kept output values do not read it again.
+    var release = file_map.Releaser.init(if (w.sort_keys == null or w.top_cap != null or w.rest_midx != null) w.data else &.{}, w.chunk_start);
     var pos = w.chunk_start;
     while (pos < w.chunk_end) {
+        release.at(w.data.ptr + pos);
         const nl = csv.findRecordEnd(w.data, pos, w.delimiter) orelse w.data.len;
         var end = nl;
         if (end > pos and w.data[end - 1] == '\r') end -= 1;
@@ -2878,6 +2899,23 @@ fn executeJoinImpl(
         const header_nl = std.mem.indexOfScalar(u8, base_data, '\n') orelse break :parallel;
         var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, nthreads, opts.delimiter);
 
+        // A full sort whose output values besides its keys are narrow keeps
+        // them with each row (JoinCollect.rest_midx), not the row's record,
+        // so the scan gives the base table's pages back. Each output column
+        // is a key's value or one of those.
+        const slots = try aa.alloc(row_sort.Slot, output_indices.items.len);
+        var rest_midx: std.ArrayListUnmanaged(usize) = .empty;
+        var rest_base: std.ArrayListUnmanaged(usize) = .empty;
+        for (output_indices.items, slots) |midx, *slot| {
+            slot.* = if (std.mem.indexOfScalar(usize, key_midx.items, midx)) |i| .{ .key = i } else .rest;
+            if (slot.* == .rest) {
+                try rest_midx.append(aa, midx);
+                if (midx < base_w) try rest_base.append(aa, midx);
+            }
+        }
+        const keep_values = parallel_sort and rest_midx.items.len <= max_kept_rest and
+            try parallel_mmap.narrowOutput(allocator, base_data, header_nl + 1, base_data.len, rest_base.items, opts.delimiter);
+
         const workers = try aa.alloc(JoinWorkerCtx, nthreads);
         const threads = try aa.alloc(std.Thread, nthreads);
         const late = try text_columns.WorkerLate.init(aa, nthreads);
@@ -2912,6 +2950,7 @@ fn executeJoinImpl(
                     .late = join_late.items,
                     .top_cap = if (parallel_top) window else null,
                     .hidden = hidden.items,
+                    .rest_midx = if (keep_values) rest_midx.items else null,
                 };
             }
             for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
@@ -2971,9 +3010,11 @@ fn executeJoinImpl(
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
-                const src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
+                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
+                const kept_src = row_sort.KeptSource{ .slots = slots, .n_keys = join_keys.items.len, .delimiter = opts.delimiter };
+                const src = if (keep_values) kept_src.source() else line_src.source();
                 if (query.limit < 0 and query.offset <= 0) {
-                    try writeMergedJoinRuns(allocator, runs, join_keys.items, src.source(), nthreads, output_file);
+                    try writeMergedJoinRuns(allocator, runs, join_keys.items, src, nthreads, output_file);
                 } else {
                     // The OFFSET/LIMIT window: merge heads, earlier run first
                     // on ties.
@@ -2993,7 +3034,7 @@ fn executeJoinImpl(
                         }
                         if (best == nthreads) break;
                         if (n >= start) {
-                            try JoinLineSource.write(&src, &scratch, runs[best][heads[best]], &buf);
+                            try src.write(src.ctx, &scratch, runs[best][heads[best]], &buf);
                             if (buf.items.len >= 1 << 20) {
                                 try output_file.writeAll(buf.items);
                                 buf.clearRetainingCapacity();

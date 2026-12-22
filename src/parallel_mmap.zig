@@ -1649,7 +1649,7 @@ const SampleRows = struct {
 /// so a full sort keeps them (RowRun.copy_out) and gives the mapped file
 /// back as it scans: a narrow SELECT then holds far less than the file,
 /// where a wide one would hold about as much again.
-fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, rest_cols: []const usize, delimiter: u8) !bool {
+pub fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, rest_cols: []const usize, delimiter: u8) !bool {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
