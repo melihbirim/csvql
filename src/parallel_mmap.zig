@@ -101,8 +101,12 @@ const SortWorkerContext = struct {
     multi_topk: ?usize = null,
     /// Payload mode: each entry also carries `payload_words` words holding
     /// the row's output record, pre-formatted (see formatInline), so the
-    /// output step writes it without going back to the file.
+    /// output step writes it without going back to the file. With
+    /// out_of_line_words the one word locates a copy of the record in
+    /// `record_allocator` instead (RecordCopier).
     payload_words: usize = 0,
+    /// Where out-of-line records are copied; it outlives the worker.
+    record_allocator: ?Allocator = null,
     output_indices: []const usize = &.{},
     num_workers: usize = 1,
     /// The query's options, for reporting a key value that is text past the
@@ -443,7 +447,7 @@ pub fn executeParallelMapped(
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices.items, opts.delimiter);
                 const done = switch (payload_words) {
-                    inline 0, 2, 3, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, opts, &writer, output_file, &cols, &desc),
+                    inline 0, out_of_line_words, 2, 3, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, opts, &writer, output_file, &cols, &desc),
                     else => unreachable,
                 };
                 if (done) |_| return else |err| switch (err) {
@@ -875,6 +879,7 @@ const SortedRows = union(enum) {
         switch (self.*) {
             .flat => |*f| {
                 if (f.payload_words == 0) return null;
+                if (f.payload_words == out_of_line_words) return RecordCopier.record(f.words[i * f.stride + f.loc_word + 1]);
                 const bytes = std.mem.sliceAsBytes(f.words[i * f.stride + f.loc_word + 1 ..][0..f.payload_words]);
                 const n = bytes[bytes.len - 1];
                 return if (n == payload_none) null else bytes[0..n];
@@ -929,10 +934,11 @@ const OutputWorker = struct {
                 self.buf.appendAssumeCapacity('\n');
                 continue;
             }
-            // Rows sit in sort order, so each is a random read into the file.
-            // Ask for a row a few ahead now, so it is in cache when its turn comes.
-            if (r + output_prefetch_distance < n and self.rows.inlineRecord(r + output_prefetch_distance) == null) {
-                const ahead = self.rows.line(r + output_prefetch_distance);
+            // Rows sit in sort order, so each is a random read into the file
+            // (or into the out-of-line records). Ask for a row a few ahead
+            // now, so it is in cache when its turn comes.
+            if (r + output_prefetch_distance < n) {
+                const ahead = self.rows.inlineRecord(r + output_prefetch_distance) orelse self.rows.line(r + output_prefetch_distance);
                 if (ahead.len > 0) {
                     @prefetch(ahead.ptr, .{ .locality = 0 });
                     @prefetch(ahead.ptr + ahead.len - 1, .{ .locality = 0 });
@@ -1205,7 +1211,7 @@ fn executeMultiKeySort(
         0;
     switch (num_keys) {
         inline 2...max_multi_keys => |K| switch (payload_words) {
-            inline 0, 2, 3, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]) catch |err| switch (err) {
+            inline 0, out_of_line_words, 2, 3, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]) catch |err| switch (err) {
                 error.MultiKeyFallback => rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, raw_keys, opts, writer, output_file),
                 else => err,
             },
@@ -1375,6 +1381,11 @@ fn multiKeySortK(
 
     const late = try text_columns.WorkerLate.init(allocator, num_threads);
     defer late.deinit(allocator);
+    // Out-of-line records live until every row is written.
+    const record_arenas = try allocator.alloc(RecordArena, if (W == out_of_line_words) num_threads else 0);
+    defer allocator.free(record_arenas);
+    for (record_arenas) |*a| a.* = .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    defer for (record_arenas) |*a| a.arena.deinit();
     var spawned: usize = 0;
     defer for (contexts[0..spawned]) |*c| c.multi.deinit(allocator);
     for (0..num_threads) |i| {
@@ -1394,6 +1405,7 @@ fn multiKeySortK(
             .multi_cols = cols,
             .multi_desc = desc,
             .payload_words = W,
+            .record_allocator = if (W == out_of_line_words) record_arenas[i].arena.allocator() else null,
             .output_indices = output_indices,
             .num_workers = num_threads,
             .multi_topk = if (query.limit >= 0)
@@ -1482,7 +1494,7 @@ fn sortWorkerThread(ctx: *SortWorkerContext) void {
     if (ctx.multi_cols.len > 0 and !ctx.compact_failed.load(.monotonic)) {
         switch (ctx.multi_cols.len) {
             inline 1...max_multi_keys => |K| switch (ctx.payload_words) {
-                inline 0, 2, 3, 4 => |W| {
+                inline 0, out_of_line_words, 2, 3, 4 => |W| {
                     const E = fast_sort.MultiKeyEntry(K, W);
                     const items = multiEntries(E, ctx.multi.items);
                     if (K == 1) {
@@ -1572,6 +1584,112 @@ fn radixPieces(len: usize, num_workers: usize) usize {
 
 /// Most payload words an entry carries.
 const max_payload_words = 4;
+
+/// Payload words of an entry whose output record is kept out of line
+/// (RecordCopier): one word, the record's address and length.
+const out_of_line_words = 1;
+
+/// Out-of-line payload: each row's output record, as the output step would
+/// write it from the file (OutputWorker.format: the fields unescaped, then
+/// csv.appendCsvRecord), is copied to its worker's records, and the entry's
+/// one payload word locates the copy. A sort whose records do not fit
+/// inline then still gives the file's pages back as it scans.
+const RecordCopier = struct {
+    /// The word of a record that is not copied: the output step formats
+    /// its row from the file.
+    const none: u64 = len_none;
+    const len_none: u64 = 0xFFFF;
+
+    /// Copies the record of the row `line` split into `fields` to
+    /// `records`, written once at its exact length (fieldLen), and returns
+    /// its word: the address above the low 16 bits, the length in them. A
+    /// record of len_none bytes or more, or one at an address that does
+    /// not fit 48 bits, is not copied (none).
+    fn copy(records: Allocator, line: []const u8, fields: []const []const u8, output_indices: []const usize, delimiter: u8) !u64 {
+        const n = output_indices.len;
+        var len: usize = n -| 1;
+        for (output_indices) |idx| len += fieldLen(line, fieldAt(fields, idx), delimiter, n);
+        if (len >= len_none) return none;
+        const rec = try records.alloc(u8, len);
+        const addr: u64 = @intFromPtr(rec.ptr);
+        if (addr >> 48 != 0) return none;
+        var at: usize = 0;
+        for (output_indices, 0..) |idx, j| {
+            if (j > 0) {
+                rec[at] = delimiter;
+                at += 1;
+            }
+            at += putField(rec[at..], line, fieldAt(fields, idx), delimiter, n);
+        }
+        std.debug.assert(at == len);
+        return addr << 16 | len;
+    }
+
+    fn fieldAt(fields: []const []const u8, idx: usize) []const u8 {
+        return if (idx < fields.len) fields[idx] else "";
+    }
+
+    /// Whether `f`, as split from `line`, is a quoted field holding a ""
+    /// pair: the one case simd.unescapeQuotedField changes. Unescaped it
+    /// holds a quote, so it is written quoted, its quotes doubled again:
+    /// `f` itself between quotes.
+    fn escaped(line: []const u8, f: []const u8) bool {
+        if (f.len < 2) return false;
+        const b = @intFromPtr(line.ptr);
+        const at = @intFromPtr(f.ptr);
+        if (at <= b or at > b + line.len) return false;
+        return line[at - b - 1] == '"' and simd.hasDoubledQuote(f);
+    }
+
+    /// The bytes appendCsvRecord writes for the field `f` unescaped.
+    fn fieldLen(line: []const u8, f: []const u8, delimiter: u8, n: usize) usize {
+        if (escaped(line, f)) return f.len + 2;
+        if (!csv.fieldNeedsQuotes(f, delimiter, n)) return f.len;
+        return f.len + 2 + std.mem.count(u8, f, "\"");
+    }
+
+    /// Writes those bytes to `out` and returns how many.
+    fn putField(out: []u8, line: []const u8, f: []const u8, delimiter: u8, n: usize) usize {
+        if (escaped(line, f)) {
+            out[0] = '"';
+            @memcpy(out[1..][0..f.len], f);
+            out[f.len + 1] = '"';
+            return f.len + 2;
+        }
+        if (!csv.fieldNeedsQuotes(f, delimiter, n)) {
+            @memcpy(out[0..f.len], f);
+            return f.len;
+        }
+        var k: usize = 0;
+        out[k] = '"';
+        k += 1;
+        for (f) |c| {
+            if (c == '"') {
+                out[k] = '"';
+                k += 1;
+            }
+            out[k] = c;
+            k += 1;
+        }
+        out[k] = '"';
+        return k + 1;
+    }
+
+    /// The record a word locates, or null for none.
+    fn record(word: u64) ?[]const u8 {
+        const len = word & len_none;
+        if (len == len_none) return null;
+        const ptr: [*]const u8 = @ptrFromInt(@as(usize, @intCast(word >> 16)));
+        return ptr[0..@intCast(len)];
+    }
+};
+
+/// One worker's out-of-line records. Every worker bumps its arena on every
+/// row, so each sits on cache lines of its own: side by side they made the
+/// scan about twice as slow.
+const RecordArena = struct {
+    arena: std.heap.ArenaAllocator align(std.atomic.cache_line),
+};
 
 /// The output record of a row, as appendCsvRecord would write it without
 /// its newline, into `out` when it fits and no field needs quoting.
@@ -1667,15 +1785,19 @@ pub fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: u
 }
 
 /// Payload words for a query: the fewest (2, 3 or 4) that hold nearly
-/// every sampled row's output record (SampleRows), or 0 when the output is
-/// too wide or needs quoting too often, so carrying it would only slow the
-/// sort. Each word less is 8 bytes less per row.
+/// every sampled row's output record (SampleRows). Failing that,
+/// out_of_line_words when the records with their word take at most half
+/// the bytes of their lines, so copying them (RecordCopier) holds far less
+/// than the file they let go of; else 0, and the output step reads the
+/// rows from the file. Each word less is 8 bytes less per row.
 fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !usize {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var buf: [max_payload_words * 8]u8 = undefined;
     var rows: usize = 0;
     var fit = [_]usize{0} ** (max_payload_words + 1); // fit[w]: within w words
+    var line_bytes: usize = 0;
+    var copy_bytes: usize = 0;
     var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
     while (sample.next()) |line| {
         rows += 1;
@@ -1685,12 +1807,20 @@ fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end:
                 if (n <= w * 8 - 1) fit[w] += 1;
             }
         }
+        line_bytes += line.len + 1;
+        // The record (a field as split keeps its "" pairs, so quoting
+        // adds its two quotes) and the entry's word.
+        copy_bytes += 8 + output_indices.len;
+        for (output_indices) |idx| {
+            const f = if (idx < fields.len) fields[idx] else "";
+            copy_bytes += f.len + @as(usize, if (csv.fieldNeedsQuotes(f, delimiter, output_indices.len)) 2 else 0);
+        }
     }
     if (rows == 0) return 0;
     for (2..max_payload_words + 1) |w| {
         if (fit[w] * 100 >= rows * 95) return w;
     }
-    return 0;
+    return if (copy_bytes * 2 <= line_bytes) out_of_line_words else 0;
 }
 
 /// ORDER BY worker: collects {sort_key, raw_line} with zero per-row allocations
@@ -1715,6 +1845,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
     // cache: released pages read the same (file_map.Releaser).
     const copies = if (ctx.row_run) |run| run.copy_out else ctx.payload_words > 0;
     var release = file_map.Releaser.init(if (ctx.query.limit >= 0 or copies) ctx.data else &.{}, ctx.chunk.start);
+
     var line_start: usize = 0;
     while (line_start < chunk_data.len) {
         release.at(chunk_data.ptr + line_start);
@@ -1888,7 +2019,9 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                     };
                 }
                 row[ctx.multi_cols.len] = (@as(u64, offset) << 24) | @as(u64, line.len);
-                if (!rejected and ctx.payload_words > 0) {
+                if (rejected) {} else if (ctx.record_allocator) |records| {
+                    row[ctx.multi_cols.len + 1] = try RecordCopier.copy(records, line, fields, ctx.output_indices, ctx.delimiter);
+                } else if (ctx.payload_words > 0) {
                     fillPayload(row[ctx.multi_cols.len + 1 ..][0..ctx.payload_words], fields, ctx.output_indices, ctx.delimiter);
                 }
                 if (!rejected) {
@@ -2417,4 +2550,46 @@ test "copiesVerbatim only accepts rows that formatting leaves as they are" {
     try std.testing.expect(!copiesVerbatim("a;b,c;d", ';', 3));
     try std.testing.expect(!copiesVerbatim("a,b", ',', 3));
     try std.testing.expect(copiesVerbatim("a;b;c", ';', 3));
+}
+
+test "RecordCopier writes a record as the output step writes it from the file" {
+    const a = std.testing.allocator;
+    var records = std.heap.ArenaAllocator.init(a);
+    defer records.deinit();
+    var splitter = simd.FieldSplitter.init(a);
+    defer splitter.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(a);
+    const lines = [_][]const u8{
+        "1,\"a \"\"q\"\" b, c\",x",
+        "2,\"x,y\",\"line\nbreak\"",
+        "3,,ab\"\"c",
+        "4,\"plain\",\"\"",
+        "5,\"\"\"\"\"\",tail",
+        "6,short",
+    };
+    const outputs = [_][]const usize{ &.{ 1, 2 }, &.{ 2, 0, 1 }, &.{1}, &.{ 2, 9 } };
+    for (lines) |line| {
+        for (outputs) |out| {
+            const fields = try splitter.split(line, ',');
+            const word = try RecordCopier.copy(records.allocator(), line, fields, out, ',');
+            // What OutputWorker.format writes for the row.
+            const values = try scratch.allocator().alloc([]const u8, out.len);
+            for (out, values) |idx, *v| v.* = if (idx < fields.len) fields[idx] else "";
+            simd.unescapeSplitFields(scratch.allocator(), line, values);
+            want.clearRetainingCapacity();
+            try csv.appendCsvRecord(&want, a, values, ',');
+            try std.testing.expectEqualStrings(want.items[0 .. want.items.len - 1], RecordCopier.record(word).?);
+        }
+    }
+    // A lone empty field is written "" (csv.fieldNeedsQuotes).
+    const one = try splitter.split("7,", ',');
+    try std.testing.expectEqualStrings("\"\"", RecordCopier.record(try RecordCopier.copy(records.allocator(), "7,", one, &.{1}, ',')).?);
+    // A record too long for its word is left to the output step.
+    const long = try a.alloc(u8, RecordCopier.len_none);
+    defer a.free(long);
+    @memset(long, 'L');
+    try std.testing.expectEqual(@as(?[]const u8, null), RecordCopier.record(try RecordCopier.copy(records.allocator(), long, &.{long}, &.{0}, ',')));
 }
