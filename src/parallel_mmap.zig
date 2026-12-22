@@ -141,7 +141,10 @@ const RawKey = struct {
 /// kept row owns its key values and output values (ownRow), as the heap
 /// frees the rows it pushes out (row_sort.ValuesSource).
 const RowRun = struct {
-    arena: std.heap.ArenaAllocator,
+    /// Each worker's run starts on a cache line of its own: every row bumps
+    /// the arena, grows `rows`, `seq` and resets `scratch`, and runs side
+    /// by side in one array shared lines across workers.
+    arena: std.heap.ArenaAllocator align(std.atomic.cache_line),
     rows: std.ArrayListUnmanaged(row_sort.Row) = .empty,
     keys: []const row_sort.Key,
     raw_keys: []const RawKey,
