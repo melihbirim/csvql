@@ -1172,13 +1172,18 @@ fn executeMultiKeySort(
     const raw_keys = try allocator.alloc(RawKey, num_keys);
     defer allocator.free(raw_keys);
     {
-        const is_text = try text_columns.sampleScoped(allocator, data, chunks[0].start, opts, opts.text_scope);
-        defer allocator.free(is_text);
-        for (raw_keys, 0..) |*rk, i| {
+        const cols = try allocator.alloc(usize, num_keys);
+        defer allocator.free(cols);
+        for (raw_keys, cols, 0..) |*rk, *col, i| {
             const k: parser.OrderByKey = if (i == 0) .{ .column = ob.column, .order = ob.order, .nulls_first = ob.nulls_first } else ob.secondary[i - 1];
-            const col = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
-            rk.* = .{ .col = col, .order = k.order, .nulls_first = k.nulls_first, .text = text_columns.columnIsText(is_text, col) };
+            col.* = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
+            rk.* = .{ .col = col.*, .order = k.order, .nulls_first = k.nulls_first, .text = false };
         }
+        // Only the key columns are typed (a wide file's other columns cost
+        // more to type than the sort).
+        const is_text = try text_columns.sampleScopedColumns(allocator, data, chunks[0].start, opts, opts.text_scope, cols);
+        defer allocator.free(is_text);
+        for (raw_keys) |*rk| rk.text = text_columns.columnIsText(is_text, rk.col);
     }
     // The entries hold each key as a number. A text column (DuckDB's type,
     // text_columns) sorts as strings even where its values parse as numbers

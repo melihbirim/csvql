@@ -1101,7 +1101,17 @@ fn executeSequential(
             try order_keys.append(allocator, try resolveOrderKeySrc(sk.column, sk.order, output_header.items, output_specs.items, lower_header, allocator));
             order_keys.items[order_keys.items.len - 1].nulls_first = sk.nulls_first;
         }
-        const is_text = try text_columns.sampleFile(allocator, input_file, opts, opts.text_scope);
+        // Only the key columns are typed, unless a key is a function's
+        // result: its type reads its arguments' columns.
+        var key_cols: std.ArrayListUnmanaged(usize) = .empty;
+        defer key_cols.deinit(allocator);
+        const all_cols = for (order_keys.items) |k| {
+            if (k.out_idx) |oi| switch (output_specs.items[oi]) {
+                .column => |c| try key_cols.append(allocator, c),
+                .scalar => break true,
+            } else try key_cols.append(allocator, k.raw_idx);
+        } else false;
+        const is_text = try text_columns.sampleFileColumns(allocator, input_file, opts, opts.text_scope, if (all_cols) null else key_cols.items);
         defer allocator.free(is_text);
         for (order_keys.items) |*k| {
             const src: ?usize = if (k.out_idx) |oi| switch (output_specs.items[oi]) {
@@ -2834,20 +2844,28 @@ fn executeJoinImpl(
                     };
                     break :blk n_out + h;
                 };
-                const text = for (alias_ranges, 0..) |ar, ri| {
+                try join_keys.append(aa, .{ .col_idx = col_idx, .order = k.order, .nulls_first = k.nulls_first });
+                try key_midx.append(aa, midx);
+            }
+            // Each table is typed once, for its key columns only.
+            for (alias_ranges, 0..) |ar, ri| {
+                var cols = std.ArrayListUnmanaged(usize){};
+                for (key_midx.items) |midx| {
+                    if (midx >= ar.start and midx < ar.start + ar.width) try cols.append(aa, midx - ar.start);
+                }
+                if (cols.items.len == 0) continue;
+                const path = if (ri == 0) query.file_path else joins[ri - 1].right_file;
+                const f = try std.fs.cwd().openFile(path, .{});
+                defer f.close();
+                samples[ri] = try text_columns.sampleFileColumns(aa, f, opts, @intCast(ri), cols.items);
+            }
+            for (join_keys.items, key_midx.items) |*jk, midx| {
+                jk.text = for (alias_ranges, 0..) |ar, ri| {
                     if (midx < ar.start or midx >= ar.start + ar.width) continue;
-                    if (samples[ri] == null) {
-                        const path = if (ri == 0) query.file_path else joins[ri - 1].right_file;
-                        const f = try std.fs.cwd().openFile(path, .{});
-                        defer f.close();
-                        samples[ri] = try text_columns.sampleFile(aa, f, opts, @intCast(ri));
-                    }
                     const is_text = text_columns.columnIsText(samples[ri].?, midx - ar.start);
                     if (!is_text) try join_late.append(aa, .{ .midx = midx, .scope = @intCast(ri), .col = midx - ar.start });
                     break is_text;
                 } else false;
-                try join_keys.append(aa, .{ .col_idx = col_idx, .order = k.order, .nulls_first = k.nulls_first, .text = text });
-                try key_midx.append(aa, midx);
             }
         }
         collect.hidden = hidden.items;
@@ -8048,7 +8066,21 @@ fn executeGroupBy(
             };
             try order_keys.append(allocator, .{ .col_idx = sidx, .order = sk.order, .nulls_first = sk.nulls_first });
         }
-        const is_text = try text_columns.sampleScoped(allocator, data, hinfo.data_start, opts, opts.text_scope);
+        // Only the columns the keys read are typed.
+        var key_cols: std.ArrayListUnmanaged(usize) = .empty;
+        defer key_cols.deinit(allocator);
+        for (order_keys.items) |k| {
+            const gi: ?usize = if (k.col_idx >= out_len) k.col_idx - out_len else switch (col_kinds.items[k.col_idx]) {
+                .regular => |c| blk: {
+                    try key_cols.append(allocator, c);
+                    break :blk null;
+                },
+                .group_key => |g| g,
+                else => null,
+            };
+            if (gi) |g| if (group_specs[g] == .column) try key_cols.append(allocator, group_specs[g].column);
+        }
+        const is_text = try text_columns.sampleScopedColumns(allocator, data, hinfo.data_start, opts, opts.text_scope, key_cols.items);
         defer allocator.free(is_text);
         for (order_keys.items) |*k| {
             const groupText = struct {
