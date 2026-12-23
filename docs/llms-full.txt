@@ -1,6 +1,6 @@
 # csvql, full documentation in one file
 
-> csvql (published as csvql-query on npm and PyPI) runs read-only SQL on CSV, TSV and .xlsx files in place, built for AI agents. This file is the README, the SQL reference and the security notes concatenated. Short index: https://melihbirim.github.io/csvql/llms.txt
+> csvql (published as csvql-query on npm and PyPI) runs read-only SQL on CSV, TSV and .xlsx files in place, built for AI agents. This file is the README, the MCP and install guides, the SQL reference and the security notes concatenated. Short index: https://melihbirim.github.io/csvql/llms.txt
 
 Generated from the repository at https://github.com/melihbirim/csvql by scripts/gen_llms_full.sh. Relative links below point into that repository.
 
@@ -9,11 +9,7 @@ Generated from the repository at https://github.com/melihbirim/csvql by scripts/
 
 
 
-**Give an AI agent SQL over your CSV files, not your computer.** Out of the box it can't write, can't reach the network, can't leave its folder, and can't pour a whole table into the context.
-
-> A database is something you load your data *into*. csvql is a query you run on the data where it already lives.
-
-csvql (published as `csvql-query` on npm and PyPI, `csvql` on Homebrew) runs `SELECT` on CSV files where they sit: no import, no ingest, no server. It ships as an [MCP](https://modelcontextprotocol.io/) server, so an agent can ask a question of a gigabyte file and get back a few hundred tokens instead of the file. Safe by construction, not by configuration: the SQL has no write statements and the binary has no network code. It is about as fast as DuckDB and polars on raw CSV and uses 3 to 11x less memory.
+**csvql runs SQL `SELECT` on CSV files where they sit.** One binary: no import, no server, no database.
 
 ```bash
 $ csvql "SELECT cab_type, COUNT(*) FROM 'trips.csv' GROUP BY cab_type"
@@ -22,9 +18,82 @@ green,32447
 yellow,967553
 ```
 
-[Website](https://melihbirim.github.io/csvql/) · [Quick Start](#quick-start) · [For agents](#for-agents-mcp) · [Install](#installation) · [Performance](#performance) · [SQL](#sql) · [Docs](#documentation)
+## Installation
 
----
+```bash
+brew install melihbirim/csvql/csvql    # macOS and Linux
+pip install csvql-query                # Python library
+npm install csvql-query                # Node.js library and CLI
+```
+
+Prebuilt binaries for macOS, Linux and Windows, building from source and shell completions: [docs/INSTALL.md](docs/INSTALL.md).
+
+## Usage
+
+```bash
+csvql "SELECT name, salary FROM 'data.csv' WHERE age > 30 ORDER BY salary DESC LIMIT 10"
+csvql data.csv "name,salary" "age>30" 10 "salary:desc"             # the same query without SQL
+cat data.csv | csvql "SELECT name, age FROM '-' WHERE age > 25"    # from a pipe
+csvql "SELECT name, age FROM 'data.tsv'" -d $'\t'                  # TSV
+csvql "SELECT name, age FROM 'data.csv' LIMIT 3" --json            # or --jsonl, --markdown
+csvql --schema data.csv                                            # what is in this file?
+```
+
+Every flag is in `csvql --help`.
+
+## What it is
+
+- **Read-only, no network.** The SQL has no `INSERT`, `UPDATE`, `DELETE` or `DROP`, and the binary has no network code. [SECURITY.md](SECURITY.md)
+- **Flat memory on aggregates.** A `GROUP BY` over a 0.7 GB file takes 0.2 s and 74 MB; over an 8 GB file, 2.4 s and the same 74 MB. `ORDER BY` has to keep rows, so it does not stay flat. [BENCHMARKS.md](BENCHMARKS.md)
+- **An MCP server for agents.** `csvql --mcp` gives an agent the same queries, confined to one folder, with results capped at about 100 rows per call. [docs/MCP.md](docs/MCP.md)
+
+## What it is not
+
+- **Not a database.** No `UNION`, no window functions, inner and left joins only, and the only subquery is `col IN (SELECT ...)`. Unsupported SQL errors rather than returning wrong data. If you need full SQL, use DuckDB.
+- **Not for every file.** Input is CSV, TSV or the first sheet of an `.xlsx`. No Parquet and no JSON input.
+- **Not fast everywhere.** Quoted CSV is about 3x slower than unquoted, and `MEDIAN` and `GROUP BY` with millions of groups are slower than DuckDB.
+
+Every limitation, with its tracking issue: [SQL_REFERENCE.md#known-limitations](SQL_REFERENCE.md#known-limitations).
+
+## SQL
+
+`SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, `JOIN`, `LEFT JOIN`, `DISTINCT`, `CASE WHEN`, arithmetic, aggregates, and string, math and date functions. Syntax and examples are in [SQL_REFERENCE.md](SQL_REFERENCE.md); what is tested against DuckDB is in [CORRECTNESS.md](CORRECTNESS.md).
+
+## MCP
+
+```bash
+cd ~/data && csvql install    # registers csvql in Claude Code and Claude Desktop
+```
+
+Other clients, the three tools, and running it over SSH next to the data: [docs/MCP.md](docs/MCP.md).
+
+## Documentation
+
+| Document | Description |
+| --- | --- |
+| [docs/INSTALL.md](docs/INSTALL.md) | Binaries, libraries, building from source, shell completions |
+| [docs/MCP.md](docs/MCP.md) | MCP setup, tools, sandbox, remote access |
+| [SQL_REFERENCE.md](SQL_REFERENCE.md) | Full SQL syntax, runnable examples, DuckDB differences, limitations |
+| [SECURITY.md](SECURITY.md) | Security posture, network and disk-write guarantees, hardening |
+| [CORRECTNESS.md](CORRECTNESS.md) | What is tested against DuckDB, how, known gaps, error behaviour |
+| [BENCHMARKS.md](BENCHMARKS.md) | Full performance analysis vs DuckDB, polars, pandas, DataFusion |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Engine design, optimization techniques |
+| [SIMPLE_QUERY_LANGUAGE.md](SIMPLE_QUERY_LANGUAGE.md) | Simple mode syntax reference |
+| [docs/PYTHON.md](docs/PYTHON.md) · [docs/NODE.md](docs/NODE.md) · [docs/LIBRARY.md](docs/LIBRARY.md) | Python, Node.js and Zig library APIs |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guidelines |
+
+Website and blog: [melihbirim.github.io/csvql](https://melihbirim.github.io/csvql/).
+
+## License
+
+MIT, see [LICENSE.md](LICENSE.md).
+
+
+==================== docs/MCP.md ====================
+
+# MCP server
+
+`csvql --mcp` is an [MCP](https://modelcontextprotocol.io/) server, so an agent can ask a question of a gigabyte file and get back a few hundred tokens instead of the file.
 
 ## Why this exists
 
@@ -38,45 +107,9 @@ Agents are getting access to company data. The usual paths are a database connec
 - **Flat memory.** An aggregate holds a running accumulator, not a dataset: 74 MB on a 0.7 GB file and 74 MB on an 8 GB one. It fits on the small VM beside the data.
 - **Auditable.** `--audit <file>` appends one JSONL record per query, including refused ones with the error name. Over SSH you inherit your existing keys, bastion and logs.
 
-Full posture, including two known gaps on macOS and Windows: [SECURITY.md](SECURITY.md).
+Full posture, including two known gaps on macOS and Windows: [SECURITY.md](https://github.com/melihbirim/csvql/blob/main/SECURITY.md).
 
-## What it does not do
-
-- **It is not a database.** No `UNION`, no window functions, no `RIGHT`/`FULL`/`CROSS JOIN` (inner and left hash joins only). The only subquery shape is `col IN (SELECT ...)`. These error rather than return wrong data. If you need full SQL, use DuckDB.
-- **Scalar functions in `WHERE`** are limited to `DATEDIFF`, `DATEADD` and `EXTRACT`. Others (`UPPER`, `ROUND`, ...) are `SELECT`-only and currently fail in `WHERE` with a misleading `ColumnNotFound`.
-- **Excel files are read, not streamed.** `FROM 'sales.xlsx'` queries the first sheet (dates come out as `YYYY-MM-DD`, formulas as their saved value), but the sheet is unpacked in memory first: a 9 MB, 300k row workbook takes about 230 MB and 0.6 s. Other sheets, `.xls` and `.xlsb` are not supported.
-- **Quoted CSV is about 3x slower** than unquoted. Quotes disable the 16-byte skip the scanner relies on.
-- **`MEDIAN` buffers every value in a group**, so on 20M rows it is 5x slower than DuckDB ([#205](https://github.com/melihbirim/csvql/issues/205)). High-cardinality `GROUP BY` (millions of groups) is also slower.
-- **Input is CSV, TSV or `.xlsx`.** No Parquet, no JSON or JSONL input; JSON and JSONL are output formats only.
-
-Full list with tracking issues: [SQL_REFERENCE.md#known-limitations](SQL_REFERENCE.md#known-limitations).
-
-## Quick Start
-
-```bash
-# SQL mode
-csvql "SELECT name, salary FROM 'data.csv' WHERE age > 30 ORDER BY salary DESC LIMIT 10"
-
-# Simple mode: same query, positional
-csvql data.csv "name,salary" "age>30" 10 "salary:desc"
-
-# Pipes
-cat data.csv | csvql "SELECT name, age FROM '-' WHERE age > 25"
-csvql "SELECT * FROM 'data.csv' WHERE status = 'active'" > output.csv
-
-# Other formats
-csvql "SELECT name, age FROM 'data.tsv'" -d $'\t'
-csvql "SELECT name, age FROM 'data.csv' LIMIT 3" --json      # or --jsonl, --markdown
-
-# What is in this file?
-csvql --schema data.csv
-```
-
-Flags: `-d/--delimiter`, `--json`, `--jsonl`, `--markdown`, `--no-header`, `--no-input-header` (headerless files get `c1..cN`), `-o/--output`, `--threads`, `--strict`, `--schema`, `--root`, `--deny-columns`, `--audit`, `--mcp`. Details in `csvql --help`. Simple mode: [SIMPLE_QUERY_LANGUAGE.md](SIMPLE_QUERY_LANGUAGE.md).
-
-## For agents (MCP)
-
-### Setup
+## Setup
 
 ```bash
 cd ~/data && csvql install    # registers csvql in Claude Code and Claude Desktop; --print to dry-run
@@ -94,7 +127,7 @@ Alternatives: a one-click `csvql-<platform>.mcpb` bundle for Claude Desktop on t
 
 VS Code (Copilot) takes the same `command`/`args` under `servers` in `.vscode/mcp.json` with `"type": "stdio"`.
 
-### Tools
+## Tools
 
 | Tool | Returns |
 |------|---------|
@@ -110,7 +143,7 @@ SELECT STRFTIME('%Y-%m', order_date) AS month, COUNT(*) FROM 'orders.csv' GROUP 
 SELECT o.id, c.name FROM 'orders.csv' o JOIN 'customers.csv' c ON o.customer_id = c.id WHERE c.region = 'West'
 ```
 
-### Remote and on-prem
+## Remote and on-prem
 
 Run csvql on the server next to the data and connect over SSH. Only the SQL and the small result cross the wire. No open port, no reverse proxy, no new credentials:
 
@@ -119,9 +152,9 @@ Run csvql on the server next to the data and connect over SSH. Only the SQL and 
 { "command": "ssh", "args": ["analyst@dataserver", "csvql", "--mcp", "--root", "/data"] }
 ```
 
-Without `--root`, `--mcp` is confined to the directory it was started in. Set `--root` explicitly when an agent or another user can reach csvql, since that directory depends on how the client launches the server. Pair it with an unprivileged OS user and a read-only mount. Checklist: [SECURITY.md#hardening-for-on-prem-and-remote-access](SECURITY.md#hardening-for-on-prem-and-remote-access).
+Without `--root`, `--mcp` is confined to the directory it was started in. Set `--root` explicitly when an agent or another user can reach csvql, since that directory depends on how the client launches the server. Pair it with an unprivileged OS user and a read-only mount. Checklist: [SECURITY.md#hardening-for-on-prem-and-remote-access](https://github.com/melihbirim/csvql/blob/main/SECURITY.md#hardening-for-on-prem-and-remote-access).
 
-### What an agent can do, out of the box
+## What an agent can do, out of the box
 
 Default settings, no hardening flags. DuckDB is the CLI an agent with a shell would call; it can be locked down with `SET enable_external_access = false` and read-only mode, but only if someone remembers to.
 
@@ -136,11 +169,14 @@ Default settings, no hardening flags. DuckDB is the CLI an agent with a shell wo
 
 Check the DuckDB column yourself: `duckdb -c "COPY (SELECT 1) TO 'x.csv'"` and `duckdb -c "SELECT current_setting('enable_external_access')"`.
 
-### Token cost
+## Token cost
 
-Five questions about a taxi dataset cost about 640 tokens over MCP, tool schema included, and the cost does not change with file size. Pasting the 417 MB file would cost about 230 million tokens, which is a feasibility argument, not a savings figure. An agent that already has a shell and runs `duckdb -csv` uses slightly fewer tokens than csvql over MCP, because MCP returns JSON. The case for csvql with agents is `--root`, read-only execution, the output cap and memory, not token count. Measure it: [`bench/bench_tokens.py`](bench/bench_tokens.py).
+Five questions about a taxi dataset cost about 640 tokens over MCP, tool schema included, and the cost does not change with file size. Pasting the 417 MB file would cost about 230 million tokens, which is a feasibility argument, not a savings figure. An agent that already has a shell and runs `duckdb -csv` uses slightly fewer tokens than csvql over MCP, because MCP returns JSON. The case for csvql with agents is `--root`, read-only execution, the output cap and memory, not token count. Measure it: [`bench/bench_tokens.py`](https://github.com/melihbirim/csvql/blob/main/bench/bench_tokens.py).
 
-## Installation
+
+==================== docs/INSTALL.md ====================
+
+# Installation
 
 **Homebrew** (macOS / Linux):
 
@@ -181,7 +217,7 @@ zig build -Doptimize=ReleaseFast
 sudo cp zig-out/bin/csvql /usr/local/bin/
 ```
 
-**Shell completions** for bash and zsh live in [`completions/`](completions/). They complete the flags in `csvql --help`, the `install` subcommand and file paths.
+**Shell completions** for bash and zsh live in [`completions/`](https://github.com/melihbirim/csvql/tree/main/completions). They complete the flags in `csvql --help`, the `install` subcommand and file paths.
 
 ```bash
 # bash: add to ~/.bashrc (on macOS, Terminal opens login shells, so use ~/.bash_profile)
@@ -194,57 +230,6 @@ cp completions/_csvql ~/.zsh/completions/_csvql
 #   fpath=(~/.zsh/completions $fpath)
 #   autoload -Uz compinit && compinit
 ```
-
-## Performance
-
-Same `GROUP BY department` on raw CSV, one process per engine, Apple M2 Pro with 16 GB. Peak memory and wall time:
-
-| File | csvql | DuckDB | polars 2.0 |
-| --- | --- | --- | --- |
-| 0.69 GB | **74 MB** / 0.2s | 254 MB / 0.8s | 1151 MB / 0.6s |
-| 1.89 GB | **74 MB** / 0.4s | 253 MB / 1.2s | 2107 MB / 1.1s |
-| 3.80 GB | **75 MB** / 0.7s | 275 MB / 2.1s | 2666 MB / 9.8s |
-| 8.14 GB | **74 MB** / 2.4s | 367 MB / 5.5s | 1754 MB / 26.7s |
-
-Memory is flat because an aggregate holds an accumulator, not a dataset. That holds for aggregates, not for `ORDER BY`, which has to keep rows. Speed is in the same band as the other two: csvql is 2 to 5x ahead on scans, filters and small files, far ahead on joins against raw CSV, level with polars on `COUNT(*)` and top-N, and behind DuckDB on `MEDIAN` and on `GROUP BY` with millions of groups. None of that matters on an agent's timescale. The memory does, because it decides what box csvql can run on.
-
-Every number has a reproduce script. Full tables, including quoted CSV, wide files, joins, subqueries and the losses: **[BENCHMARKS.md](BENCHMARKS.md)**.
-
-## SQL
-
-Files: `.csv`, `.tsv` (with `-d '\t'`) and `.xlsx` (first sheet). `SELECT` / `FROM` / `WHERE` / `GROUP BY` / `HAVING` / `ORDER BY` / `LIMIT` / `OFFSET`, `JOIN` and `LEFT JOIN` (chained), `col IN (SELECT ...)`, `LIKE` / `ILIKE` / `BETWEEN` / `IS NULL` / `AND` / `OR` / `NOT`, `DISTINCT`, `CASE WHEN`, arithmetic (`+ - * /` in `SELECT`, `WHERE`, inside aggregates and over their results: `SUM(price * qty)`, `WHERE price * qty > 100`, `SUM(a) / COUNT(*)`), column names with spaces as `"First Name"`, `` `First Name` `` or `[First Name]`. Aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `VARIANCE`, `STDDEV`, `MEDIAN`, `QUANTILE`, `MODE`, `GROUP_CONCAT`, `COUNT(DISTINCT)`. Scalars in `SELECT`: string (`UPPER`, `LOWER`, `TRIM`, `LENGTH`, `REVERSE`, `CONCAT`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `REPEAT`, `POSITION`, `INSTR`, `SUBSTR`, `REPLACE`, `SPLIT_PART`, `LPAD`, `RPAD`), math (`ABS`, `SIGN`, `CEIL`, `FLOOR`, `MOD`, `ROUND`, `TRUNC`, `SQRT`, `POWER`, `LN`, `LOG`, `EXP`, `GREATEST`, `LEAST`), `CAST`, `COALESCE`, `NULLIF`, `IFNULL`, dates (`STRFTIME`, `DATE_PART`, `EXTRACT`, `DATEDIFF`, `DATEADD`, `CURRENT_DATE`, `NOW()`, `CURRENT_TIMESTAMP`).
-
-```bash
-csvql "SELECT department, COUNT(*), AVG(salary) FROM 'data.csv' WHERE salary > 50000 GROUP BY department HAVING COUNT(*) > 10 ORDER BY department"
-csvql "SELECT e.name, d.dept_name FROM 'employees.csv' e JOIN 'departments.csv' d ON e.dept_id = d.id WHERE d.dept_name = 'Engineering'"
-csvql "SELECT id FROM 'orders.csv' WHERE customer_id IN (SELECT id FROM 'customers.csv' WHERE region = 'EU')"
-```
-
-Full syntax and limitations: **[SQL_REFERENCE.md](SQL_REFERENCE.md)**. What is differentially tested against DuckDB: **[CORRECTNESS.md](CORRECTNESS.md)**.
-
-## Documentation
-
-| Document | Description |
-| --- | --- |
-| [SQL_REFERENCE.md](SQL_REFERENCE.md) | Full SQL syntax, runnable examples, DuckDB differences, limitations |
-| [SECURITY.md](SECURITY.md) | Security posture, network and disk-write guarantees, hardening |
-| [CORRECTNESS.md](CORRECTNESS.md) | What is tested against DuckDB, how, known gaps, error behaviour |
-| [BENCHMARKS.md](BENCHMARKS.md) | Full performance analysis vs DuckDB, polars, pandas, DataFusion |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Engine design, optimization techniques |
-| [SIMPLE_QUERY_LANGUAGE.md](SIMPLE_QUERY_LANGUAGE.md) | Simple mode syntax reference |
-| [docs/PYTHON.md](docs/PYTHON.md) · [docs/NODE.md](docs/NODE.md) · [docs/LIBRARY.md](docs/LIBRARY.md) | Python, Node.js and Zig library APIs |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guidelines |
-
-## Planned
-
-- HTTP/SSE MCP transport, so one csvql can serve a team as a shared service ([#60](https://github.com/melihbirim/csvql/issues/60)).
-- `MEDIAN` in O(groups) memory ([#205](https://github.com/melihbirim/csvql/issues/205)).
-
-Shipped features are in the [release notes](https://github.com/melihbirim/csvql/releases). [Good first issues](https://github.com/melihbirim/csvql/labels/good%20first%20issue) are scoped with file pointers and done-when criteria.
-
-## License
-
-MIT, see [LICENSE.md](LICENSE.md).
 
 
 ==================== SQL_REFERENCE.md ====================

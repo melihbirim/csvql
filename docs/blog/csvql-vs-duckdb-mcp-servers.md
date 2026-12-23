@@ -85,4 +85,4 @@ It needs an account and a cluster, and on AWS its compute takes about 45 seconds
 - **Pick Polars Nanook** when your team already runs Polars and wants the agent on the same managed platform, with an account and compute to provision.
 - **Do not give the agent the DuckDB CLI through a shell** unless you have set `enable_external_access=false` and read-only mode yourself. By default it can write files and fetch URLs.
 
-Check the csvql column yourself: every claim is in the [README](https://github.com/melihbirim/csvql#what-an-agent-can-do-out-of-the-box) with the command that demonstrates it. The DuckDB CLI defaults: `duckdb -c "SELECT current_setting('enable_external_access')"`.
+Check the csvql column yourself: every claim is in the [MCP guide](https://github.com/melihbirim/csvql/blob/main/docs/MCP.md#what-an-agent-can-do-out-of-the-box) with the command that demonstrates it. The DuckDB CLI defaults: `duckdb -c "SELECT current_setting('enable_external_access')"`.

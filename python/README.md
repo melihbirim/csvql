@@ -4,77 +4,52 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/melihbirim/csvql/blob/main/LICENSE.md)
 [![PyPI](https://img.shields.io/pypi/v/csvql-query)](https://pypi.org/project/csvql-query/)
 
-**Query CSV files with SQL from Python — powered by a Zig/SIMD engine.**
+**SQL `SELECT` on CSV files where they sit, from Python.** No import, no server, no database, and no dependencies. It is the [csvql](https://github.com/melihbirim/csvql) engine as a native library.
 
-Zero-copy mmap reads + SIMD parsing happen before Python ever sees the data.
-Faster than DuckDB on typical workloads, no dependencies required.
-
-## Installation
+## Install
 
 ```bash
 pip install csvql-query
 ```
 
-## Quick Start
+Python 3.10 or later. Wheels for macOS (arm64, x86_64), Linux (x86_64, aarch64) and Windows (x64).
+
+## Usage
 
 ```python
 import csvql
 
-# Returns a list of dicts (like csv.DictReader, but with SQL)
+# SQL in, list of dicts out
 rows = csvql.query("SELECT name, salary FROM 'employees.csv' WHERE salary > 100000 ORDER BY salary DESC")
 # [{'name': 'Alice', 'salary': '185000'}, ...]
 
-# Raw CSV string
-csv_str = csvql.query_csv("SELECT * FROM 'data.csv' LIMIT 10")
+# CSV text
+csv_text = csvql.query_csv("SELECT * FROM 'employees.csv' LIMIT 10")
 
-# pandas DataFrame (pandas must be installed)
-df = csvql.query_df("SELECT category, COUNT(*) as n FROM 'sales.csv' GROUP BY category")
+# pandas DataFrame (needs pandas)
+df = csvql.query_df("SELECT department, COUNT(*) AS n FROM 'employees.csv' GROUP BY department")
 
-# (headers, rows) tuples — no dependencies
-headers, rows = csvql.query_tuples("SELECT name, age FROM 'users.csv' WHERE age > 25")
+# (headers, rows) tuples
+headers, rows = csvql.query_tuples("SELECT name, age FROM 'employees.csv' WHERE age > 25")
 ```
 
-## API
+| Function | Returns |
+| --- | --- |
+| `query(sql)` | `list[dict]` |
+| `query_csv(sql)` | `str` |
+| `query_df(sql)` | pandas `DataFrame` |
+| `query_tuples(sql)` | `(list[str], list[tuple])` |
 
-| Function | Returns | Description |
-|---|---|---|
-| `query(sql)` | `list[dict]` | Execute SQL, get list of dicts |
-| `query_csv(sql)` | `str` | Execute SQL, get raw CSV string |
-| `query_df(sql)` | `DataFrame` | Execute SQL, get pandas DataFrame |
-| `query_tuples(sql)` | `(list[str], list[tuple])` | Execute SQL, get (headers, rows) |
+File paths go in single quotes inside `FROM`. Full API: [docs/PYTHON.md](https://github.com/melihbirim/csvql/blob/main/docs/PYTHON.md).
 
-## SQL Support
+## What it is, and is not
 
-The SQL path is embedded in the query string (same as the CLI):
+- **Read-only.** `SELECT` only: no `INSERT`, `UPDATE`, `DELETE` or `DROP`, and no network code.
+- **Not a database.** No `UNION`, no window functions, inner and left joins only. Unsupported SQL errors rather than returning wrong data.
+- **Not the MCP server.** That is in the standalone `csvql` binary: [docs/MCP.md](https://github.com/melihbirim/csvql/blob/main/docs/MCP.md).
 
-```python
-# Filtering, ordering, limiting
-csvql.query("SELECT name, city FROM 'data.csv' WHERE age > 30 ORDER BY name LIMIT 5")
+Supported SQL: [SQL_REFERENCE.md](https://github.com/melihbirim/csvql/blob/main/SQL_REFERENCE.md). What is tested against DuckDB: [CORRECTNESS.md](https://github.com/melihbirim/csvql/blob/main/CORRECTNESS.md).
 
-# Aggregation
-csvql.query("SELECT department, AVG(salary) FROM 'emp.csv' GROUP BY department")
+## License
 
-# Unix pipes — use '-' as the filename
-import subprocess, sys
-# or just pass stdin data via the engine directly
-```
-
-Full SQL reference: [SIMPLE_QUERY_LANGUAGE.md](https://github.com/melihbirim/csvql/blob/main/SIMPLE_QUERY_LANGUAGE.md)
-
-## Performance
-
-- mmap + SIMD parsing — data is never copied into Python memory
-- Parallel chunk processing on multi-core machines
-- Typically 5–9x faster than DuckDB on 1M-row CSVs
-
-## Requirements
-
-- Python ≥ 3.10
-- macOS (x86_64 / arm64) or Linux (x86_64)
-- `pandas` optional — only needed for `query_df()`
-
-## Links
-
-- [GitHub](https://github.com/melihbirim/csvql)
-- [CLI Installation](https://github.com/melihbirim/csvql#installation)
-- [SQL Reference](https://github.com/melihbirim/csvql/blob/main/SIMPLE_QUERY_LANGUAGE.md)
+MIT · [github.com/melihbirim/csvql](https://github.com/melihbirim/csvql)
