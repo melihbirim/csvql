@@ -76,7 +76,7 @@ engine.execute(query)
 └─→ executeSequential               (BulkCsvReader, no mmap, src/engine.zig)
 ```
 
-### Tier 1 — Small files (≤ 5 MB): `executeSequential`
+### Tier 1 — Small files (≤ 1 MB, or ≤ 5 MB on one thread): `executeSequential`
 
 **Entry point:** `src/engine.zig → executeSequential`  
 **Reader:** `BulkCsvReader` — a 2 MB ring-buffer reader with no `mmap` call.
@@ -95,7 +95,7 @@ For files under a few MB the kernel already has the pages in page-cache after th
 
 **Scalar SELECT functions** (`UPPER`, `LOWER`, `TRIM`, etc.) always go through `executeSequential` when the file is ≤ 10 MB or when `ORDER BY`/`DISTINCT`/`LIMIT` are present — even for larger files — because the per-row scalar eval needs the per-record allocator that the sequential path provides.
 
-### Tier 2 — Medium files (5 MB – 10 MB): `executeMapped`
+### Tier 2 — One thread, over 5 MB: `executeMapped`
 
 **Entry point:** `src/mmap_engine.zig → executeMapped`  
 **Reader:** `std.posix.mmap` — entire file mapped as a single `[]const u8`.
@@ -110,15 +110,15 @@ mmap(file) → []const u8 ──line scan──► parseCSVFieldsStatic ──�
                OS lazy-loads pages)
 ```
 
-**Why single-threaded here:**  
-Splitting work across threads has fixed overhead (thread spawn, chunk alignment, result merge). For files in the 5–10 MB range the total work is small enough that this overhead dominates and single-threaded is faster.
+**When this path runs:**  
+On one thread only: a single-core machine or `--threads 1`. With two or more cores a file over 1 MB takes the workers of Tier 3. From 1 to 10 MB they are several times as fast as this path: 10 ms against 41 ms for `SELECT *` over a 9.5 MB file on 12 cores.
 
-### Tier 3 — Large files (> 10 MB): `executeParallelMapped`
+### Tier 3 — Files over 1 MB, two or more cores: `executeParallelMapped`
 
 **Entry point:** `src/parallel_mmap.zig → executeParallelMapped`  
 **Reader:** `std.posix.mmap` + `std.posix.madvise(MADV_SEQUENTIAL)`.
 
-The file is memory-mapped once. The data region (after the header line) is split into `N = getCpuCount()` chunks aligned to newline boundaries. One OS thread per chunk is spawned via `std.Thread.spawn`.
+The file is memory-mapped once. The data region (after the header line) is split into `N` chunks aligned to newline boundaries. One OS thread per chunk is spawned via `std.Thread.spawn`. `N` is the core count for a file over 10 MB; from 1 to 10 MB it is a worker per 256 KB, up to the cores (`scanWorkers` in `src/engine.zig`).
 
 ```
 mmap(file, MADV_SEQUENTIAL)
@@ -1058,20 +1058,20 @@ Result: 457,234 rows output
 ### Scaling with File Size
 
 ```bash
-Small files (≤ 5 MB):
+Small files (≤ 1 MB):
   → Sequential BulkCsvReader (src/engine.zig)
   → No mmap overhead, 2 MB ring buffer
   → ~0.003s for 1 MB
 
-Medium files (5–10 MB):
-  → Single-threaded mmap (src/mmap_engine.zig)
+One thread, any size (--threads 1 or a single core):
+  → BulkCsvReader up to 5 MB, single-threaded mmap above (src/mmap_engine.zig)
   → Lazy page loading, zero per-row allocation
-  → ~0.05s for 10 MB
+  → ~0.04s for 10 MB
 
-Large files (> 10 MB):
+Files over 1 MB, 2+ cores:
   → Parallel mmap (src/parallel_mmap.zig)
-  → N-core scaling, lock-free workers
-  → ~0.23s per 35 MB at 7 cores
+  → A worker per 256 KB up to the cores, every core over 10 MB
+  → ~0.01s for 10 MB at 12 cores, ~0.23s per 35 MB at 7 cores
 ```
 
 ### Scaling with Cores
