@@ -36,4 +36,4 @@ The boot time gap is temporary. The setup gap and the fence are not.
 
 Polars' pricing page lists "query profiling and built-in MCP server" without saying what that MCP lets an agent do, whether it is read only, or whether it can hide columns. We will update this post when Polars documents it. Polars has published no benchmarks for the distributed engine or out-of-core mode, so this post makes no speed claims either way.
 
-Sources: [Polars Cloud becomes Polars Nanook](https://pola.rs/posts/polars-cloud-becomes-polars-nanook/), [Polars pricing](https://pola.rs/pricing), [csvql README](https://github.com/melihbirim/csvql#what-an-agent-can-do-out-of-the-box), [csvql SECURITY.md](https://github.com/melihbirim/csvql/blob/main/SECURITY.md).
+Sources: [Polars Cloud becomes Polars Nanook](https://pola.rs/posts/polars-cloud-becomes-polars-nanook/), [Polars pricing](https://pola.rs/pricing), [csvql MCP guide](https://github.com/melihbirim/csvql/blob/main/docs/MCP.md#what-an-agent-can-do-out-of-the-box), [csvql SECURITY.md](https://github.com/melihbirim/csvql/blob/main/SECURITY.md).

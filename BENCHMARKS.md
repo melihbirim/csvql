@@ -1,6 +1,6 @@
 # Benchmarks
 
-Detailed performance analysis vs DuckDB (and ClickHouse where noted). For the headline numbers, see the [README](README.md#performance).
+Detailed performance analysis vs DuckDB (and ClickHouse where noted). The headline table is [Memory and time across file sizes](#memory-and-time-across-file-sizes).
 
 DuckDB and DataFusion CLIs default to displaying only 40 rows, making them appear faster than they are. These benchmarks use `-csv` mode (DuckDB) and `FORMAT CSV` (ClickHouse) to force full output materialization. DataFusion CLI caps output at ~8K rows regardless of settings, so full-output numbers are unavailable for it.
 
