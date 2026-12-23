@@ -926,21 +926,22 @@ fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, o
     // parallel threshold, run on executeSequential's MultiKeyCtx.
     const multi_key_order = if (query.order_by) |ob| ob.secondary.len > 0 else false;
 
-    // Use parallel memory-mapped I/O for large files (2+ cores, no LIMIT unless
-    // ORDER BY). Of the parallel paths only the multi-key sort applies OFFSET.
-    if ((query.offset == 0 or multi_key_order) and file_stat.size > 10 * 1024 * 1024 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
-        const num_threads = options_mod.effectiveThreadCount(opts);
-        if (num_threads > 1) {
-            if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, opts)) |_| {
+    // Use parallel memory-mapped I/O for files over 1 MiB (2+ cores, no LIMIT
+    // unless ORDER BY). Of the parallel paths only the multi-key sort applies
+    // OFFSET. Up to 10 MiB the workers are fewer than the cores (scanWorkers).
+    const scan_workers = scanWorkers(options_mod.effectiveThreadCount(opts), file_stat.size);
+    if ((query.offset == 0 or multi_key_order) and scan_workers > 1 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
+        var worker_opts = opts;
+        worker_opts.threads = scan_workers;
+        if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.MultiKeyFallback => {
+                try file.seekTo(0);
+                try executeSequential(allocator, query, file, output_file, opts);
                 return;
-            } else |err| switch (err) {
-                error.MultiKeyFallback => {
-                    try file.seekTo(0);
-                    try executeSequential(allocator, query, file, output_file, opts);
-                    return;
-                },
-                else => return err,
-            }
+            },
+            else => return err,
         }
     }
 
@@ -2888,11 +2889,11 @@ fn executeJoinImpl(
         if (opts.format != .csv) break :parallel;
         if (opts.no_input_header) break :parallel;
         if (!buffered and (query.limit >= 0 or query.offset > 0)) break :parallel;
-        const nthreads = options_mod.effectiveThreadCount(opts);
+        const base_size = (base_file.stat() catch break :parallel).size;
+        // One thread for a base table of up to 1 MiB (scanWorkers).
+        const nthreads = scanWorkers(options_mod.effectiveThreadCount(opts), base_size);
         if (nthreads <= 1) break :parallel;
         if (nthreads > 256) break :parallel; // writeMergedJoinRuns merges up to 256 runs
-        const base_size = (base_file.stat() catch break :parallel).size;
-        if (base_size < 8 * 1024 * 1024) break :parallel; // small base: sequential is fine
 
         const base_data = file_map.map(base_file, base_size) catch break :parallel;
         defer file_map.unmap(base_data);
@@ -5192,6 +5193,46 @@ fn executeDistinct(
     try writer.flush();
 }
 
+/// Scans run on workers above this size and on one thread up to it:
+/// aggregates, GROUP BY, a plain SELECT with or without ORDER BY, and the base
+/// table of a JOIN. The limit was 10 MiB (8 for a JOIN), and from 1 to 10 MiB
+/// one thread took several times as long as the workers do: 18.5 ms against
+/// 2.3 ms for GROUP BY SUM over a 9.5 MB file of six columns on 12 cores.
+const parallel_min_bytes: u64 = 1024 * 1024;
+
+/// What a worker must have to scan for its thread to pay for itself below
+/// 10 MiB. Starting a thread costs about 0.03 ms: on files of 1 to 2 MiB, 4 to
+/// 12 workers were the fastest and 96 took as long as one thread or longer.
+const parallel_bytes_per_worker: u64 = 256 * 1024;
+
+/// Workers for a scan of `file_size` bytes on `num_cores` cores; 1 means scan
+/// on the calling thread.
+fn scanWorkers(num_cores: usize, file_size: u64) usize {
+    if (num_cores <= 1 or file_size <= parallel_min_bytes) return 1;
+    // Over 10 MiB every core gets a chunk, as before.
+    if (file_size > 10 * 1024 * 1024) return num_cores;
+    return @intCast(@min(num_cores, file_size / parallel_bytes_per_worker));
+}
+
+test "scanWorkers: one thread up to 1 MiB, then a worker per 256 KiB up to the cores" {
+    const kib = 1024;
+    const mib = 1024 * kib;
+    // One core, or a file no larger than the limit: no workers.
+    try std.testing.expectEqual(@as(usize, 1), scanWorkers(1, 500 * mib));
+    try std.testing.expectEqual(@as(usize, 1), scanWorkers(12, 0));
+    try std.testing.expectEqual(@as(usize, 1), scanWorkers(12, 1 * mib));
+    // Just over it: a worker per 256 KiB, never one per core of a big machine.
+    try std.testing.expectEqual(@as(usize, 4), scanWorkers(12, 1 * mib + 1));
+    try std.testing.expectEqual(@as(usize, 4), scanWorkers(96, 1 * mib + 100 * kib));
+    try std.testing.expectEqual(@as(usize, 2), scanWorkers(2, 5 * mib));
+    try std.testing.expectEqual(@as(usize, 12), scanWorkers(12, 5 * mib));
+    try std.testing.expectEqual(@as(usize, 20), scanWorkers(96, 5 * mib));
+    try std.testing.expectEqual(@as(usize, 40), scanWorkers(96, 10 * mib));
+    // Over 10 MiB every core gets a chunk, as it always has.
+    try std.testing.expectEqual(@as(usize, 96), scanWorkers(96, 10 * mib + 1));
+    try std.testing.expectEqual(@as(usize, 12), scanWorkers(12, 500 * mib));
+}
+
 /// Execute a scalar aggregate query (aggregate functions without GROUP BY).
 /// Performs a single mmap scan accumulating one CompactAccum and emits
 /// exactly one result row.  Supports WHERE, all five aggregate functions,
@@ -5405,6 +5446,7 @@ fn executeScalarAgg(
 
     // -- Scan (parallel on large files, sequential on small) --
     const num_cores_sa = options_mod.effectiveThreadCount(opts);
+    const agg_workers = scanWorkers(num_cores_sa, file_size);
 
     // `SELECT COUNT(*)` with nothing to filter on needs record boundaries and
     // nothing else, so it does not have to split a single field. fast_count
@@ -5430,8 +5472,8 @@ fn executeScalarAgg(
     ) else null;
     if (fast_count_n) |n| {
         accum.count = @intCast(n);
-    } else if (num_cores_sa > 1 and file_size > 10 * 1024 * 1024) {
-        const n_threads = num_cores_sa;
+    } else if (agg_workers > 1) {
+        const n_threads = agg_workers;
         var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
         defer plan.deinit();
         retry: while (true) {
@@ -7662,8 +7704,9 @@ fn executeGroupBy(
     // main thread merges arithmetic results after join (O(num_groups), negligible).
     // Single-threaded fallback for small files or single-core environments.
     const num_cores = options_mod.effectiveThreadCount(opts);
-    if (num_cores > 1 and file_size > 10 * 1024 * 1024) {
-        const n_threads = num_cores;
+    const agg_workers = scanWorkers(num_cores, file_size);
+    if (agg_workers > 1) {
+        const n_threads = agg_workers;
         var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
         defer plan.deinit();
         retry: while (true) {
@@ -13413,6 +13456,92 @@ test "parallel paths split exactly when quoted fields hold newlines" {
             defer allocator.free(got);
             try std.testing.expectEqualStrings(want, got);
         }
+    }
+}
+
+test "a file of a few MiB: workers give the one-thread result" {
+    // Between 1 and 10 MiB aggregates, GROUP BY, plain scans and sorts run on
+    // workers (scanWorkers), each with a chunk of a few hundred KiB. The quoted
+    // fields hold newlines followed by text that looks like a whole record,
+    // as in the test above, and one record is about 400 KiB, longer than a
+    // chunk: the workers whose chunks fall inside it have no record of their
+    // own. The one-thread run is the reference.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,t,g,a\n");
+        var prng = std.Random.DefaultPrng.init(11);
+        const r = prng.random();
+        for (0..60_000) |i| { // about 3 MB
+            const k = r.uintLessThan(usize, 7);
+            const cents = i * 37 % 100_003; // a: an amount with two decimals
+            if (k == 0) {
+                try w.print("{d},plain,g{d},{d}.{d:0>2}\n", .{ i, i % 3, cents / 100, cents % 100 });
+                continue;
+            }
+            try w.print("{d},\"q", .{i});
+            const lines: usize = if (i == 30_000) 60_000 else k;
+            for (0..lines) |j| try w.print("\n{d},{d},gX", .{ i % 10, j % 10 });
+            if (r.boolean()) try w.writeAll("\n\"\",x");
+            try w.print("\n\",g{d},{d}.{d:0>2}\n", .{ i % 3, cents / 100, cents % 100 });
+        }
+        try w.flush();
+    }
+    const size = (try tmp.dir.statFile("input.csv")).size;
+    try std.testing.expect(size > 2 * 1024 * 1024 and size < 10 * 1024 * 1024);
+    const queries = [_][]const u8{
+        "SELECT g, COUNT(*), SUM(id) FROM '{s}' GROUP BY g ORDER BY g",
+        "SELECT g, MIN(t), MAX(id), AVG(id) FROM '{s}' WHERE id > 100 GROUP BY g ORDER BY g",
+        "SELECT DISTINCT g FROM '{s}' ORDER BY g",
+        "SELECT COUNT(*), SUM(id), COUNT(DISTINCT g), MIN(t) FROM '{s}'",
+        "SELECT COUNT(*), MAX(id) FROM '{s}' WHERE g = 'g1'",
+        "SELECT g, SUM(a), AVG(a) FROM '{s}' GROUP BY g ORDER BY g",
+        // Plain scans and sorts.
+        "SELECT id, t, g, a FROM '{s}'",
+        "SELECT id, g FROM '{s}' WHERE id > 5 AND g = 'g2'",
+        "SELECT id, a FROM '{s}' WHERE t LIKE 'pl%'",
+        "SELECT id, g FROM '{s}' ORDER BY id DESC",
+        "SELECT id, a FROM '{s}' ORDER BY a DESC, id",
+        "SELECT id, t FROM '{s}' ORDER BY id DESC LIMIT 5",
+    };
+    for (queries) |sql| {
+        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        defer allocator.free(want);
+        if (std.mem.startsWith(u8, sql, "SELECT g,")) try std.testing.expect(std.mem.indexOf(u8, want, "gX") == null);
+        for ([_]usize{ 2, 3, 8, 64 }) |threads| {
+            const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+            defer allocator.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // VARIANCE and STDDEV merge their workers' Welford partials
+    // (welfordMerge), and that merge rounds differently for each split of the
+    // rows: the last two or three digits move with the thread count, here as
+    // they do above 10 MiB. They must agree well past the digits anyone reads.
+    const var_sql = "SELECT g, VARIANCE(a), STDDEV(a) FROM '{s}' GROUP BY g ORDER BY g";
+    const var_want = try runLargeQueryForTest(allocator, &tmp, var_sql, .{ .threads = 1 });
+    defer allocator.free(var_want);
+    for ([_]usize{ 2, 3, 8, 64 }) |threads| {
+        const got = try runLargeQueryForTest(allocator, &tmp, var_sql, .{ .threads = threads });
+        defer allocator.free(got);
+        var want_it = std.mem.tokenizeAny(u8, var_want, ",\n");
+        var got_it = std.mem.tokenizeAny(u8, got, ",\n");
+        while (want_it.next()) |want_tok| {
+            const got_tok = got_it.next().?;
+            const want_num = std.fmt.parseFloat(f64, want_tok) catch {
+                try std.testing.expectEqualStrings(want_tok, got_tok);
+                continue;
+            };
+            try std.testing.expectApproxEqRel(want_num, try std.fmt.parseFloat(f64, got_tok), 1e-10);
+        }
+        try std.testing.expect(got_it.next() == null);
     }
 }
 

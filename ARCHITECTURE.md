@@ -65,9 +65,10 @@ engine.execute(query)
 │   │   └─→ executeParallelScalar   (parallel mmap + per-row scalar eval)
 │   └─→ executeSequential           (BulkCsvReader, single-threaded)
 │
-├─ file > 10 MB AND (no LIMIT or LIMIT > 100 000 or has ORDER BY)
+├─ file > 1 MB AND (no LIMIT or LIMIT > 100 000 or has ORDER BY)
 │   └─ cores > 1
-│       └─→ executeParallelMapped   (parallel mmap, N worker threads)
+│       └─→ executeParallelMapped   (parallel mmap; a worker per 256 KB up
+│                                    to the cores, every core over 10 MB)
 │
 ├─ file > 5 MB
 │   └─→ executeMapped               (single-threaded mmap, src/mmap_engine.zig)
@@ -155,10 +156,10 @@ If `LIMIT ≤ 100 000` and there is no `ORDER BY`, the parallel engine is **skip
 | any | scalar agg only | `executeScalarAgg` | `src/engine.zig` |
 | any (stdin) | any | `executeFromStdin` | `src/engine.zig` |
 | > 10 MB | scalar SELECT fns, no ORDER BY/DISTINCT/LIMIT, cores > 1 | `executeParallelScalar` | `src/engine.zig` |
-| ≤ 5 MB | plain SELECT | `executeSequential` | `src/engine.zig` |
-| 5–10 MB | plain SELECT | `executeMapped` | `src/mmap_engine.zig` |
+| ≤ 1 MB, or one thread and ≤ 5 MB | plain SELECT | `executeSequential` | `src/engine.zig` |
+| > 5 MB, one thread | plain SELECT | `executeMapped` | `src/mmap_engine.zig` |
 | > 10 MB, LIMIT ≤ 100 000 (no ORDER BY) | plain SELECT | `executeSequential` | `src/engine.zig` |
-| > 10 MB | plain SELECT | `executeParallelMapped` | `src/parallel_mmap.zig` |
+| > 1 MB, cores > 1 | plain SELECT | `executeParallelMapped` | `src/parallel_mmap.zig` |
 
 ---
 
