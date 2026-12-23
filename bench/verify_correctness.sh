@@ -1287,9 +1287,9 @@ check_self \
 # silently benchmark 1MB while reporting a 417MB run.
 #
 # Note what the small size costs: the parallel scan path only engages above
-# 10MB, so this runs sequentially. It checks csvql agrees with DuckDB on messy
-# real data (quoted fields, a genuinely malformed row), NOT that parallel
-# scanning is correct — run bench/bench_taxi.sh for that.
+# 1 MiB and this file is 0.95 MiB, so this runs on one thread. It checks csvql
+# agrees with DuckDB on messy real data (quoted fields, a genuinely malformed
+# row), NOT that parallel scanning is correct — run bench/bench_taxi.sh for that.
 TAXI_CSV="${SCRIPT_DIR}/bench/taxi_sample.csv"
 if [[ -f "$TAXI_CSV" ]]; then
   echo ""

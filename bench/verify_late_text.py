@@ -7,8 +7,9 @@ whole column VARCHAR, so ORDER BY, MIN/MAX and GROUP BY keys compare it as
 text. csvql types from the same sample, then checks each value it compares
 as a number and runs the query again with the column as text when one is not.
 
-This script writes three files over the size thresholds (under 5 MB
-sequential, 5 to 10 MB mmap_engine, over 10 MB parallel), with text in `v`
+This script writes three files over the size thresholds (on one thread
+under 5 MB is sequential and over 5 MB mmap_engine; with two or more threads
+a file over 1 MB takes the parallel workers), with text in `v`
 after row 30,000 and zero-padded values in `z` after row 25,000, runs each
 query at 1 thread, the default and through stdin, and JOIN queries at 1 thread
 and the default, and compares with DuckDB's read_csv(..., sample_size=-1).

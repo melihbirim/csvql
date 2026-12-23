@@ -269,6 +269,11 @@ const RowRun = struct {
     }
 };
 
+/// Orders sort entries by where their lines sit in the mapped file.
+fn lineAddressLess(_: void, a: fast_sort.SortKey, b: fast_sort.SortKey) bool {
+    return @intFromPtr(a.line.ptr) < @intFromPtr(b.line.ptr);
+}
+
 /// Parallel memory-mapped CSV processing
 pub fn executeParallelMapped(
     allocator: Allocator,
@@ -545,8 +550,13 @@ pub fn executeParallelMapped(
             for (sort_contexts) |*ctx| {
                 if (ctx.topk) |*heap| {
                     // Heap order is not sorted order; the global sort below fixes
-                    // that. Only membership matters here.
-                    @memcpy(all_entries[offset..][0..heap.len], heap.items[0..heap.len]);
+                    // that. It keeps rows with equal keys in the order they arrive
+                    // in, though, so each worker's rows go back into file order
+                    // first: tied rows then leave in file order, as on the
+                    // one-thread engines. In heap order they did not.
+                    const kept = all_entries[offset..][0..heap.len];
+                    @memcpy(kept, heap.items[0..heap.len]);
+                    std.sort.pdq(fast_sort.SortKey, kept, {}, lineAddressLess);
                     offset += heap.len;
                     heap.deinit();
                     ctx.topk = null;

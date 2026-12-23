@@ -24,8 +24,9 @@ This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
 values, literal quotes in unquoted fields, blank lines, number-like text
 columns), one per execution
-path (engine.zig dispatches on size: under 5 MB sequential, 5 to 10 MB
-mmap_engine, over 10 MB parallel), plus three one-column files with blank
+path (on one thread engine.zig dispatches on size: under 5 MB sequential,
+over 5 MB mmap_engine; with two or more threads a file over 1 MB takes the
+parallel workers), plus three one-column files with blank
 lines, runs a set of queries on each at 1 thread, 3 threads and the default, and compares the
 parsed result with DuckDB's. Same seed, same files, same queries.
 

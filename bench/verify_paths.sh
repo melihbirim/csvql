@@ -3,9 +3,13 @@
 #
 # engine.zig dispatches on input size and thread count:
 #
-#   under 5 MB ................ executeSequential
-#   over 5 MB ................. mmap_engine.executeMapped
-#   over 10 MB, 2+ threads .... parallel_mmap.executeParallelMapped
+#   one thread, under 5 MB .... executeSequential
+#   one thread, over 5 MB ..... mmap_engine.executeMapped
+#   2+ threads, over 1 MB ..... parallel_mmap.executeParallelMapped
+#
+# The parallel limit was 10 MB until aggregates, GROUP BY, plain scans and
+# sorts took workers from 1 MB; a file under 10 MB gets fewer of them than
+# there are cores (engine.zig scanWorkers).
 #
 # Both differential suites used to run only on the default fixture from
 # gen_fixture.sh, which is 20,000 rows and 0.65 MB, so every query in CI took
@@ -21,8 +25,8 @@
 # other, because two paths can both be wrong in the same way and still match
 # the oracle on a query shape the oracle normalises.
 #
-# The four batteries run concurrently: ~42s wall instead of ~99s serial, which
-# is the slowest battery rather than the sum. They are separate processes with
+# The six batteries run concurrently, so wall time is the slowest battery
+# rather than the sum. They are separate processes with
 # their own temp dirs, and nothing here measures time, so CPU contention is
 # harmless.
 #
@@ -56,11 +60,23 @@ trap cleanup EXIT
 
 # Row counts chosen to land either side of the 5 MB and 10 MB thresholds.
 # gen_fixture.sh is deterministic, so these are the same bytes every run.
-#   60,000 rows  ~=  2.0 MB   sequential
-#  210,000 rows  ~=  7.0 MB   mmap_engine
+#   60,000 rows  ~=  2.0 MB   sequential, pinned to one thread
+#  210,000 rows  ~=  7.0 MB   mmap_engine, pinned to one thread
 #  360,000 rows  ~= 12.0 MB   parallel_mmap
+# With two or more threads every file over 1 MB takes the workers, so the two
+# smaller fixtures are pinned to one thread to stay on their paths, and run
+# once more without the pin: the same bytes on a few workers each.
 declare -a NAMES=("sequential" "mmap" "parallel")
 declare -a ROWS=(60000 210000 360000)
+
+# --threads 1 fails the "2+ threads" condition, so a file runs on the
+# one-thread path for its size.
+SHIM="$WORK/csvql_t1"
+cat > "$SHIM" <<SH
+#!/usr/bin/env bash
+exec "$CSVQL" --threads 1 "\$@"
+SH
+chmod +x "$SHIM"
 
 echo ""
 echo -e "${BOLD}Execution-path coverage${RESET}"
@@ -82,19 +98,27 @@ for i in "${!NAMES[@]}"; do
   "$SCRIPT_DIR/gen_fixture.sh" "$csv" "$rows" >/dev/null
   mb=$(awk -v b="$(wc -c < "$csv")" 'BEGIN{printf "%.1f", b/1048576}')
   LABELS+=("${name} path (${mb} MB, ${rows} rows)")
-  "$SCRIPT_DIR/verify_correctness.sh" "$csv" > "$WORK/out_${name}.txt" 2>&1 &
+  if [[ "$name" == "parallel" ]]; then
+    "$SCRIPT_DIR/verify_correctness.sh" "$csv" > "$WORK/out_${name}.txt" 2>&1 &
+  else
+    CSVQL_BIN="$SHIM" "$SCRIPT_DIR/verify_correctness.sh" "$csv" > "$WORK/out_${name}.txt" 2>&1 &
+  fi
   PIDS+=("$!")
 done
 
-# --threads 1 fails the "2+ threads" condition, so the 12 MB fixture drops from
-# parallel_mmap to mmap_engine. Same bytes, different path.
-SHIM="$WORK/csvql_t1"
-cat > "$SHIM" <<SH
-#!/usr/bin/env bash
-exec "$CSVQL" --threads 1 "\$@"
-SH
-chmod +x "$SHIM"
+# The two smaller fixtures again without the pin: workers over a file between
+# 1 and 10 MB.
+for name in sequential mmap; do
+  csv="$WORK/path_${name}.csv"
+  mb=$(awk -v b="$(wc -c < "$csv")" 'BEGIN{printf "%.1f", b/1048576}')
+  LABELS+=("workers over the ${mb} MB fixture")
+  NAMES+=("workers_${name}")
+  "$SCRIPT_DIR/verify_correctness.sh" "$csv" > "$WORK/out_workers_${name}.txt" 2>&1 &
+  PIDS+=("$!")
+done
 
+# Pinned to one thread, the 12 MB fixture drops from parallel_mmap to
+# mmap_engine. Same bytes, different path.
 big="$WORK/path_parallel.csv"
 LABELS+=("mmap_engine over the 12 MB fixture (--threads 1)")
 NAMES+=("threads1")
