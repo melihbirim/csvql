@@ -992,10 +992,10 @@ fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, o
     const multi_key_order = if (query.order_by) |ob| ob.secondary.len > 0 else false;
 
     // Use parallel memory-mapped I/O for files over 1 MiB (2+ cores, no small
-    // LIMIT unless ORDER BY). Of the parallel paths only the multi-key sort applies
+    // LIMIT unless ORDER BY). Of the parallel paths only the sorts apply
     // OFFSET. Up to 10 MiB the workers are fewer than the cores (scanWorkers).
     const scan_workers = scanWorkers(options_mod.effectiveThreadCount(opts), file_stat.size);
-    if ((query.offset == 0 or multi_key_order) and scan_workers > 1 and (query.limit < 0 or query.limit > stream_limit or query.order_by != null)) {
+    if ((query.offset == 0 or query.order_by != null) and scan_workers > 1 and (query.limit < 0 or query.limit > stream_limit or query.order_by != null)) {
         var worker_opts = opts;
         worker_opts.threads = scan_workers;
         if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts)) |_| {
@@ -3118,37 +3118,7 @@ fn executeJoinImpl(
                 const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right = right, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
                 const kept_src = row_sort.KeptSource{ .slots = slots, .keys = join_keys.items, .delimiter = opts.delimiter };
                 const src = if (keep_values) kept_src.source() else line_src.source();
-                if (query.limit < 0 and query.offset <= 0) {
-                    try writeMergedJoinRuns(allocator, runs, join_keys.items, src, nthreads, output_file);
-                } else {
-                    // The OFFSET/LIMIT window: merge heads, earlier run first
-                    // on ties.
-                    const heads = try aa.alloc(usize, nthreads);
-                    @memset(heads, 0);
-                    var scratch = row_sort.Scratch.init(allocator);
-                    defer scratch.deinit();
-                    var buf: std.ArrayList(u8) = .empty;
-                    defer buf.deinit(allocator);
-                    const start: usize = @intCast(@max(query.offset, 0));
-                    var n: usize = 0;
-                    while (n < window) : (n += 1) {
-                        var best: usize = nthreads;
-                        for (runs, 0..) |l, r| {
-                            if (heads[r] == l.len) continue;
-                            if (best == nthreads or JoinSortRow.order(join_keys.items, l[heads[r]], runs[best][heads[best]]) == .lt) best = r;
-                        }
-                        if (best == nthreads) break;
-                        if (n >= start) {
-                            try src.write(src.ctx, &scratch, runs[best][heads[best]], &buf);
-                            if (buf.items.len >= 1 << 20) {
-                                try output_file.writeAll(buf.items);
-                                buf.clearRetainingCapacity();
-                            }
-                        }
-                        heads[best] += 1;
-                    }
-                    try output_file.writeAll(buf.items);
-                }
+                try writeMergedJoinRuns(allocator, runs, join_keys.items, src, .init(query.offset, query.limit), nthreads, output_file);
                 try writer.finish();
                 try writer.flush();
                 return;
@@ -6656,8 +6626,25 @@ const GroupOrder = struct {
     slots: []const row_sort.Slot,
     /// Key columns the sample typed as numbers. A text value past the sample
     /// changes how they sort, so every group's value is looked at.
-    late: []const struct { key: usize, col: usize },
-    opts: options_mod.Options,
+    late: []const struct { key: usize, col: usize } = &.{},
+    opts: options_mod.Options = .{},
+
+    /// The column of a key that is the whole key of the group.
+    const whole_key = std.math.maxInt(usize);
+
+    /// `order` (none: every group is alike), with groups that tie on it in the
+    /// order of their keys, which is the output's order without ORDER BY.
+    fn tied(a: Allocator, order: ?GroupOrder, n_out: usize) !GroupOrder {
+        const last = ResolvedOrderKey{ .col_idx = whole_key, .order = .asc, .nulls_first = true, .text = true };
+        if (order) |o| {
+            var t = o;
+            t.keys = try std.mem.concat(a, ResolvedOrderKey, &.{ o.keys, &.{last} });
+            return t;
+        }
+        const slots = try a.alloc(row_sort.Slot, n_out);
+        @memset(slots, .rest);
+        return .{ .keys = try a.dupe(ResolvedOrderKey, &.{last}), .slots = slots };
+    }
 };
 
 /// One thread's buffers for turning groups into output rows.
@@ -6737,19 +6724,46 @@ const GroupRowMaker = struct {
         try self.having_from.append(self.arena.allocator(), f);
     }
 
+    /// The value ORDER BY key column `col` has for a group, where it takes no
+    /// more than the group's key or one aggregate; else null.
+    fn cheapValue(self: *GroupRowMaker, group: group_table.Row, col: usize) !?[]const u8 {
+        const out = self.out;
+        if (col >= out.kinds.len) return out.layout.table.keyCol(group, col - out.kinds.len);
+        return switch (out.kinds[col]) {
+            .regular => |c| self.columnValue(group, c),
+            .group_key => |g| out.layout.table.keyCol(group, g),
+            .aggregate => |i| blk: {
+                self.nextRow();
+                break :blk try aggText(self.scratch.allocator(), out.layout, out.agg_specs[i], group, i);
+            },
+            else => null,
+        };
+    }
+
+    /// The value of the file's column `c`, a GROUP BY key.
+    fn columnValue(self: *const GroupRowMaker, group: group_table.Row, c: usize) []const u8 {
+        for (self.out.group_specs, 0..) |spec, g| {
+            if (spec == .column and spec.column == c) return self.out.layout.table.keyCol(group, g);
+        }
+        return "";
+    }
+
+    /// Make room for a row's texts. Not for every row: a reset costs more
+    /// than most rows take.
+    inline fn nextRow(self: *GroupRowMaker) void {
+        self.made +%= 1;
+        if (self.made % 64 == 0) _ = self.scratch.reset(.retain_capacity);
+    }
+
     /// The output row of a group, valid until the next call; null when HAVING
     /// drops the group.
     fn make(self: *GroupRowMaker, group: group_table.Row) !?[]const []const u8 {
-        // Not for every row: a reset costs more than most rows take.
-        self.made +%= 1;
-        if (self.made % 64 == 0) _ = self.scratch.reset(.retain_capacity);
+        self.nextRow();
         const a = self.scratch.allocator();
         const out = self.out;
         for (out.agg_specs, self.aggs, 0..) |spec, *v, i| v.* = try aggText(a, out.layout, spec, group, i);
         for (out.kinds, self.row) |kind, *v| v.* = switch (kind) {
-            .regular => |c| for (out.group_specs, 0..) |spec, g| {
-                if (spec == .column and spec.column == c) break out.layout.table.keyCol(group, g);
-            } else "",
+            .regular => |c| self.columnValue(group, c),
             .group_key => |g| out.layout.table.keyCol(group, g),
             .aggregate => |i| self.aggs[i],
             .agg_arith => |aa| try formatAggArith(a, aa.expr.eval(self.aggs), aa.digits),
@@ -6812,9 +6826,12 @@ const group_part_rows = 64 * 1024;
 const GroupPartWorker = struct {
     gpa: Allocator,
     maker: GroupRowMaker,
-    parts: group_table.Parts,
+    /// The groups in order, and which of them are this thread's; or, for
+    /// keepTop, `tables`: this thread's groups in no order.
+    parts: group_table.Parts = undefined,
     part: usize = 0,
     parts_end: usize = 0,
+    tables: []const *group_table.Table = &.{},
     scratch: std.ArrayListUnmanaged(group_table.Entry) = .empty,
     buf: std.ArrayList(u8) = .empty,
     kept: ?row_sort.Keeper = null,
@@ -6878,24 +6895,54 @@ const GroupPartWorker = struct {
             const entries = try self.parts.sorted(self.part, &self.scratch);
             for (entries, 0..) |e, i| {
                 self.prefetch(entries, i);
+                try self.checkLate(e.row);
                 try self.keepRow(e.row, @as(u64, self.part) << 32 | i);
             }
         }
         self.kept.?.finish();
     }
 
-    /// Keep a group's row for the sort. `at` rises in key order, which is the
-    /// order of rows that tie on every key.
-    fn keepRow(self: *GroupPartWorker, group: group_table.Row, at: u64) !void {
+    /// As keep, from `tables`, with a last ORDER BY key that is the group's
+    /// whole key (GroupOrder.tied).
+    fn keepTop(self: *GroupPartWorker) void {
+        self.keepTopRows() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn keepTopRows(self: *GroupPartWorker) !void {
+        const order = self.maker.out.order.?;
+        for (self.tables) |t| {
+            var it = t.rows();
+            while (it.next()) |group| {
+                try self.checkLate(group);
+                const first = if (order.keys.len == 1) group_table.keyOf(group) else try self.maker.cheapValue(group, order.keys[0].col_idx);
+                if (first) |v| if (self.kept.?.past(v)) continue;
+                try self.keepRow(group, 0);
+            }
+        }
+        self.kept.?.finish();
+    }
+
+    fn checkLate(self: *const GroupPartWorker, group: group_table.Row) !void {
         const out = self.maker.out;
-        const order = out.order.?;
+        const order = &out.order.?;
         for (order.late) |l| {
             const v = out.layout.table.keyCol(group, l.key);
             if (text_columns.lateText(order.opts, order.opts.text_scope, l.col, v)) return error.LateTextColumn;
         }
+    }
+
+    /// Keep a group's row for the sort. `at` rises in key order, which is the
+    /// order of rows that tie on every key.
+    fn keepRow(self: *GroupPartWorker, group: group_table.Row, at: u64) !void {
+        const out = self.maker.out;
+        const order = &out.order.?;
         const row = try self.maker.make(group) orelse return;
         if (self.seen) |s| if (!try s.add(row)) return;
-        for (order.keys, self.key_vals) |k, *v| v.* = if (k.col_idx < row.len) row[k.col_idx] else out.layout.table.keyCol(group, k.col_idx - row.len);
+        for (order.keys, self.key_vals) |k, *v| v.* = if (k.col_idx == GroupOrder.whole_key)
+            group_table.keyOf(group)
+        else if (k.col_idx < row.len) row[k.col_idx] else out.layout.table.keyCol(group, k.col_idx - row.len);
         self.rest.clearRetainingCapacity();
         for (order.slots, row) |slot, v| if (slot == .rest) try self.rest.append(self.gpa, v);
         try self.kept.?.add(self.key_vals, at, self.rest.items);
@@ -6906,23 +6953,31 @@ const GroupPartWorker = struct {
 /// or in ORDER BY's, on up to `max_threads` threads. The header is written.
 fn writeGroups(
     gpa: Allocator,
-    out: *const GroupOutput,
+    groups_out: *const GroupOutput,
     tables: []const *group_table.Table,
     writer: *csv.RecordWriter,
     output_file: std.fs.File,
     max_threads: usize,
 ) !void {
-    const query = out.query;
+    const query = groups_out.query;
+    const window = row_sort.Window.init(query.offset, query.limit);
     var total: usize = 0;
     for (tables) |t| total += t.count;
+
+    // A LIMIT that takes few of the groups looks for them among all, with the
+    // rest in no order.
+    const top = !query.distinct and total >= group_part_rows and window.end <= total / 8;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var with_ties = groups_out.*;
+    if (top) with_ties.order = try GroupOrder.tied(arena.allocator(), groups_out.order, groups_out.kinds.len);
+    const out: *const GroupOutput = &with_ties;
+
     // DISTINCT over the output compares each row with all before it.
     const threads = if (total < 2 * group_part_rows or query.distinct) 1 else @min(max_threads, total / group_part_rows, 256);
-    const groups = try group_table.Parts.init(gpa, std.heap.page_allocator, tables, group_part_rows, threads);
-    defer groups.deinit();
-    const parts = groups.count();
-
-    const offset: usize = @intCast(@max(query.offset, 0));
-    const window: usize = if (query.limit < 0) std.math.maxInt(usize) else offset + @as(usize, @intCast(query.limit));
+    const groups: ?group_table.Parts = if (top) null else try group_table.Parts.init(gpa, std.heap.page_allocator, tables, group_part_rows, threads);
+    defer if (groups) |g| g.deinit();
+    const parts = if (groups) |g| g.count() else 0;
 
     var made: usize = 0;
     const workers = try gpa.alloc(GroupPartWorker, threads);
@@ -6932,13 +6987,13 @@ fn writeGroups(
         w.* = .{
             .gpa = gpa,
             .maker = try GroupRowMaker.init(gpa, out),
-            .parts = groups,
             .part = parts * i / threads,
             .parts_end = parts * (i + 1) / threads,
         };
+        if (groups) |g| w.parts = g else w.tables = tables[tables.len * i / threads .. tables.len * (i + 1) / threads];
         made += 1;
         if (out.order) |o| {
-            w.kept = row_sort.Keeper.init(gpa, o.keys, if (query.limit < 0) null else window);
+            w.kept = row_sort.Keeper.init(gpa, o.keys, if (query.limit < 0) null else window.end);
             w.key_vals = try gpa.alloc([]const u8, o.keys.len);
         }
     }
@@ -6949,7 +7004,7 @@ fn writeGroups(
     defer seen.deinit();
 
     if (out.order == null) {
-        if (threads > 1 and writer.json == null and query.limit < 0 and offset == 0) {
+        if (threads > 1 and writer.json == null and query.limit < 0 and query.offset <= 0) {
             try writer.flush(); // the header
             var turns = PartTurns{};
             {
@@ -6967,13 +7022,13 @@ fn writeGroups(
         const w = &workers[0];
         var n: usize = 0;
         w.part = 0;
-        while (w.part < parts and n < window) : (w.part += 1) {
-            for (try groups.sorted(w.part, &w.scratch)) |e| {
-                if (n >= window) break;
+        while (w.part < parts and n < window.end) : (w.part += 1) {
+            for (try groups.?.sorted(w.part, &w.scratch)) |e| {
+                if (n >= window.end) break;
                 const row = try w.maker.make(e.row) orelse continue;
                 if (query.distinct and !try seen.add(row)) continue;
                 n += 1;
-                if (n > offset) try writer.writeRecord(row);
+                if (n > window.start) try writer.writeRecord(row);
             }
         }
         return;
@@ -6981,12 +7036,12 @@ fn writeGroups(
 
     if (threads == 1) {
         workers[0].seen = if (query.distinct) &seen else null;
-        workers[0].keep();
+        if (top) workers[0].keepTop() else workers[0].keep();
     } else {
         var spawned: usize = 0;
         defer for (handles[0..spawned]) |h| h.join();
         for (workers, handles) |*w, *h| {
-            h.* = try std.Thread.spawn(.{}, GroupPartWorker.keep, .{w});
+            h.* = if (top) try std.Thread.spawn(.{}, GroupPartWorker.keepTop, .{w}) else try std.Thread.spawn(.{}, GroupPartWorker.keep, .{w});
             spawned += 1;
         }
     }
@@ -6995,9 +7050,9 @@ fn writeGroups(
     defer gpa.free(runs);
     for (workers, runs) |*w, *r| r.* = w.kept.?.rows.items;
     const kept_src = row_sort.KeptSource{ .slots = out.order.?.slots, .keys = out.order.?.keys, .delimiter = out.delimiter };
-    if (threads > 1 and writer.json == null and query.limit < 0 and offset == 0) {
+    if (threads > 1 and writer.json == null) {
         try writer.flush(); // the header
-        return row_sort.writeMergedRuns(gpa, runs, out.order.?.keys, kept_src.source(), threads, output_file);
+        return row_sort.writeMergedRuns(gpa, runs, out.order.?.keys, kept_src.source(), window, threads, output_file);
     }
     var merge = try row_sort.Merge.init(gpa, runs, out.order.?.keys);
     defer merge.deinit();
@@ -7005,9 +7060,9 @@ fn writeGroups(
     defer gpa.free(row);
     var key_text: row_sort.Row.KeyText = undefined;
     var n: usize = 0;
-    while (n < window) : (n += 1) {
+    while (n < window.end) : (n += 1) {
         const r = merge.next() orelse break;
-        if (n < offset) continue;
+        if (n < window.start) continue;
         kept_src.values(r, row, &key_text);
         try writer.writeRecord(row);
     }

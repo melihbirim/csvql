@@ -548,16 +548,14 @@ pub fn executeParallelMapped(
             defer for (key_arenas) |*a| a.deinit();
 
             // ORDER BY ... LIMIT K only ever needs K rows per worker.
-            const topk_k: ?usize = if (query.limit >= 0)
-                @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit))
-            else
-                null;
+            const topk_k = topRows(query, max_top_rows);
 
             // A full sort into CSV first tries fixed-size entries (the one-key
             // case of the multi-column sort: radix-sorted runs, merged straight
             // into the output). A value they cannot hold stops every worker, and
             // the scan runs again with SortLine entries below.
-            if (!order_text and query.limit < 0 and opts.format == .csv and num_threads > 1 and num_threads <= 256) { // the merge takes up to 256 runs
+            const merges = topk_k == null and opts.format == .csv and num_threads > 1 and num_threads <= 256; // the merge takes up to 256 runs
+            if (!order_text and merges) {
                 const cols = [_]usize{order_by_raw_idx};
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices.items, opts.delimiter);
@@ -576,7 +574,7 @@ pub fn executeParallelMapped(
             // as rows (rowSort): each worker sorts its own and the runs
             // merge in parallel. With LIMIT the SortLine top-K below keeps
             // fewer rows.
-            if (query.limit < 0 and opts.format == .csv and num_threads > 1 and num_threads <= 256) {
+            if (merges) {
                 const rk = [_]RawKey{.{ .col = order_by_raw_idx, .order = order_by.order, .nulls_first = order_by.nulls_first, .text = order_text }};
                 if (rowSort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, &rk, opts, &writer, output_file)) |_| return else |err| switch (err) {
                     error.ChunkRetry => continue :retry,
@@ -682,13 +680,14 @@ pub fn executeParallelMapped(
             }
 
             // Sort using hardware-aware strategy (radix/heap/comparison).
-            const limit: ?usize = if (query.limit >= 0) @intCast(query.limit) else null;
-            const sorted = try fast_sort.sortEntries(
+            const all_sorted = try fast_sort.sortEntries(
                 allocator,
                 all_entries,
                 order_by.order == .desc,
-                limit,
+                topk_k,
             );
+            const from, const to = row_sort.Window.init(query.offset, query.limit).within(0, all_sorted.len);
+            const sorted = all_sorted[from..to];
 
             // A full sort writes every row. Re-parsing each sorted line on one
             // thread was most of the run time on large files: the lines sit in
@@ -703,35 +702,10 @@ pub fn executeParallelMapped(
                 return;
             }
 
-            // Write top K rows — re-parse only these lines to extract output columns
-            var output_row = try allocator.alloc([]const u8, output_indices.items.len);
-            defer allocator.free(output_row);
-
-            // Scratch arena for the rare field containing an escaped "" quote pair
-            // (issue #89). Reset every row.
-            var unescape_arena = std.heap.ArenaAllocator.init(allocator);
-            defer unescape_arena.deinit();
-
-            var out_splitter = simd.FieldSplitter.init(allocator);
-            defer out_splitter.deinit();
-
-            var written: usize = 0;
-            for (sorted) |entry| {
-                if (query.limit >= 0 and written >= @as(usize, @intCast(query.limit))) break;
-
-                // Parse the raw line to extract output columns (quote-aware)
-                const field_buf = try out_splitter.split(entry.line, opts.delimiter);
-                const field_count = field_buf.len;
-                _ = unescape_arena.reset(.retain_capacity);
-                simd.unescapeSplitFields(unescape_arena.allocator(), entry.line, field_buf[0..field_count]);
-
-                for (output_indices.items, 0..) |idx, j| {
-                    output_row[j] = if (idx < field_count) field_buf[idx] else "";
-                }
-
-                try writer.writeRecord(output_row);
-                written += 1;
-            }
+            const lines = try allocator.alloc([]const u8, sorted.len);
+            defer allocator.free(lines);
+            for (sorted, lines) |entry, *line| line.* = entry.line;
+            try writeLines(allocator, data, lines, output_indices.items, opts.delimiter, &writer);
         } else {
             // ===== Non-ORDER BY path =====
             // Workers render rows as output bytes, written in file order.
@@ -772,6 +746,81 @@ pub fn executeParallelMapped(
 
     try writer.finish();
     try writer.flush();
+}
+
+/// A LIMIT whose rows, with those its OFFSET skips, are up to this many keeps
+/// the best of them in a heap per worker. A longer one sorts every row and
+/// writes the window: a heap of a million rows misses the cache at every
+/// level, and `ORDER BY city LIMIT 1000000` on 14M rows took 4.5 s with one.
+const max_top_rows = 100_000;
+
+/// The same for rowSort, whose heap copies the values of each row it takes.
+const max_top_values = 32_000;
+
+/// How many rows each worker of a sort has to keep, or null for all: a LIMIT
+/// that needs more than `max` sorts them all.
+fn topRows(query: parser.Query, max: usize) ?usize {
+    if (query.limit < 0) return null;
+    const end = row_sort.Window.init(query.offset, query.limit).end;
+    return if (end <= max) end else null;
+}
+
+/// Write the records at `lines`, places in the mapped file, in that order.
+///
+/// A sorted result's rows are spread over the whole file, and each one read
+/// maps the pages around it: the 100,000 rows of a LIMIT mapped all of a 1 GB
+/// file. So few rows are first copied, front to back, giving pages back on
+/// the way. More rows are read where they are, as pages given back between
+/// two rounds of copying would be mapped again in each.
+fn writeLines(
+    allocator: Allocator,
+    data: []const u8,
+    lines: [][]const u8,
+    output_indices: []const usize,
+    delimiter: u8,
+    writer: *csv.RecordWriter,
+) !void {
+    const output_row = try allocator.alloc([]const u8, output_indices.len);
+    defer allocator.free(output_row);
+    // For the rare field with an escaped "" quote pair (issue #89), per row.
+    var unescape_arena = std.heap.ArenaAllocator.init(allocator);
+    defer unescape_arena.deinit();
+    var splitter = simd.FieldSplitter.init(allocator);
+    defer splitter.deinit();
+
+    var bytes: usize = 0;
+    for (lines) |l| bytes += l.len;
+    var copy: []u8 = &.{};
+    defer allocator.free(copy);
+    if (lines.len <= max_top_rows and bytes <= 64 << 20) {
+        copy = try allocator.alloc(u8, bytes);
+        const order = try allocator.alloc(u32, lines.len);
+        defer allocator.free(order);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.sort.pdq(u32, order, lines, struct {
+            fn less(ls: [][]const u8, a: u32, b: u32) bool {
+                return @intFromPtr(ls[a].ptr) < @intFromPtr(ls[b].ptr);
+            }
+        }.less);
+        var release = file_map.Releaser.init(data, 0);
+        var n: usize = 0;
+        for (order) |o| {
+            const l = lines[o];
+            release.at(l.ptr);
+            @memcpy(copy[n..][0..l.len], l);
+            lines[o] = copy[n..][0..l.len];
+            n += l.len;
+        }
+        file_map.releaseRange(data, 0, data.len);
+    }
+
+    for (lines) |line| {
+        const fields = try splitter.split(line, delimiter);
+        _ = unescape_arena.reset(.retain_capacity);
+        simd.unescapeSplitFields(unescape_arena.allocator(), line, fields);
+        for (output_indices, output_row) |idx, *v| v.* = if (idx < fields.len) fields[idx] else "";
+        try writer.writeRecord(output_row);
+    }
 }
 
 /// Below this many sorted rows the serial loop is fast enough; threads and
@@ -957,6 +1006,7 @@ fn writeMergedParallel(
     allocator: Allocator,
     runs: []const []const E,
     total: usize,
+    window: row_sort.Window,
     data: []const u8,
     output_indices: []const usize,
     num_threads: usize,
@@ -973,6 +1023,9 @@ fn writeMergedParallel(
         runs: []const []const E,
         plan: fast_sort.MergePlan,
         part: usize = 0,
+        /// The part's rows to write.
+        from: usize = 0,
+        to: usize = 0,
         data: []const u8,
 
         fn run(self: *@This()) void {
@@ -982,13 +1035,14 @@ fn writeMergedParallel(
         }
 
         fn mergeAndFormat(self: *@This()) !void {
+            if (self.from == self.to) return;
             const n = self.plan.partLen(self.part);
             try self.entries.resize(self.out.allocator, n);
             fast_sort.mergePartMulti(E, self.runs, self.plan, self.part, self.entries.items);
             const K = @typeInfo(@FieldType(E, "keys")).array.len;
             const W = @typeInfo(@FieldType(E, "payload")).array.len;
             self.out.rows = .{ .flat = .{
-                .words = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(self.entries.items)),
+                .words = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(self.entries.items[self.from..self.to])),
                 .stride = K + 1 + W,
                 .loc_word = K,
                 .payload_words = W,
@@ -1014,12 +1068,15 @@ fn writeMergedParallel(
     defer allocator.free(threads);
 
     var first: usize = 0;
-    while (first < plan.parts) : (first += num_threads) {
+    var at: usize = 0; // the part's first row in the merged order
+    while (first < plan.parts and at < window.end) : (first += num_threads) {
         var spawned: usize = 0;
         defer for (threads[0..spawned]) |t| t.join();
         for (workers, 0..) |*w, i| {
             if (first + i >= plan.parts) break;
             w.part = first + i;
+            w.from, w.to = window.within(at, plan.partLen(w.part));
+            at += plan.partLen(w.part);
             w.out.buf.clearRetainingCapacity();
             threads[i] = try std.Thread.spawn(.{}, Worker.run, .{w});
             spawned += 1;
@@ -1157,7 +1214,7 @@ fn executeMultiKeySort(
     }
 
     // A payload pays off when every row is written: LIMIT writes few.
-    const payload_words = if (chunks.len > 0 and query.limit < 0)
+    const payload_words = if (chunks.len > 0 and topRows(query, max_top_rows) == null)
         try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter)
     else
         0;
@@ -1198,7 +1255,7 @@ fn rowSort(
     var code_arena = std.heap.ArenaAllocator.init(allocator);
     defer code_arena.deinit();
     if (chunks.len > 0) try fitTextCodes(code_arena.allocator(), keys, data, chunks[0].start, opts.delimiter);
-    const cap: ?usize = if (query.limit >= 0) @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit)) else null;
+    const cap = topRows(query, max_top_values);
     // Each output column is a key's value or one kept besides the keys.
     const slots = try allocator.alloc(row_sort.Slot, output_indices.len);
     defer allocator.free(slots);
@@ -1275,37 +1332,7 @@ fn rowSort(
     const kept_src = row_sort.KeptSource{ .slots = slots, .keys = keys, .delimiter = opts.delimiter };
     const src = if (copy_out) kept_src.source() else if (cap == null) line_src.source() else values_src.source();
     try writer.flush(); // the header goes out before any row
-    if (query.limit < 0 and query.offset == 0)
-        return row_sort.writeMergedRuns(allocator, lists, keys, src, num_threads, output_file);
-
-    // The OFFSET/LIMIT window: merge heads, earlier run first on ties.
-    const start: usize = @intCast(query.offset);
-    const end: usize = if (query.limit >= 0) start + @as(usize, @intCast(query.limit)) else std.math.maxInt(usize);
-    const heads = try allocator.alloc(usize, num_threads);
-    defer allocator.free(heads);
-    @memset(heads, 0);
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(allocator);
-    var scratch = row_sort.Scratch.init(allocator);
-    defer scratch.deinit();
-    var n: usize = 0;
-    while (n < end) : (n += 1) {
-        var best: usize = num_threads;
-        for (lists, 0..) |l, r| {
-            if (heads[r] == l.len) continue;
-            if (best == num_threads or row_sort.Row.order(keys, l[heads[r]], lists[best][heads[best]]) == .lt) best = r;
-        }
-        if (best == num_threads) break;
-        if (n >= start) {
-            try src.write(src.ctx, &scratch, lists[best][heads[best]], &buf);
-            if (buf.items.len >= 1 << 20) {
-                try output_file.writeAll(buf.items);
-                buf.clearRetainingCapacity();
-            }
-        }
-        heads[best] += 1;
-    }
-    try output_file.writeAll(buf.items);
+    return row_sort.writeMergedRuns(allocator, lists, keys, src, .init(query.offset, query.limit), num_threads, output_file);
 }
 
 fn multiKeySortK(
@@ -1363,10 +1390,7 @@ fn multiKeySortK(
             .record_allocator = if (W == out_of_line_words) record_arenas[i].arena.allocator() else null,
             .output_indices = output_indices,
             .num_workers = num_threads,
-            .multi_topk = if (query.limit >= 0)
-                @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit))
-            else
-                null,
+            .multi_topk = topRows(query, max_top_rows),
         };
         threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&contexts[i]}) catch |err| {
             failed.store(true, .monotonic); // stops the workers already running
@@ -1396,11 +1420,12 @@ fn multiKeySortK(
     }
     const runs = runs_list.items;
 
-    if (query.limit < 0 and query.offset == 0) {
+    const window = row_sort.Window.init(query.offset, query.limit);
+    if (topRows(query, max_top_rows) == null) {
         // Full sort: merge part by part straight into the output, so the
         // whole merged copy of the entries is never built.
         try writer.flush(); // the header goes out before any row
-        return writeMergedParallel(Entry, allocator, runs, total, data, output_indices, num_threads, opts.delimiter, output_file);
+        return writeMergedParallel(Entry, allocator, runs, total, window, data, output_indices, num_threads, opts.delimiter, output_file);
     }
 
     const merged = try allocator.alloc(Entry, total);
@@ -1411,18 +1436,14 @@ fn multiKeySortK(
         c.multi = .{};
     }
 
-    const start: usize = @min(total, @as(usize, @intCast(query.offset)));
-    const end: usize = if (query.limit >= 0) @min(total, start + @as(usize, @intCast(query.limit))) else total;
-
-    try writer.flush(); // the header goes out before any row
-    const rows: SortedRows = .{ .flat = .{
-        .words = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(merged[start..end])),
-        .stride = K + 1 + W,
-        .loc_word = K,
-        .payload_words = W,
-        .data = data,
-    } };
-    try writeSortedParallel(allocator, rows, output_indices, num_threads, opts.delimiter, output_file);
+    const from, const to = window.within(0, total);
+    const lines = try allocator.alloc([]const u8, to - from);
+    defer allocator.free(lines);
+    for (merged[from..to], lines) |entry, *line| {
+        const loc = entry.loc;
+        line.* = data[loc >> 24 ..][0 .. loc & 0xFFFFFF];
+    }
+    try writeLines(allocator, data, lines, output_indices, opts.delimiter, writer);
 }
 
 fn sortWorkerThread(ctx: *SortWorkerContext) void {

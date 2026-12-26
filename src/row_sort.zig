@@ -597,6 +597,13 @@ pub const Keeper = struct {
         self.trial.deinit();
     }
 
+    /// Whether a row whose first key is `v` is surely not among the first `k`.
+    pub fn past(self: *const Keeper, v: []const u8) bool {
+        const w = self.worst orelse return false;
+        const f = Row.fastKey(self.keys[0], v);
+        return f.ok and w.prefix(0).ok and f.v > w.prefix(0).v;
+    }
+
     /// Row.initRest's arguments.
     pub fn add(self: *Keeper, vals: []const []const u8, at: u64, rest: []const []const u8) !void {
         const k = self.k orelse return self.rows.append(self.gpa, try Row.initRest(self.arena.allocator(), self.keys, vals, at, rest));
@@ -692,7 +699,27 @@ test "Keeper keeps the first k rows of the whole sort, ties in input order" {
 const blob_ahead = 4;
 const line_ahead = 2;
 
-/// Write sorted runs of rows in merged order, as CSV. The merge is cut
+/// The rows of a sorted result to write: `start` skipped, none from `end` on.
+pub const Window = struct {
+    start: usize = 0,
+    end: usize = std.math.maxInt(usize),
+
+    pub const all = Window{};
+
+    pub fn init(offset: i64, limit: i64) Window {
+        const start: usize = @intCast(@max(offset, 0));
+        return .{ .start = start, .end = if (limit < 0) std.math.maxInt(usize) else start +| @as(usize, @intCast(limit)) };
+    }
+
+    /// The part of `n` rows, the first of them row `at` of the result, that
+    /// is in the window: from, to.
+    pub fn within(w: Window, at: usize, n: usize) [2]usize {
+        const to = @min(w.end -| at, n);
+        return .{ @min(w.start -| at, to), to };
+    }
+};
+
+/// Write the `window` of sorted runs of rows in merged order, as CSV. The merge is cut
 /// into parts at rows sampled from the runs (as fast_sort.planMergeMulti);
 /// `threads` parts at a time are merged and formatted in parallel, then
 /// written in order. A lower run goes first on ties, so rows equal on every
@@ -703,6 +730,7 @@ pub fn writeMergedRuns(
     runs: []const []const Row,
     keys: []const Key,
     src: Source,
+    window: Window,
     threads: usize,
     output_file: std.fs.File,
 ) !void {
@@ -767,6 +795,7 @@ pub fn writeMergedRuns(
         runs: []const []const Row align(std.atomic.cache_line),
         keys: []const Key,
         cuts: []const usize,
+        window: Window,
         p: usize = 0,
         src: Source,
         scratch: Scratch,
@@ -799,7 +828,16 @@ pub fn writeMergedRuns(
                 heads[r] = self.cuts[self.p * k + r];
                 ends[r] = self.cuts[(self.p + 1) * k + r];
             }
-            while (true) {
+            var at: usize = 0; // the part's first row in the merged order
+            var n: usize = 0;
+            for (0..k) |r| {
+                at += heads[r];
+                n += ends[r] - heads[r];
+            }
+            const from, const to = self.window.within(at, n);
+            if (from == to) return;
+            n = 0;
+            while (n < to) : (n += 1) {
                 // Smallest head; on a tie the earlier run wins (strict lt).
                 var best: usize = k;
                 for (0..k) |r| {
@@ -822,14 +860,14 @@ pub fn writeMergedRuns(
                     @prefetch(l, .{});
                     @prefetch(l + 64, .{});
                 }
-                try self.src.write(self.src.ctx, &self.scratch, self.runs[best][heads[best]], &self.buf);
+                if (n >= from) try self.src.write(self.src.ctx, &self.scratch, self.runs[best][heads[best]], &self.buf);
                 heads[best] += 1;
             }
         }
     };
     const workers = try allocator.alloc(Part, threads);
     defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .src = src, .scratch = Scratch.init(allocator), .allocator = allocator };
+    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .window = window, .src = src, .scratch = Scratch.init(allocator), .allocator = allocator };
     defer for (workers) |*w| {
         w.buf.deinit(allocator);
         w.scratch.deinit();
@@ -986,7 +1024,7 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
     const f = try tmp.dir.createFile("out.csv", .{ .read = true });
     defer f.close();
     const vs = ValuesSource{ .n = 2, .delimiter = ',' };
-    try writeMergedRuns(gpa, &runs, &keys, vs.source(), 4, f);
+    try writeMergedRuns(gpa, &runs, &keys, vs.source(), .all, 4, f);
     try f.seekTo(0);
     const got = try f.readToEndAlloc(gpa, 64 << 20);
     defer gpa.free(got);

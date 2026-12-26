@@ -5,12 +5,13 @@
 //! a value takes few different bytes, so a number has room for all of it.
 //!
 //! A sample gives what the values start with in common and, at each place
-//! after that, the lowest and highest byte. A place is then a digit with a
-//! code for each byte in between, and for: no byte (the value has ended), a
-//! lower byte, a higher byte. A value outside the sampled range gets one of
-//! those two and no digits after it: it still sorts right against every value
-//! with another code, and one with the same code is compared by its bytes. So
-//! the sample decides how much a code tells, never whether it is right.
+//! after that, the bytes that occur. A place is then a digit: 0 for no byte
+//! (the value has ended), then one for each of those bytes, in order. A value
+//! with another byte gets the digit of the one below it, or 0, and all ones
+//! after it: no value with that digit is after it in code, and it is not in
+//! bytes. So every value sorts right against each with another code, and one
+//! with the same code is compared by its bytes. The sample decides how much a
+//! code tells, never whether it is right.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -22,11 +23,15 @@ pub const TextCode = struct {
     bits: u6,
 
     const Place = struct {
-        lo: u8,
-        hi: u8,
+        /// Per byte its digit, or that of the byte below it with `other` set.
+        digit: [256]u16,
+        /// Per digit its byte.
+        byte: [257]u8,
         /// The digit's place in the code, and its width in bits.
         shift: u6,
         width: u6,
+
+        const other = 1 << 15;
     };
 
     /// `n` is in [1, max]. If `exact`, only this value has this code, and
@@ -37,20 +42,11 @@ pub const TextCode = struct {
     /// The longest value `text` gives back.
     pub const max_text = 64;
 
-    // A place's digits: `ended`, `lower`, then one a byte, then `higher`.
-    const ended = 0;
-    const lower = 1;
-    const first = 2;
-
     // The common start's digit: before it, it, after it.
     const start_before = 1;
     const start_same = 2;
     const start_after = 3;
     const start_bits = 2;
-
-    fn higher(lo: u8, hi: u8) u64 {
-        return first + (@as(u64, hi) - lo) + 1;
-    }
 
     /// Codes for values like `samples`, of which empty ones are ignored.
     /// Allocated from `a`.
@@ -68,17 +64,24 @@ pub const TextCode = struct {
         var bits: usize = 0;
         while (true) {
             const at = common.len + places.items.len;
-            var lo: u8 = 255;
-            var hi: u8 = 0;
-            for (samples) |s| if (s.len > at) {
-                lo = @min(lo, s[at]);
-                hi = @max(hi, s[at]);
-            };
-            if (lo > hi) break; // no sample goes on
-            const width = 64 - @clz(higher(lo, hi));
+            var used = std.StaticBitSet(256).initEmpty();
+            for (samples) |s| if (s.len > at) used.set(s[at]);
+            const n = used.count();
+            if (n == 0) break; // no sample goes on
+            const width = 64 - @clz(@as(u64, n));
             if (start_bits + bits + width > 62) break;
             bits += width;
-            try places.append(a, .{ .lo = lo, .hi = hi, .shift = 0, .width = @intCast(width) });
+            const p = try places.addOne(a);
+            p.shift = 0;
+            p.width = @intCast(width);
+            var d: u16 = 0;
+            for (&p.digit, 0..) |*digit, b| {
+                if (used.isSet(b)) {
+                    d += 1;
+                    p.byte[d] = @intCast(b);
+                    digit.* = d;
+                } else digit.* = d | Place.other;
+            }
         }
         var left = bits;
         for (places.items) |*p| {
@@ -95,12 +98,10 @@ pub const TextCode = struct {
         }
         const rest = v[self.common.len..];
         var n = @as(u64, start_same) << self.bits;
-        for (self.places, 0..) |p, i| {
-            if (i == rest.len) return .{ .n = n, .exact = true }; // `ended`, here and after
-            const b = rest[i];
-            if (b < p.lo) return .{ .n = n | @as(u64, lower) << p.shift, .exact = false };
-            if (b > p.hi) return .{ .n = n | higher(p.lo, p.hi) << p.shift, .exact = false };
-            n |= (first + @as(u64, b - p.lo)) << p.shift;
+        for (self.places[0..@min(rest.len, self.places.len)], rest[0..@min(rest.len, self.places.len)]) |*p, b| {
+            const digit = p.digit[b];
+            n |= @as(u64, digit & ~@as(u16, Place.other)) << p.shift;
+            if (digit & Place.other != 0) return .{ .n = n | ((@as(u64, 1) << p.shift) - 1), .exact = false };
         }
         return .{ .n = n, .exact = rest.len <= self.places.len };
     }
@@ -114,10 +115,10 @@ pub const TextCode = struct {
     pub fn text(self: *const TextCode, n: u64, buf: *[max_text]u8) []const u8 {
         @memcpy(buf[0..self.common.len], self.common);
         var len = self.common.len;
-        for (self.places) |p| {
+        for (self.places) |*p| {
             const digit = n >> p.shift & (@as(u64, 1) << p.width) - 1;
-            if (digit == ended) break;
-            buf[len] = @intCast(p.lo + (digit - first));
+            if (digit == 0) break;
+            buf[len] = p.byte[digit];
             len += 1;
         }
         return buf[0..len];
