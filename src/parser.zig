@@ -21,7 +21,7 @@ pub const Operator = enum {
 
     pub fn fromString(s: []const u8) ?Operator {
         if (std.mem.eql(u8, s, "=")) return .equal;
-        if (std.mem.eql(u8, s, "!=")) return .not_equal;
+        if (std.mem.eql(u8, s, "!=") or std.mem.eql(u8, s, "<>")) return .not_equal;
         if (std.mem.eql(u8, s, ">")) return .greater;
         if (std.mem.eql(u8, s, ">=")) return .greater_equal;
         if (std.mem.eql(u8, s, "<")) return .less;
@@ -1391,6 +1391,7 @@ fn scanLeafOperator(s: []const u8) struct { op: LeafOpKind, idx: usize } {
         .{ .pat = ">=", .op = .ge },
         .{ .pat = "<=", .op = .le },
         .{ .pat = "!=", .op = .ne },
+        .{ .pat = "<>", .op = .ne },
     };
     var i: usize = 0;
     var depth: usize = 0;
@@ -1603,7 +1604,7 @@ pub fn parseExpression(allocator: Allocator, input: []const u8) !Expression {
     return switch (leaf.op) {
         .ge => parseComparison(allocator, trimmed, ">=", leaf.idx),
         .le => parseComparison(allocator, trimmed, "<=", leaf.idx),
-        .ne => parseComparison(allocator, trimmed, "!=", leaf.idx),
+        .ne => parseComparison(allocator, trimmed, trimmed[leaf.idx..][0..2], leaf.idx), // != or <>
         .eq => parseComparison(allocator, trimmed, "=", leaf.idx),
         .gt => parseComparison(allocator, trimmed, ">", leaf.idx),
         .lt => parseComparison(allocator, trimmed, "<", leaf.idx),
@@ -1776,7 +1777,7 @@ fn parseScalarWhereComparison(allocator: Allocator, input: []const u8) !?Express
     if (after_fn.len == 0) return null; // bare function call in WHERE, not a comparison
 
     const op_str: []const u8 =
-        if (std.mem.startsWith(u8, after_fn, ">=")) ">=" else if (std.mem.startsWith(u8, after_fn, "<=")) "<=" else if (std.mem.startsWith(u8, after_fn, "!=")) "!=" else if (after_fn[0] == '=') "=" else if (after_fn[0] == '>') ">" else if (after_fn[0] == '<') "<" else return null;
+        if (std.mem.startsWith(u8, after_fn, ">=")) ">=" else if (std.mem.startsWith(u8, after_fn, "<=")) "<=" else if (std.mem.startsWith(u8, after_fn, "!=")) "!=" else if (std.mem.startsWith(u8, after_fn, "<>")) "<>" else if (after_fn[0] == '=') "=" else if (after_fn[0] == '>') ">" else if (after_fn[0] == '<') "<" else return null;
 
     const operator = Operator.fromString(op_str) orelse return null;
     const rhs_raw = std.mem.trim(u8, after_fn[op_str.len..], &std.ascii.whitespace);
@@ -1896,6 +1897,9 @@ fn parseComparison(allocator: Allocator, input: []const u8, op_str: []const u8, 
     const value_part = std.mem.trim(u8, input[op_idx + op_str.len ..], &std.ascii.whitespace);
 
     const operator = Operator.fromString(op_str) orelse return error.InvalidOperator;
+    // "v == 1", "v => 1": what is left of the operator would be read as the
+    // value, and the query would answer with the wrong rows instead of failing.
+    if (value_part.len > 0 and std.mem.indexOfScalar(u8, "=<>!", value_part[0]) != null) return error.InvalidOperator;
 
     if (isArithSide(column_part) or isArithSide(value_part)) {
         switch (operator) {
@@ -1943,8 +1947,8 @@ fn parseModComparison(allocator: Allocator, input: []const u8, mod_idx: usize) !
     if (column_part.len == 0) return null;
     const rest = std.mem.trim(u8, input[mod_idx + 3 ..], &std.ascii.whitespace);
 
-    // Longer operators first so "!=" / ">=" / "<=" aren't matched as "=" / ">" / "<".
-    const ops = [_][]const u8{ "!=", ">=", "<=", "=", ">", "<" };
+    // Longer operators first so "!=" / "<>" / ">=" / "<=" aren't matched as "=" / ">" / "<".
+    const ops = [_][]const u8{ "!=", "<>", ">=", "<=", "=", ">", "<" };
     for (ops) |op_str| {
         const op_idx = std.mem.indexOf(u8, rest, op_str) orelse continue;
         const divisor_str = std.mem.trim(u8, rest[0..op_idx], &std.ascii.whitespace);
@@ -2364,6 +2368,46 @@ test "quoted literal compares as text for = and != but stays numeric for ranges 
     var q3 = try parse(a, "SELECT id FROM 'c.csv' WHERE salary > '50000'");
     defer q3.deinit();
     try std.testing.expect(q3.where_expr.?.comparison.numeric_value != null);
+}
+
+test "<> is != in WHERE and HAVING, and a malformed operator is an error" {
+    const a = std.testing.allocator;
+    const same = [_][]const u8{
+        "SELECT id FROM 'c.csv' WHERE v {s} 1",
+        "SELECT id FROM 'c.csv' WHERE k{s}'b'",
+        "SELECT id FROM 'c.csv' WHERE v % 2 {s} 1",
+        "SELECT id FROM 'c.csv' WHERE v + 1 {s} 2",
+        "SELECT id FROM 'c.csv' WHERE DATEDIFF('day', d, e) {s} 3",
+        "SELECT k, COUNT(*) FROM 'c.csv' GROUP BY k HAVING COUNT(*) {s} 2",
+    };
+    inline for (same) |tmpl| {
+        const op = struct {
+            fn of(q: Query) Operator {
+                return switch (q.where_expr orelse q.having_expr.?) {
+                    .comparison => |c| c.operator,
+                    .arith_comparison => |c| c.operator,
+                    .scalar_comparison => |c| c.operator,
+                    else => unreachable,
+                };
+            }
+        }.of;
+        const at = comptime std.mem.indexOf(u8, tmpl, "{s}").?;
+        var q = try parse(a, tmpl[0..at] ++ "<>" ++ tmpl[at + 3 ..]);
+        defer q.deinit();
+        try std.testing.expectEqual(Operator.not_equal, op(q));
+        var ne = try parse(a, tmpl[0..at] ++ "!=" ++ tmpl[at + 3 ..]);
+        defer ne.deinit();
+        try std.testing.expectEqual(Operator.not_equal, op(ne));
+    }
+    for ([_][]const u8{ "v == 1", "v => 1", "v >< 1", "k =! 'b'" }) |cond| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM 'c.csv' WHERE {s}", .{cond});
+        defer a.free(sql);
+        try std.testing.expectError(error.InvalidOperator, parse(a, sql));
+    }
+    // Quoted operator characters are a value.
+    var q = try parse(a, "SELECT id FROM 'c.csv' WHERE k = '<>'");
+    defer q.deinit();
+    try std.testing.expectEqualStrings("<>", q.where_expr.?.comparison.value);
 }
 
 test "malformed WHERE with trailing content after quoted value errors (#163)" {
