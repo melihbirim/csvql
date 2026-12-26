@@ -5,6 +5,7 @@ const bulk_csv = @import("bulk_csv.zig");
 const mmap_engine = @import("mmap_engine.zig");
 const parallel_mmap = @import("parallel_mmap.zig");
 const fast_count = @import("fast_count.zig");
+const DistinctRows = @import("distinct_rows.zig").DistinctRows;
 const fast_sort = @import("fast_sort.zig");
 const aggregation = @import("aggregation.zig");
 const simd = @import("simd.zig");
@@ -854,16 +855,28 @@ fn bindToFile(arena: Allocator, expr: parser.Expression, path: []const u8, opts:
     return parser.bindColumns(arena, expr, FileColumns{ .gpa = arena, .header = header, .data = data, .start = hinfo.data_start, .opts = opts });
 }
 
+/// Whether a DISTINCT without GROUP BY runs as one. Not over functions, which
+/// GROUP BY does not evaluate, and not `SELECT DISTINCT *` unless it is
+/// sorted: whole rows are mostly unique, so the scans that write each new row
+/// as they meet it need less memory, and keep the order of the file.
 fn distinctAsGroupBy(query: parser.Query) bool {
-    return query.distinct and !query.all_columns and !hasScalarSelectFunctions(query);
+    if (!query.distinct or hasScalarSelectFunctions(query)) return false;
+    return !query.all_columns or query.order_by != null;
 }
 
+/// A LIMIT up to this many rows without ORDER BY reads on one thread and stops
+/// early; a larger one is a parallel scan.
+const stream_limit = 100_000;
+
 /// DISTINCT without GROUP BY and without scalar functions is GROUP BY every
-/// select column: the hash-based GROUP BY engine dedups in O(n).
+/// select column: the hash-based GROUP BY engine dedups in O(n). For `*` the
+/// list stays empty and executeGroupBy takes every column of the file.
 fn executeDistinctAsGroupBy(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, preopened: ?std.fs.File) !void {
-    var synth_gb = try allocator.alloc([]u8, query.columns.len);
+    var synth_gb = try allocator.alloc([]u8, if (query.all_columns) 0 else query.columns.len);
     defer allocator.free(synth_gb);
-    for (query.columns, 0..) |col, i| synth_gb[i] = @constCast(splitAlias(col).expr);
+    if (!query.all_columns) for (query.columns, 0..) |col, i| {
+        synth_gb[i] = @constCast(splitAlias(col).expr);
+    };
     var dq = query;
     dq.distinct = false;
     dq.group_by = synth_gb;
@@ -978,11 +991,11 @@ fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, o
     // parallel threshold, run on executeSequential's MultiKeyCtx.
     const multi_key_order = if (query.order_by) |ob| ob.secondary.len > 0 else false;
 
-    // Use parallel memory-mapped I/O for files over 1 MiB (2+ cores, no LIMIT
-    // unless ORDER BY). Of the parallel paths only the multi-key sort applies
+    // Use parallel memory-mapped I/O for files over 1 MiB (2+ cores, no small
+    // LIMIT unless ORDER BY). Of the parallel paths only the multi-key sort applies
     // OFFSET. Up to 10 MiB the workers are fewer than the cores (scanWorkers).
     const scan_workers = scanWorkers(options_mod.effectiveThreadCount(opts), file_stat.size);
-    if ((query.offset == 0 or multi_key_order) and scan_workers > 1 and (query.limit < 0 or query.limit > 100000 or query.order_by != null)) {
+    if ((query.offset == 0 or multi_key_order) and scan_workers > 1 and (query.limit < 0 or query.limit > stream_limit or query.order_by != null)) {
         var worker_opts = opts;
         worker_opts.threads = scan_workers;
         if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts)) |_| {
@@ -1179,11 +1192,8 @@ fn executeSequential(
         }
     }
 
-    // DISTINCT dedup state (only used when query.distinct == true)
-    var distinct_arena = std.heap.ArenaAllocator.init(allocator);
-    defer distinct_arena.deinit();
-    var distinct_seen = std.StringHashMap(void).init(allocator);
-    defer distinct_seen.deinit();
+    var distinct = DistinctRows.init(allocator);
+    defer distinct.deinit();
 
     // Process rows
     var row_count: i32 = 0;
@@ -1266,23 +1276,7 @@ fn executeSequential(
             output_row[i] = scalar.evalOutputCol(spec, record, scalar_arena.allocator());
         }
 
-        // DISTINCT: skip duplicate rows
-        if (query.distinct) {
-            var key_buf: [8192]u8 = undefined;
-            var klen: usize = 0;
-            for (output_row, 0..) |field, fi| {
-                if (fi > 0 and klen < key_buf.len) {
-                    key_buf[klen] = 0;
-                    klen += 1;
-                }
-                const n = @min(field.len, key_buf.len - klen);
-                if (n > 0) @memcpy(key_buf[klen..][0..n], field[0..n]);
-                klen += n;
-            }
-            const row_key = key_buf[0..klen];
-            if (distinct_seen.contains(row_key)) continue;
-            try distinct_seen.put(try distinct_arena.allocator().dupe(u8, row_key), {});
-        }
+        if (query.distinct and !try distinct.add(output_row)) continue;
 
         // Either buffer for ORDER BY or write directly
         if (sort_offsets) |*offsets| {
@@ -1391,17 +1385,7 @@ fn executeSequential(
                 const window = outputWindow(entries.items.len, query.offset, query.limit);
                 const sorted_items = entries.items[window.start..window.end];
 
-                var ob_distinct_arena = std.heap.ArenaAllocator.init(allocator);
-                defer ob_distinct_arena.deinit();
-                var ob_distinct_seen = std.StringHashMap(void).init(allocator);
-                defer ob_distinct_seen.deinit();
-                for (sorted_items) |entry| {
-                    if (query.distinct) {
-                        if (ob_distinct_seen.contains(entry.line)) continue;
-                        try ob_distinct_seen.put(try ob_distinct_arena.allocator().dupe(u8, entry.line), {});
-                    }
-                    try writer.writeRawLine(entry.line);
-                }
+                for (sorted_items) |entry| try writer.writeRawLine(entry.line);
             } else {
                 const sorted = try fast_sort.sortEntries(
                     allocator,
@@ -1411,19 +1395,7 @@ fn executeSequential(
                 );
                 const window = outputWindow(sorted.len, query.offset, query.limit);
 
-                // Write sorted rows (with optional DISTINCT dedup on the output line)
-                var ob_distinct_arena = std.heap.ArenaAllocator.init(allocator);
-                defer ob_distinct_arena.deinit();
-                var ob_distinct_seen = std.StringHashMap(void).init(allocator);
-                defer ob_distinct_seen.deinit();
-
-                for (sorted[window.start..window.end]) |entry| {
-                    if (query.distinct) {
-                        if (ob_distinct_seen.contains(entry.line)) continue;
-                        try ob_distinct_seen.put(try ob_distinct_arena.allocator().dupe(u8, entry.line), {});
-                    }
-                    try writer.writeRawLine(entry.line);
-                }
+                for (sorted[window.start..window.end]) |entry| try writer.writeRawLine(entry.line);
             }
         }
     }
@@ -3249,26 +3221,14 @@ fn executeJoinImpl(
         const rows = collect.rows.items;
         if (top == null and join_keys.items.len > 0) JoinSortRow.sort(join_keys.items, rows);
         const n_out = output_indices.items.len;
-        var seen = std.StringHashMap(void).init(allocator);
-        defer seen.deinit();
-        var key_buf = std.ArrayListUnmanaged(u8){};
-        defer key_buf.deinit(allocator);
+        var distinct = DistinctRows.init(allocator);
+        defer distinct.deinit();
         var skipped: i64 = 0;
         var written: i64 = 0;
         for (rows) |r| {
             const row = r.values(n_out);
             if (query.limit >= 0 and written >= query.limit) break;
-            if (query.distinct) {
-                // Distinct on the output columns; length-prefixed so no
-                // value can run into the next.
-                key_buf.clearRetainingCapacity();
-                for (row[0..n_out]) |v| {
-                    try key_buf.writer(allocator).print("{d}:", .{v.len});
-                    try key_buf.appendSlice(allocator, v);
-                }
-                if (seen.contains(key_buf.items)) continue;
-                try seen.put(try aa.dupe(u8, key_buf.items), {});
-            }
+            if (query.distinct and !try distinct.add(row[0..n_out])) continue;
             if (skipped < query.offset) {
                 skipped += 1;
                 continue;
@@ -3470,11 +3430,8 @@ fn executeFromStdin(
         }
     }
 
-    // DISTINCT dedup state (only used when query.distinct == true)
-    var distinct_arena_stdin = std.heap.ArenaAllocator.init(allocator);
-    defer distinct_arena_stdin.deinit();
-    var distinct_seen_stdin = std.StringHashMap(void).init(allocator);
-    defer distinct_seen_stdin.deinit();
+    var distinct = DistinctRows.init(allocator);
+    defer distinct.deinit();
 
     // Arena for per-row scalar function allocations (UPPER/LOWER/numeric formatting).
     var scalar_stdin_arena = std.heap.ArenaAllocator.init(allocator);
@@ -3562,23 +3519,7 @@ fn executeFromStdin(
             output_row[i] = scalar.evalOutputCol(spec, record, scalar_stdin_arena.allocator());
         }
 
-        // DISTINCT: skip duplicate rows
-        if (query.distinct) {
-            var key_buf: [8192]u8 = undefined;
-            var klen: usize = 0;
-            for (output_row, 0..) |field, fi| {
-                if (fi > 0 and klen < key_buf.len) {
-                    key_buf[klen] = 0;
-                    klen += 1;
-                }
-                const n = @min(field.len, key_buf.len - klen);
-                if (n > 0) @memcpy(key_buf[klen..][0..n], field[0..n]);
-                klen += n;
-            }
-            const row_key = key_buf[0..klen];
-            if (distinct_seen_stdin.contains(row_key)) continue;
-            try distinct_seen_stdin.put(try distinct_arena_stdin.allocator().dupe(u8, row_key), {});
-        }
+        if (query.distinct and !try distinct.add(output_row)) continue;
 
         if (query.limit == 0) break; // stop before the first write (#111)
         if (rows_skipped < query.offset) {
@@ -5137,287 +5078,6 @@ test "formatF64 prints the shortest digits that read back" {
         defer a.free(want);
         try std.testing.expectEqualStrings(want, got);
     }
-}
-
-/// Execute SELECT DISTINCT query.
-///
-/// Routes through a single-pass mmap scan with a StringHashMap dedup set —
-/// same O(unique rows) memory and ~same throughput as the GROUP BY engine.
-/// This avoids sending 1M rows through the parallel engine only to dedup at
-/// the end, which is the bottleneck for low-cardinality DISTINCT columns.
-fn executeDistinct(
-    allocator: Allocator,
-    query: parser.Query,
-    output_file: std.fs.File,
-    opts: options_mod.Options,
-) !void {
-    const file = try std.fs.cwd().openFile(query.file_path, .{});
-    defer file.close();
-
-    const file_size = (try file.stat()).size;
-    if (file_size == 0) return error.EmptyFile;
-
-    const data = try file_map.map(file, file_size);
-    defer file_map.unmap(data);
-
-    var writer = csv.RecordWriter.init(output_file, opts);
-    defer writer.deinit();
-
-    // Header
-    const hinfo = try csv.resolveMmapHeader(allocator, data, opts);
-    defer hinfo.deinit(allocator);
-    const header = hinfo.names;
-
-    // Build lowercase column map
-    var lower_header = try allocator.alloc([]u8, header.len);
-    defer {
-        for (lower_header) |h| allocator.free(h);
-        allocator.free(lower_header);
-    }
-    var column_map = std.StringHashMap(usize).init(allocator);
-    defer column_map.deinit();
-    for (header, 0..) |col_name_raw, idx| {
-        const col_name = std.mem.trim(u8, col_name_raw, " \t\r\n"); // trim header whitespace (#101)
-        const lower = try allocator.alloc(u8, col_name.len);
-        parser.normalizeHeaderName(lower, col_name);
-        lower_header[idx] = lower;
-        _ = try column_map.getOrPutValue(lower, idx); // first occurrence of a duplicate header name wins (#102)
-    }
-
-    // Resolve output column indices
-    var out_indices = std.ArrayListUnmanaged(usize){};
-    defer out_indices.deinit(allocator);
-    var out_header = std.ArrayListUnmanaged([]const u8){};
-    defer out_header.deinit(allocator);
-
-    if (query.all_columns) {
-        for (0..header.len) |i| {
-            try out_indices.append(allocator, i);
-            try out_header.append(allocator, header[i]);
-        }
-    } else {
-        for (query.columns) |col| {
-            const lower = try allocator.alloc(u8, col.len);
-            defer allocator.free(lower);
-            _ = std.ascii.lowerString(lower, col);
-            const idx = column_map.get(lower) orelse return error.ColumnNotFound;
-            try out_indices.append(allocator, idx);
-            try out_header.append(allocator, header[idx]);
-        }
-    }
-    try writer.writeHeader(out_header.items, opts.no_header);
-
-    if (query.where_expr) |we| try parser.validateWhereExprColumns(we, lower_header);
-
-    // WHERE fast-path index
-    var where_col_idx: ?usize = null;
-    if (query.where_expr) |expr| {
-        if (expr == .comparison) {
-            for (lower_header, 0..) |lh, i| {
-                if (std.mem.eql(u8, lh, expr.comparison.column)) {
-                    where_col_idx = i;
-                    break;
-                }
-            }
-            // Unresolved column: error, don't silently treat as zero matches (#138-class bug).
-            if (where_col_idx == null) return columnLookupError(expr.comparison.column);
-        }
-    }
-
-    // ORDER BY support: buffer unique rows then sort (offset-based, avoids dangling slices)
-    var sort_offsets_mmap: ?std.ArrayList(SortRowOffsets) = null;
-    var sort_arena: ?ArenaBuffer = null;
-    var order_by_out_pos: ?usize = null;
-    // Set when the ORDER BY column isn't projected — sourced from the raw
-    // source row instead of the deduped output row (#117).
-    var order_by_raw_idx: ?usize = null;
-    defer {
-        if (sort_offsets_mmap) |*e| e.deinit(allocator);
-        if (sort_arena) |*a| a.deinit();
-    }
-    if (query.order_by) |ob| {
-        sort_offsets_mmap = std.ArrayList(SortRowOffsets){};
-        sort_arena = try ArenaBuffer.init(allocator, 16 * 1024 * 1024);
-        // Positional ORDER BY: "ORDER BY 1" uses the 1-based column position.
-        const pos_num = std.fmt.parseInt(usize, ob.column, 10) catch 0;
-        if (pos_num >= 1 and pos_num <= out_header.items.len) {
-            order_by_out_pos = pos_num - 1;
-        }
-        if (order_by_out_pos == null) {
-            // Match against output header first (supports AS aliases)
-            for (out_header.items, 0..) |hdr, pos| {
-                const lower_hdr = try allocator.alloc(u8, hdr.len);
-                defer allocator.free(lower_hdr);
-                _ = std.ascii.lowerString(lower_hdr, hdr);
-                if (std.mem.eql(u8, lower_hdr, ob.column)) {
-                    order_by_out_pos = pos;
-                    break;
-                }
-            }
-        }
-        // Fall back to raw column name match
-        if (order_by_out_pos == null) {
-            for (out_indices.items, 0..) |oi, pos| {
-                if (oi < lower_header.len and std.mem.eql(u8, lower_header[oi], ob.column)) {
-                    order_by_out_pos = pos;
-                    break;
-                }
-            }
-        }
-        // Not projected — fall back to the raw source column (#117).
-        if (order_by_out_pos == null) {
-            for (lower_header, 0..) |name, idx| {
-                if (std.mem.eql(u8, name, ob.column)) {
-                    order_by_raw_idx = idx;
-                    break;
-                }
-            }
-        }
-        if (order_by_out_pos == null and order_by_raw_idx == null) return error.OrderByColumnNotFound;
-    }
-
-    // Dedup set + arena for key storage
-    var key_arena = std.heap.ArenaAllocator.init(allocator);
-    defer key_arena.deinit();
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
-    try seen.ensureTotalCapacity(256);
-
-    var splitter = simd.FieldSplitter.init(allocator);
-    defer splitter.deinit();
-    var out_row = try allocator.alloc([]const u8, out_indices.items.len);
-    defer allocator.free(out_row);
-    var key_buf = std.ArrayListUnmanaged(u8){};
-    defer key_buf.deinit(allocator);
-
-    var rows_written: i32 = 0;
-    var pos: usize = hinfo.data_start;
-
-    while (pos < data.len) {
-        const line_start = pos;
-        const nl = csv.findRecordEnd(data, pos, opts.delimiter);
-        var line_end = nl orelse data.len;
-        pos = if (nl) |n| n + 1 else data.len;
-        if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
-        if (line_end <= line_start) continue;
-
-        const record = try splitter.split(data[line_start..line_end], opts.delimiter);
-
-        // WHERE filter
-        if (query.where_expr) |expr| {
-            if (expr == .comparison) {
-                const comp = expr.comparison;
-                const cidx = where_col_idx orelse continue;
-                if (cidx >= record.len) continue;
-                const fv = record[cidx];
-                var matches = false;
-                if (comp.numeric_value) |threshold| {
-                    const val = parseNumericFast(fv) catch {
-                        if (opts.strict) return error.StrictModeNonNumericValue;
-                        continue;
-                    };
-                    matches = switch (comp.operator) {
-                        .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
-                        .like => parser.matchLike(fv, comp.value),
-                        .ilike => parser.matchILike(fv, comp.value),
-                        .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
-                    };
-                } else {
-                    matches = parser.compareValues(comp, fv);
-                }
-                if (!matches) continue;
-            } else {
-                if (!parser.evaluateDirect(expr, record, lower_header)) continue;
-            }
-        }
-
-        // Project output columns
-        for (out_indices.items, 0..) |idx, i| {
-            out_row[i] = if (idx < record.len) record[idx] else "";
-        }
-
-        // Build NUL-separated dedup key (no alloc after warmup)
-        key_buf.clearRetainingCapacity();
-        for (out_row, 0..) |field, i| {
-            if (i > 0) try key_buf.append(allocator, 0);
-            try key_buf.appendSlice(allocator, field);
-        }
-
-        // Skip if already seen
-        if (seen.contains(key_buf.items)) continue;
-        try seen.put(try key_arena.allocator().dupe(u8, key_buf.items), {});
-
-        if (query.limit >= 0 and rows_written >= query.limit and sort_offsets_mmap == null) break;
-
-        // Either buffer for ORDER BY or write directly
-        if (sort_offsets_mmap) |*offsets| {
-            const a = &(sort_arena.?);
-            const sort_val = if (order_by_out_pos) |oi| out_row[oi] else blk: {
-                const ri = order_by_raw_idx.?;
-                break :blk if (ri < record.len) record[ri] else "";
-            };
-            const numeric_key = simd.sortNumber(sort_val);
-            const sort_key_start = a.pos;
-            _ = try a.append(sort_val);
-            const sort_key_len = a.pos - sort_key_start;
-            const line_start_a = a.pos;
-            switch (opts.format) {
-                .csv => {
-                    for (out_row, 0..) |field, i| {
-                        if (i > 0) _ = try a.append(",");
-                        _ = try a.append(field);
-                    }
-                },
-                .json, .jsonl => {
-                    _ = try a.append("{");
-                    for (out_row, 0..) |field, i| {
-                        if (i > 0) _ = try a.append(",");
-                        try appendJsonStringToArena(a, out_header.items[i]);
-                        _ = try a.append(":");
-                        try appendJsonStringToArena(a, field);
-                    }
-                    _ = try a.append("}");
-                },
-            }
-            const line_len = a.pos - line_start_a;
-            try offsets.append(allocator, .{
-                .numeric_key = numeric_key,
-                .sort_key_start = sort_key_start,
-                .sort_key_len = sort_key_len,
-                .line_start = line_start_a,
-                .line_len = line_len,
-            });
-        } else {
-            try writer.writeRecord(out_row);
-            rows_written += 1;
-        }
-    }
-
-    // Sort and emit if ORDER BY
-    if (sort_offsets_mmap) |*offsets| {
-        if (query.order_by) |ob| {
-            // Arena is done growing — materialise real slices from offsets.
-            const a = &(sort_arena.?);
-            var entries = std.ArrayList(fast_sort.SortKey){};
-            defer entries.deinit(allocator);
-            for (offsets.items) |oe| {
-                try entries.append(allocator, fast_sort.makeSortKey(
-                    oe.numeric_key,
-                    a.data[oe.sort_key_start..][0..oe.sort_key_len],
-                    a.data[oe.line_start..][0..oe.line_len],
-                    fast_sort.nullRadixKey(ob.order == .desc, ob.nulls_first),
-                ));
-            }
-            const limit: ?usize = if (query.limit >= 0) @intCast(query.limit) else null;
-            const sorted = try fast_sort.sortEntries(allocator, entries.items, ob.order == .desc, limit);
-            for (sorted) |entry| {
-                try writer.writeRawLine(entry.line);
-            }
-        }
-    }
-
-    try writer.finish();
-    try writer.flush();
 }
 
 /// Scans run on workers above this size and on one thread up to it:
@@ -7352,35 +7012,6 @@ fn writeGroups(
     }
 }
 
-/// Output rows seen so far, for SELECT DISTINCT ... GROUP BY: groups differ by
-/// key, but the columns selected may not.
-const DistinctRows = struct {
-    arena: std.heap.ArenaAllocator,
-    seen: std.StringHashMapUnmanaged(void) = .empty,
-    key: std.ArrayListUnmanaged(u8) = .empty,
-
-    fn init(gpa: Allocator) DistinctRows {
-        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
-    }
-
-    fn deinit(self: *DistinctRows) void {
-        self.arena.deinit();
-    }
-
-    /// False if a row of the same values was added before.
-    fn add(self: *DistinctRows, row: []const []const u8) !bool {
-        const a = self.arena.allocator();
-        self.key.clearRetainingCapacity();
-        for (row) |v| {
-            try self.key.appendSlice(a, std.mem.asBytes(&@as(u32, @intCast(v.len))));
-            try self.key.appendSlice(a, v);
-        }
-        const gop = try self.seen.getOrPut(a, self.key.items);
-        if (!gop.found_existing) gop.key_ptr.* = try a.dupe(u8, self.key.items);
-        return !gop.found_existing;
-    }
-};
-
 /// Execute GROUP BY query.
 ///
 /// Uses mmap for zero-copy sequential scanning and CompactAccum for
@@ -7428,7 +7059,10 @@ fn executeGroupBy(
     }
 
     // -- Resolve GROUP BY columns -------------------------------------------
-    var group_specs = try allocator.alloc(GroupSpec, query.group_by.len);
+    // SELECT DISTINCT * ... ORDER BY: every column, by position,
+    // as a header may repeat a name or hold one that reads as an expression.
+    const every_column = query.all_columns and query.group_by.len == 0;
+    var group_specs = try allocator.alloc(GroupSpec, if (every_column) header.len else query.group_by.len);
     var n_specs_init: usize = 0;
     defer {
         for (group_specs[0..n_specs_init]) |spec| {
@@ -7443,6 +7077,10 @@ fn executeGroupBy(
             }
         }
         allocator.free(group_specs);
+    }
+    if (every_column) {
+        for (group_specs, 0..) |*spec, cidx| spec.* = .{ .column = cidx };
+        n_specs_init = group_specs.len;
     }
     for (query.group_by, 0..) |raw_col, i| {
         // Positional GROUP BY (e.g. "GROUP BY 1") resolves to the
@@ -7532,7 +7170,7 @@ fn executeGroupBy(
             switch (spec) {
                 .column => |cidx| {
                     try col_kinds.append(allocator, .{ .regular = cidx });
-                    try out_header_list.append(allocator, header[cidx]);
+                    try out_header_list.append(allocator, std.mem.trim(u8, header[cidx], " \t\r\n")); // (#101)
                 },
                 .strftime => |sf| {
                     try col_kinds.append(allocator, .{ .group_key = gi });
@@ -14516,5 +14154,90 @@ test "scalar aggregates of a file cut into chunks take every row once, CASE incl
         const out = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
         defer allocator.free(out);
         try std.testing.expectEqualStrings("n,v,c,s,l,h\n200000,133333,66667,100000,0,199999\n", out);
+    }
+}
+
+test "DISTINCT compares whole rows, however long" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The key was cut at 8192 bytes everywhere but in mmap_engine (#97).
+    const long = "x" ** 8200;
+    const data = "a,b\n" ++ long ++ "1,1\n" ++ long ++ "2,1\n" ++ long ++ "2,2\n" ++ long ++ "1,1\n";
+    const cases = [_]struct { sql: []const u8, rows: usize }{
+        .{ .sql = "SELECT DISTINCT * FROM '{s}'", .rows = 3 },
+        .{ .sql = "SELECT DISTINCT * FROM '{s}' LIMIT 9", .rows = 3 },
+        .{ .sql = "SELECT DISTINCT * FROM '{s}' ORDER BY b", .rows = 3 },
+        .{ .sql = "SELECT DISTINCT UPPER(a) AS u FROM '{s}'", .rows = 2 },
+        .{ .sql = "SELECT DISTINCT UPPER(a) AS u FROM '{s}' ORDER BY u", .rows = 2 },
+    };
+    for (cases) |c| {
+        const out = try runQueryForTest(allocator, &tmp, data, c.sql);
+        defer allocator.free(out);
+        try std.testing.expectEqual(c.rows + 1, std.mem.count(u8, out, "\n"));
+    }
+}
+
+test "SELECT DISTINCT * takes every column by position" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A repeated name, and names that read as a call, a number and an alias.
+    const data = " a ,a,COUNT(x),1,b AS c\n1,2,x,,p\n1,3,x,,p\n1,2,x,,p\n1,2,\"x\",,p\n1,2,x,4,p\n";
+    const out = try runQueryForTest(allocator, &tmp, data, "SELECT DISTINCT * FROM '{s}'");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("a,a,COUNT(x),1,b AS c\n1,2,x,,p\n1,3,x,,p\n1,2,x,4,p\n", out);
+    const sorted = try runQueryForTest(allocator, &tmp, data, "SELECT DISTINCT * FROM '{s}' ORDER BY 2 DESC, 4 LIMIT 2");
+    defer allocator.free(sorted);
+    try std.testing.expectEqualStrings("a,a,COUNT(x),1,b AS c\n1,3,x,,p\n1,2,x,4,p\n", sorted);
+}
+
+test "whole rows with quoted fields on several threads: DISTINCT * and a large LIMIT" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 260_000;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    var rows: std.ArrayList(usize) = .empty; // where each row ends
+    defer rows.deinit(allocator);
+    try data.appendSlice(allocator, "id,t\n");
+    for (0..n) |i| {
+        // Escaped quotes and quoted newlines, which each worker unescapes
+        // into memory of its own.
+        if (i % 3 == 0)
+            try data.print(allocator, "{d},\"say \"\"{d}\"\"\nand, more\"\n", .{ i % 200_000, i % 5 })
+        else
+            try data.print(allocator, "{d},\"q, {d}\"\n", .{ i % 200_000, i % 5 });
+        try rows.append(allocator, data.items.len);
+    }
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        try f.writeAll(data.items);
+    }
+    for ([_]usize{ 1, 3 }) |threads| {
+        const opts = options_mod.Options{ .threads = threads };
+        // The rows are written as the file has them, so a LIMIT is a prefix.
+        for ([_]usize{ 100_001, 199_999, n, n + 5 }) |limit| {
+            const sql = try std.fmt.allocPrint(allocator, "SELECT * FROM '{{s}}' LIMIT {d}", .{limit});
+            defer allocator.free(sql);
+            const out = try runLargeQueryForTest(allocator, &tmp, sql, opts);
+            defer allocator.free(out);
+            try std.testing.expect(std.mem.eql(u8, data.items[0..rows.items[@min(limit, n) - 1]], out));
+        }
+        const json = try runLargeQueryForTest(allocator, &tmp, "SELECT id FROM '{s}' WHERE id >= 10 LIMIT 150000", .{ .threads = threads, .format = .json });
+        defer allocator.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 150_000), parsed.value.array.items.len);
+        try std.testing.expectEqual(@as(i64, 150_009), parsed.value.array.items[149_999].object.get("id").?.integer);
+        // Rows 200,000 on repeat the first ones' id; their t differs or not.
+        const all = try runLargeQueryForTest(allocator, &tmp, "SELECT DISTINCT * FROM '{s}'", opts);
+        defer allocator.free(all);
+        const named = try runLargeQueryForTest(allocator, &tmp, "SELECT DISTINCT id, t FROM '{s}'", opts);
+        defer allocator.free(named);
+        try std.testing.expectEqual(named.len, all.len);
+        try std.testing.expect(all.len > rows.items[199_999] and all.len < data.items.len);
     }
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
+const RowIndex = @import("row_index.zig").RowIndex;
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
 const text_columns = @import("text_columns.zig");
@@ -39,27 +40,131 @@ const WorkerResult = struct {
 };
 
 const WorkerContext = struct {
-    data: []const u8, // mmap slice: the LIMIT/DISTINCT path, and the parallel-output path on Linux
-    file_path: []const u8, // used by pread path (use_parallel_output=true)
+    data: []const u8, // the mapped file, read in place on Linux
+    file_path: []const u8, // read with pread elsewhere
     chunk: WorkChunk,
     query: parser.Query,
     lower_header: []const []const u8,
     output_indices: []const usize,
     where_column_idx: ?usize,
-    result: std.ArrayList([][]const u8),
-    /// When true, workers serialize output directly into `output_buf` instead of collecting rows.
-    /// key_fragments holds pre-computed `"colname":` strings shared across workers (read-only).
-    use_parallel_output: bool,
+    /// The chunk's rows as they are written out, and how many.
     output_buf: std.ArrayList(u8),
+    rows: usize = 0,
+    /// Rendering stops with error.RowLimit instead of adding a row to this many.
+    max_rows: usize = std.math.maxInt(usize),
+    /// For DISTINCT: each row of output_buf, and the line being rendered.
+    marks: std.ArrayList(RowMark) = .empty,
+    line_at: usize = 0,
+    /// Pre-computed `"colname":` strings shared across workers (read-only).
     key_fragments: []const []const u8,
     format: options_mod.OutputFormat,
     allocator: Allocator,
-    mutex: *std.Thread.Mutex,
     delimiter: u8,
     strict: bool,
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+
+    fn deinit(ctx: *WorkerContext) void {
+        ctx.output_buf.deinit(ctx.allocator);
+        ctx.marks.deinit(ctx.allocator);
+    }
+
+    fn clear(ctx: *WorkerContext) void {
+        ctx.output_buf.clearRetainingCapacity();
+        ctx.marks.clearRetainingCapacity();
+        ctx.rows = 0;
+    }
+
+    /// Bytes between two rows of output_buf.
+    fn separator(ctx: *const WorkerContext) []const u8 {
+        return if (ctx.format == .json) ",\n" else "";
+    }
+
+    /// Render the chunk again, only its first `n` rows.
+    fn cutTo(ctx: *WorkerContext, n: usize) !void {
+        ctx.clear();
+        ctx.max_rows = n;
+        processChunk(ctx) catch |err| if (err != error.RowLimit) return err;
+    }
+};
+
+/// A row a worker rendered for DISTINCT.
+const RowMark = struct {
+    /// Of its output, which starts at `out` in output_buf.
+    hash: u64,
+    out: usize,
+    /// Where its line starts in the file.
+    at: usize,
+};
+
+/// The rows a DISTINCT has written, and what it takes to render one again.
+const WrittenRows = struct {
+    index: RowIndex,
+    /// Renders an earlier row to compare it with a new one.
+    again: WorkerContext,
+    data: []const u8,
+    compared: bool = false,
+
+    fn init(allocator: Allocator, template: WorkerContext) !WrittenRows {
+        var again = template;
+        again.query.distinct = false;
+        return .{ .index = try RowIndex.init(allocator), .again = again, .data = template.data };
+    }
+
+    fn deinit(self: *WrittenRows) void {
+        self.index.deinit();
+        self.again.deinit();
+    }
+
+    const Candidate = struct { rows: *WrittenRows, at: usize, out: []const u8 };
+
+    /// Whether the row whose line starts at `other` has the same output.
+    fn same(c: Candidate, other: u64) !bool {
+        const self = c.rows;
+        self.compared = true;
+        const line = self.lineAt(c.at);
+        const line2 = self.lineAt(@intCast(other));
+        if (std.mem.eql(u8, line, line2)) return true;
+        // Written differently (`"x"` and `x`), or only some hash bits match.
+        self.again.clear();
+        var arena = std.heap.ArenaAllocator.init(self.again.allocator);
+        defer arena.deinit();
+        var fields: std.ArrayList([]const u8) = .empty;
+        if (line2.len > 0) try processOneLine(&self.again, arena.allocator(), &fields, line2) else try processBlankLine(&self.again);
+        return std.mem.eql(u8, self.again.output_buf.items, c.out);
+    }
+
+    fn lineAt(self: *const WrittenRows, at: usize) []const u8 {
+        const end = csv.findRecordEnd(self.data, at, self.again.delimiter) orelse self.data.len;
+        return std.mem.trimRight(u8, self.data[at..end], "\r");
+    }
+
+    /// Cut a chunk's output to its first `limit` rows not written before.
+    fn keepNew(self: *WrittenRows, ctx: *WorkerContext, limit: usize) !void {
+        const out = ctx.output_buf.items;
+        const sep = ctx.separator();
+        const marks = ctx.marks.items;
+        var len: usize = 0;
+        ctx.rows = 0;
+        for (marks, 0..) |m, i| {
+            if (ctx.rows == limit) break;
+            if (i + 16 < marks.len) self.index.prefetch(marks[i + 16].hash);
+            const row = out[m.out..if (i + 1 < marks.len) marks[i + 1].out - sep.len else out.len];
+            if (!try self.index.add(m.hash, m.at, Candidate{ .rows = self, .at = m.at, .out = row }, same)) continue;
+            if (ctx.rows > 0) {
+                @memcpy(out[len..][0..sep.len], sep);
+                len += sep.len;
+            }
+            if (len != m.out) std.mem.copyForwards(u8, out[len..], row);
+            len += row.len;
+            ctx.rows += 1;
+        }
+        ctx.output_buf.shrinkRetainingCapacity(len);
+        // Comparing read pages that were given back.
+        if (self.compared) file_map.releaseRange(self.data, 0, ctx.chunk.end);
+        self.compared = false;
+    }
 };
 
 /// Worker context for ORDER BY — stores lightweight SortLine entries
@@ -283,6 +388,9 @@ pub fn executeParallelMapped(
     output_file: std.fs.File,
     opts: options_mod.Options,
 ) !void {
+    // A sorted DISTINCT is a GROUP BY (engine.distinctAsGroupBy).
+    std.debug.assert(!query.distinct or query.order_by == null);
+
     const file_size = (try input_file.stat()).size;
 
     const data = try file_map.map(input_file, file_size);
@@ -439,10 +547,8 @@ pub fn executeParallelMapped(
             for (key_arenas) |*a| a.* = std.heap.ArenaAllocator.init(allocator);
             defer for (key_arenas) |*a| a.deinit();
 
-            // ORDER BY ... LIMIT K only ever needs K rows per worker. DISTINCT is
-            // excluded because dedup happens after the sort, so a row dropped here
-            // could be the one that survives dedup there.
-            const topk_k: ?usize = if (query.limit >= 0 and !query.distinct)
+            // ORDER BY ... LIMIT K only ever needs K rows per worker.
+            const topk_k: ?usize = if (query.limit >= 0)
                 @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit))
             else
                 null;
@@ -451,7 +557,7 @@ pub fn executeParallelMapped(
             // case of the multi-column sort: radix-sorted runs, merged straight
             // into the output). A value they cannot hold stops every worker, and
             // the scan runs again with SortLine entries below.
-            if (!order_text and query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256) { // the merge takes up to 256 runs
+            if (!order_text and query.limit < 0 and opts.format == .csv and num_threads > 1 and num_threads <= 256) { // the merge takes up to 256 runs
                 const cols = [_]usize{order_by_raw_idx};
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices.items, opts.delimiter);
@@ -470,7 +576,7 @@ pub fn executeParallelMapped(
             // as rows (rowSort): each worker sorts its own and the runs
             // merge in parallel. With LIMIT the SortLine top-K below keeps
             // fewer rows.
-            if (query.limit < 0 and !query.distinct and opts.format == .csv and num_threads > 1 and num_threads <= 256) {
+            if (query.limit < 0 and opts.format == .csv and num_threads > 1 and num_threads <= 256) {
                 const rk = [_]RawKey{.{ .col = order_by_raw_idx, .order = order_by.order, .nulls_first = order_by.nulls_first, .text = order_text }};
                 if (rowSort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices.items, &rk, opts, &writer, output_file)) |_| return else |err| switch (err) {
                     error.ChunkRetry => continue :retry,
@@ -575,10 +681,8 @@ pub fn executeParallelMapped(
                 }
             }
 
-            // Sort using hardware-aware strategy (radix/heap/comparison). With
-            // DISTINCT the duplicates go after the sort, so a LIMIT here kept
-            // too few rows: `SELECT DISTINCT * ... ORDER BY a LIMIT 5` wrote 3.
-            const limit: ?usize = if (query.limit >= 0 and !query.distinct) @intCast(query.limit) else null;
+            // Sort using hardware-aware strategy (radix/heap/comparison).
+            const limit: ?usize = if (query.limit >= 0) @intCast(query.limit) else null;
             const sorted = try fast_sort.sortEntries(
                 allocator,
                 all_entries,
@@ -589,9 +693,9 @@ pub fn executeParallelMapped(
             // A full sort writes every row. Re-parsing each sorted line on one
             // thread was most of the run time on large files: the lines sit in
             // sort order, so each one is a random read into the file. Format
-            // them on all workers instead and write the buffers in order. LIMIT,
-            // DISTINCT and JSON keep the serial loop below.
-            if (query.limit < 0 and !query.distinct and opts.format == .csv and
+            // them on all workers instead and write the buffers in order. LIMIT
+            // and JSON keep the serial loop below.
+            if (query.limit < 0 and opts.format == .csv and
                 num_threads > 1 and sorted.len >= parallel_output_min_rows)
             {
                 try writer.flush(); // the header goes out before any row
@@ -603,14 +707,8 @@ pub fn executeParallelMapped(
             var output_row = try allocator.alloc([]const u8, output_indices.items.len);
             defer allocator.free(output_row);
 
-            var ob_distinct_arena = std.heap.ArenaAllocator.init(allocator);
-            defer ob_distinct_arena.deinit();
-            var ob_distinct_seen = std.StringHashMap(void).init(allocator);
-            defer ob_distinct_seen.deinit();
-
             // Scratch arena for the rare field containing an escaped "" quote pair
-            // (issue #89). Reset every row; ob_distinct_arena above must persist
-            // for the whole loop instead, so it can't double as this scratch space.
+            // (issue #89). Reset every row.
             var unescape_arena = std.heap.ArenaAllocator.init(allocator);
             defer unescape_arena.deinit();
 
@@ -631,41 +729,12 @@ pub fn executeParallelMapped(
                     output_row[j] = if (idx < field_count) field_buf[idx] else "";
                 }
 
-                // DISTINCT dedup on the projected output row
-                if (query.distinct) {
-                    var key_buf: [8192]u8 = undefined;
-                    var klen: usize = 0;
-                    for (output_row, 0..) |field, fi| {
-                        if (fi > 0 and klen < key_buf.len) {
-                            key_buf[klen] = 0;
-                            klen += 1;
-                        }
-                        const n = @min(field.len, key_buf.len - klen);
-                        if (n > 0) @memcpy(key_buf[klen..][0..n], field[0..n]);
-                        klen += n;
-                    }
-                    const row_key = key_buf[0..klen];
-                    if (ob_distinct_seen.contains(row_key)) continue;
-                    try ob_distinct_seen.put(try ob_distinct_arena.allocator().dupe(u8, row_key), {});
-                }
-
                 try writer.writeRecord(output_row);
                 written += 1;
             }
         } else {
             // ===== Non-ORDER BY path =====
-            var threads = try allocator.alloc(std.Thread, num_threads);
-            defer allocator.free(threads);
-
-            var contexts = try allocator.alloc(WorkerContext, num_threads);
-            defer allocator.free(contexts);
-
-            var mutex = std.Thread.Mutex{};
-
-            // For unlimited JSON/JSONL/CSV queries (no DISTINCT, no LIMIT): let workers
-            // serialize directly into per-thread byte buffers, eliminating the single-threaded
-            // serialization bottleneck.
-            const use_parallel_output = query.limit < 0 and !query.distinct;
+            // Workers render rows as output bytes, written in file order.
             var key_fragments: []const []const u8 = &[_][]const u8{};
             defer {
                 if (key_fragments.len > 0) {
@@ -673,161 +742,30 @@ pub fn executeParallelMapped(
                     allocator.free(key_fragments);
                 }
             }
-            if (use_parallel_output and opts.format != .csv) {
+            if (opts.format != .csv) {
                 const frags = try allocator.alloc([]const u8, output_header.items.len);
                 for (output_header.items, 0..) |key, ki| {
                     frags[ki] = try csv.allocJsonKeyFragment(allocator, key);
                 }
                 key_fragments = frags;
             }
-
-            if (use_parallel_output) {
-                const template = WorkerContext{
-                    .data = data,
-                    .file_path = query.file_path,
-                    .chunk = undefined,
-                    .query = query,
-                    .lower_header = lower_header,
-                    .output_indices = output_indices.items,
-                    .where_column_idx = where_column_idx,
-                    .result = std.ArrayList([][]const u8){},
-                    .use_parallel_output = true,
-                    .output_buf = std.ArrayList(u8){},
-                    .key_fragments = key_fragments,
-                    .format = opts.format,
-                    .allocator = allocator,
-                    .mutex = &mutex,
-                    .delimiter = opts.delimiter,
-                    .strict = opts.strict,
-                };
-                try writer.flush(); // the header goes out before any row
-                return streamScan(allocator, data, data_start, num_threads, template, opts.format == .json, output_file);
-            }
-
-            for (0..num_threads) |i| {
-                contexts[i] = WorkerContext{
-                    .data = data,
-                    .file_path = query.file_path,
-                    .chunk = chunks[i],
-                    .query = query,
-                    .lower_header = lower_header,
-                    .output_indices = output_indices.items,
-                    .where_column_idx = where_column_idx,
-                    .result = std.ArrayList([][]const u8){},
-                    .use_parallel_output = use_parallel_output,
-                    .output_buf = std.ArrayList(u8){},
-                    .key_fragments = key_fragments,
-                    .format = opts.format,
-                    .allocator = allocator,
-                    .mutex = &mutex,
-                    .delimiter = opts.delimiter,
-                    .strict = opts.strict,
-                };
-                threads[i] = try std.Thread.spawn(.{}, workerThread, .{&contexts[i]});
-            }
-
-            for (threads) |thread| thread.join();
-
-            // A worker error used to be printed and dropped, so the query exited
-            // 0 with the rows of the other chunks. Return the first one instead.
-            for (contexts) |*ctx| {
-                if (ctx.err) |e| {
-                    for (contexts) |*c| {
-                        for (c.result.items) |row| allocator.free(row);
-                        c.result.deinit(allocator);
-                        c.output_buf.deinit(allocator);
-                    }
-                    return e;
-                }
-            }
-            if (!try plan.acceptWorkers(contexts)) {
-                for (contexts) |*c| {
-                    for (c.result.items) |row| allocator.free(row);
-                    c.result.deinit(allocator);
-                    c.output_buf.deinit(allocator);
-                }
-                continue :retry;
-            }
-
-            // Fast path: stitch per-thread output buffers directly to output_file.
-            // Workers serialized in parallel so we only need to concatenate here.
-            if (use_parallel_output) {
-                defer {
-                    for (contexts) |*ctx| {
-                        ctx.result.deinit(allocator);
-                        ctx.output_buf.deinit(allocator);
-                    }
-                }
-                // Flush the writer so any buffered header bytes reach the file first.
-                try writer.flush();
-                if (opts.format == .json) {
-                    var first_non_empty = true;
-                    for (contexts) |*ctx| {
-                        if (ctx.output_buf.items.len == 0) continue;
-                        if (first_non_empty) {
-                            try output_file.writeAll("[\n");
-                        } else {
-                            try output_file.writeAll(",\n");
-                        }
-                        try output_file.writeAll(ctx.output_buf.items);
-                        first_non_empty = false;
-                    }
-                    if (first_non_empty) {
-                        try output_file.writeAll("[]\n");
-                    } else {
-                        try output_file.writeAll("\n]\n");
-                    }
-                } else {
-                    // JSONL or CSV: just concatenate chunks in order
-                    for (contexts) |*ctx| {
-                        if (ctx.output_buf.items.len > 0) {
-                            try output_file.writeAll(ctx.output_buf.items);
-                        }
-                    }
-                }
-                return;
-            }
-
-            // CSV mode (or JSON with finite LIMIT): use writer.writeRecord with DISTINCT + LIMIT
-            var distinct_arena = std.heap.ArenaAllocator.init(allocator);
-            defer distinct_arena.deinit();
-            var distinct_seen = std.StringHashMap(void).init(allocator);
-            defer distinct_seen.deinit();
-
-            var total_written: usize = 0;
-            for (contexts) |*ctx| {
-                defer ctx.result.deinit(allocator);
-                defer ctx.output_buf.deinit(allocator);
-
-                for (ctx.result.items) |row| {
-                    defer allocator.free(row);
-
-                    if (query.distinct) {
-                        var key_buf: [8192]u8 = undefined;
-                        var klen: usize = 0;
-                        for (row, 0..) |field, fi| {
-                            if (fi > 0 and klen < key_buf.len) {
-                                key_buf[klen] = 0;
-                                klen += 1;
-                            }
-                            const n = @min(field.len, key_buf.len - klen);
-                            if (n > 0) @memcpy(key_buf[klen..][0..n], field[0..n]);
-                            klen += n;
-                        }
-                        const row_key = key_buf[0..klen];
-                        if (distinct_seen.contains(row_key)) continue;
-                        try distinct_seen.put(try distinct_arena.allocator().dupe(u8, row_key), {});
-                    }
-
-                    if (query.limit == 0) break; // stop before the first write (#111)
-                    try writer.writeRecord(row);
-                    total_written += 1;
-
-                    if (query.limit >= 0 and total_written >= @as(usize, @intCast(query.limit))) break;
-                }
-
-                if (query.limit >= 0 and total_written >= @as(usize, @intCast(query.limit))) break;
-            }
+            const template = WorkerContext{
+                .data = data,
+                .file_path = query.file_path,
+                .chunk = undefined,
+                .query = query,
+                .lower_header = lower_header,
+                .output_indices = output_indices.items,
+                .where_column_idx = where_column_idx,
+                .output_buf = std.ArrayList(u8){},
+                .key_fragments = key_fragments,
+                .format = opts.format,
+                .allocator = allocator,
+                .delimiter = opts.delimiter,
+                .strict = opts.strict,
+            };
+            try writer.flush(); // the header goes out before any row
+            return streamScan(allocator, data, data_start, num_threads, template, opts.format == .json, output_file);
         }
         break :retry;
     }
@@ -2104,7 +2042,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
     }
 }
 
-/// An unlimited scan without DISTINCT, written as it is made: the input is
+/// A scan written as it is made: the input is
 /// cut into pieces of about `piece` bytes (8 MB), workers render them in order of
 /// piece and give the piece's mapped pages back as soon as it is rendered
 /// (file_map.releaseRange), and this thread writes each one once those
@@ -2128,6 +2066,11 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 /// until every hand-off holds (finishScan). A file whose quoted fields hold
 /// newlines can miss on most pieces, and running each again here, one at a
 /// time, took three times as long.
+///
+/// With a LIMIT, the piece that holds its last row is rendered again up to
+/// that row, and nothing after it is written. With DISTINCT, workers also
+/// hash each row, and this thread drops those written before (WrittenRows),
+/// so the rows stay in file order.
 fn streamScan(
     allocator: Allocator,
     data: []const u8,
@@ -2188,7 +2131,9 @@ fn streamScan(
         c.* = template;
         c.chunk = .{ .start = plan.start(i), .end = plan.end(i), .thread_id = i };
     }
-    defer for (slots) |*c| c.output_buf.deinit(allocator);
+    defer for (slots) |*c| c.deinit();
+    var written: ?WrittenRows = if (template.query.distinct) try WrittenRows.init(allocator, template) else null;
+    defer if (written) |*w| w.deinit();
     var st = Stream{ .slots = slots, .done = done, .window = 2 * num_threads };
 
     const threads = try allocator.alloc(std.Thread, num_threads);
@@ -2208,6 +2153,7 @@ fn streamScan(
 
     var expected = data_start; // where the next piece must start
     var any = false;
+    var left: usize = if (template.query.limit >= 0) @intCast(template.query.limit) else std.math.maxInt(usize);
     for (slots, 0..) |*c, k| {
         st.mutex.lock();
         while (!done[k]) st.cond.wait(&st.mutex);
@@ -2227,10 +2173,12 @@ fn streamScan(
             st.mutex.unlock();
             for (threads[0..spawned]) |t| t.join();
             spawned = 0;
-            try finishScan(allocator, data, expected, num_threads, template, json, any, output_file);
+            try finishScan(allocator, data, expected, num_threads, template, json, any, left, if (written) |*w| w else null, output_file);
             return;
         }
         expected = end;
+        if (written) |*w| try w.keepNew(c, left) else if (c.rows > left) try c.cutTo(left);
+        left -= c.rows;
         const out = c.output_buf.items;
         if (out.len > 0) {
             if (json) try output_file.writeAll(if (any) ",\n" else "[\n");
@@ -2238,6 +2186,8 @@ fn streamScan(
             any = true;
         }
         c.output_buf.clearAndFree(allocator);
+        c.marks.clearAndFree(allocator);
+        if (left == 0) break;
         st.mutex.lock();
         st.written = k + 1;
         st.cond.broadcast();
@@ -2249,7 +2199,7 @@ fn streamScan(
 /// The rest of streamScan's file, from the record start `from`: one chunk
 /// per worker, checked and run again until every hand-off holds
 /// (csv.ChunkPlan.acceptWorkers), each chunk's output held until then.
-/// `any`: JSON objects were already written.
+/// `any_before`: JSON objects were already written. `limit`: rows to write.
 fn finishScan(
     allocator: Allocator,
     data: []const u8,
@@ -2258,6 +2208,8 @@ fn finishScan(
     template: WorkerContext,
     json: bool,
     any_before: bool,
+    limit: usize,
+    written: ?*WrittenRows,
     output_file: std.fs.File,
 ) !void {
     var plan = try csv.ChunkPlan.init(allocator, data, from, num_threads, template.delimiter);
@@ -2265,12 +2217,12 @@ fn finishScan(
     const contexts = try allocator.alloc(WorkerContext, num_threads);
     defer allocator.free(contexts);
     for (contexts) |*c| c.* = template;
-    defer for (contexts) |*c| c.output_buf.deinit(allocator);
+    defer for (contexts) |*c| c.deinit();
     const threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
     while (true) {
         for (contexts, 0..) |*c, i| {
-            c.output_buf.clearRetainingCapacity();
+            c.clear();
             c.err = null;
             c.chunk = .{ .start = plan.start(i), .end = plan.end(i), .thread_id = i };
         }
@@ -2286,7 +2238,11 @@ fn finishScan(
         if (try plan.acceptWorkers(contexts)) break;
     }
     var any = any_before;
-    for (contexts) |c| {
+    var left = limit;
+    for (contexts) |*c| {
+        if (left == 0) break;
+        if (written) |w| try w.keepNew(c, left) else if (c.rows > left) try c.cutTo(left);
+        left -= c.rows;
         if (c.output_buf.items.len == 0) continue;
         if (json) try output_file.writeAll(if (any) ",\n" else "[\n");
         try output_file.writeAll(c.output_buf.items);
@@ -2301,8 +2257,7 @@ fn workerThread(ctx: *WorkerContext) void {
     };
 }
 
-/// Process a single CSV line: apply WHERE filter then serialize or collect the result.
-/// Called by both the pread (use_parallel_output=true) and mmap scan loops in processChunk.
+/// Process a single CSV line: apply the WHERE filter, then serialize it.
 /// Returns immediately (row skipped) when the WHERE condition is not satisfied.
 fn processOneLine(
     ctx: *WorkerContext,
@@ -2362,52 +2317,49 @@ fn processFields(
         }
     }
 
-    if (ctx.use_parallel_output) {
-        if (ctx.format == .csv) {
-            for (ctx.output_indices, 0..) |idx, j| {
-                if (j > 0) try ctx.output_buf.append(ctx.allocator, ctx.delimiter);
-                const value = if (idx < fields.len) fields[idx] else "";
-                if (csv.fieldNeedsQuotes(value, ctx.delimiter, ctx.output_indices.len)) {
-                    try ctx.output_buf.append(ctx.allocator, '"');
-                    for (value) |c| {
-                        if (c == '"') try ctx.output_buf.append(ctx.allocator, '"');
-                        try ctx.output_buf.append(ctx.allocator, c);
-                    }
-                    try ctx.output_buf.append(ctx.allocator, '"');
-                } else {
-                    try ctx.output_buf.appendSlice(ctx.allocator, value);
-                }
-            }
-            try ctx.output_buf.append(ctx.allocator, '\n');
-        } else {
-            const is_jsonl = ctx.format == .jsonl;
-            if (ctx.output_buf.items.len > 0 and !is_jsonl) {
-                try ctx.output_buf.appendSlice(ctx.allocator, ",\n");
-            }
-            try ctx.output_buf.append(ctx.allocator, '{');
-            for (ctx.output_indices, 0..) |idx, j| {
-                if (j > 0) try ctx.output_buf.append(ctx.allocator, ',');
-                try ctx.output_buf.appendSlice(ctx.allocator, ctx.key_fragments[j]);
-                const value = if (idx < fields.len) fields[idx] else "";
-                if (csv.isJsonNumber(value)) {
-                    try ctx.output_buf.appendSlice(ctx.allocator, value);
-                } else {
-                    try ctx.output_buf.append(ctx.allocator, '"');
-                    try csv.appendJsonEscapedToList(&ctx.output_buf, ctx.allocator, value);
-                    try ctx.output_buf.append(ctx.allocator, '"');
-                }
-            }
-            try ctx.output_buf.append(ctx.allocator, '}');
-            if (is_jsonl) try ctx.output_buf.append(ctx.allocator, '\n');
-        }
-    } else {
-        // mmap path: build row from slices pointing into mmap data (valid until munmap)
-        var output_row = try ctx.allocator.alloc([]const u8, ctx.output_indices.len);
+    if (ctx.rows == ctx.max_rows) return error.RowLimit;
+    if (ctx.rows > 0) try ctx.output_buf.appendSlice(ctx.allocator, ctx.separator());
+    ctx.rows += 1;
+    const out = ctx.output_buf.items.len;
+    if (ctx.format == .csv) {
         for (ctx.output_indices, 0..) |idx, j| {
-            output_row[j] = if (idx < fields.len) fields[idx] else "";
+            if (j > 0) try ctx.output_buf.append(ctx.allocator, ctx.delimiter);
+            const value = if (idx < fields.len) fields[idx] else "";
+            if (csv.fieldNeedsQuotes(value, ctx.delimiter, ctx.output_indices.len)) {
+                try ctx.output_buf.append(ctx.allocator, '"');
+                for (value) |c| {
+                    if (c == '"') try ctx.output_buf.append(ctx.allocator, '"');
+                    try ctx.output_buf.append(ctx.allocator, c);
+                }
+                try ctx.output_buf.append(ctx.allocator, '"');
+            } else {
+                try ctx.output_buf.appendSlice(ctx.allocator, value);
+            }
         }
-        try ctx.result.append(ctx.allocator, output_row);
+        try ctx.output_buf.append(ctx.allocator, '\n');
+    } else {
+        const is_jsonl = ctx.format == .jsonl;
+        try ctx.output_buf.append(ctx.allocator, '{');
+        for (ctx.output_indices, 0..) |idx, j| {
+            if (j > 0) try ctx.output_buf.append(ctx.allocator, ',');
+            try ctx.output_buf.appendSlice(ctx.allocator, ctx.key_fragments[j]);
+            const value = if (idx < fields.len) fields[idx] else "";
+            if (csv.isJsonNumber(value)) {
+                try ctx.output_buf.appendSlice(ctx.allocator, value);
+            } else {
+                try ctx.output_buf.append(ctx.allocator, '"');
+                try csv.appendJsonEscapedToList(&ctx.output_buf, ctx.allocator, value);
+                try ctx.output_buf.append(ctx.allocator, '"');
+            }
+        }
+        try ctx.output_buf.append(ctx.allocator, '}');
+        if (is_jsonl) try ctx.output_buf.append(ctx.allocator, '\n');
     }
+    if (ctx.query.distinct) try ctx.marks.append(ctx.allocator, .{
+        .hash = std.hash.Wyhash.hash(0, ctx.output_buf.items[out..]),
+        .out = out,
+        .at = ctx.line_at,
+    });
 }
 
 fn processChunk(ctx: *WorkerContext) !void {
@@ -2421,142 +2373,129 @@ fn processChunk(ctx: *WorkerContext) !void {
     defer splitter.deinit();
     ctx.stop = ctx.chunk.end;
 
-    if (ctx.use_parallel_output) {
-        // pread path: each worker opens its own file descriptor and issues independent
-        // pread calls. Avoids mmap page-fault serialization on macOS for large files —
-        // concurrent pread calls on the same file hit separate kernel I/O channels,
-        // letting all cores read in parallel instead of queuing at the page-fault handler.
-        const file = try std.fs.cwd().openFile(ctx.file_path, .{});
-        defer file.close();
+    // pread path: each worker opens its own file descriptor and issues independent
+    // pread calls. Avoids mmap page-fault serialization on macOS for large files —
+    // concurrent pread calls on the same file hit separate kernel I/O channels,
+    // letting all cores read in parallel instead of queuing at the page-fault handler.
+    const file = try std.fs.cwd().openFile(ctx.file_path, .{});
+    defer file.close();
 
-        const IO_BUF: usize = 2 * 1024 * 1024;
-        const io_buf = try arena_alloc.alloc(u8, IO_BUF);
-        var seam_buf = std.ArrayListUnmanaged(u8){};
-        var combined_buf = std.ArrayListUnmanaged(u8){};
+    const IO_BUF: usize = 2 * 1024 * 1024;
+    const io_buf = try arena_alloc.alloc(u8, IO_BUF);
+    var seam_buf = std.ArrayListUnmanaged(u8){};
+    var combined_buf = std.ArrayListUnmanaged(u8){};
 
-        var file_pos: usize = ctx.chunk.start;
-        while (file_pos < ctx.chunk.end) {
-            // On Linux the chunk is read in place from the mapping: no copy
-            // (engine.zig GbWorkerCtx.mapped). pread stays for macOS.
-            var work: []const u8 = undefined;
-            if (builtin.os.tag == .linux) {
-                work = ctx.data[file_pos..ctx.chunk.end];
-                file_pos = ctx.chunk.end;
-            } else {
-                const to_read = @min(IO_BUF, ctx.chunk.end - file_pos);
-                const n = try std.posix.pread(file.handle, io_buf[0..to_read], @intCast(file_pos));
-                if (n == 0) break;
-                file_pos += n;
-                work = io_buf[0..n];
-            }
+    var file_pos: usize = ctx.chunk.start;
+    while (file_pos < ctx.chunk.end) {
+        // On Linux the chunk is read in place from the mapping: no copy
+        // (engine.zig GbWorkerCtx.mapped). pread stays for macOS.
+        var work: []const u8 = undefined;
+        if (builtin.os.tag == .linux) {
+            work = ctx.data[file_pos..ctx.chunk.end];
+            file_pos = ctx.chunk.end;
+        } else {
+            const to_read = @min(IO_BUF, ctx.chunk.end - file_pos);
+            const n = try std.posix.pread(file.handle, io_buf[0..to_read], @intCast(file_pos));
+            if (n == 0) break;
+            file_pos += n;
+            work = io_buf[0..n];
+        }
 
-            // If a record was left incomplete at the end of the previous read
-            // (no closing newline found yet), its quote state (open or not)
-            // carries over — findRecordEnd assumes `start` is a genuine record
-            // start with clean quote state, so searching io_buf alone here
-            // would let an embedded delimiter inside a still-open quoted field
-            // (opened before this buffer) get misread as a real one (same bug
-            // class as #139, found in engine.zig's scalarAggWorkerScan and
-            // fixed the same way there). Search the combined bytes from
-            // position 0 instead so that assumption holds.
-            if (seam_buf.items.len > 0) {
-                combined_buf.clearRetainingCapacity();
-                try combined_buf.appendSlice(arena_alloc, seam_buf.items);
-                try combined_buf.appendSlice(arena_alloc, work);
-                seam_buf.clearRetainingCapacity();
-                work = combined_buf.items;
-            }
+        // If a record was left incomplete at the end of the previous read
+        // (no closing newline found yet), its quote state (open or not)
+        // carries over — findRecordEnd assumes `start` is a genuine record
+        // start with clean quote state, so searching io_buf alone here
+        // would let an embedded delimiter inside a still-open quoted field
+        // (opened before this buffer) get misread as a real one (same bug
+        // class as #139, found in engine.zig's scalarAggWorkerScan and
+        // fixed the same way there). Search the combined bytes from
+        // position 0 instead so that assumption holds.
+        if (seam_buf.items.len > 0) {
+            combined_buf.clearRetainingCapacity();
+            try combined_buf.appendSlice(arena_alloc, seam_buf.items);
+            try combined_buf.appendSlice(arena_alloc, work);
+            seam_buf.clearRetainingCapacity();
+            work = combined_buf.items;
+        }
 
-            var scan: usize = 0;
-            while (scan < work.len) {
-                // Fused single-pass scan (same technique as engine.zig's
-                // scalarAggWorkerScan/gbWorkerScan/scalarProcessChunk, #139
-                // follow-up): finds the record end, every delimiter
-                // position, and whether a quote is present in one SIMD
-                // sweep, replacing findRecordEnd's own scan followed by
-                // parseCSVFields's separate quote-check + delimiter scan
-                // over the same bytes. Falls back to the original quote-aware
-                // path whenever a quote is present.
-                var comma_positions: [256]usize = undefined;
-                const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
+        // Where `work` starts in the file.
+        const work_at = file_pos - work.len;
+        var scan: usize = 0;
+        while (scan < work.len) {
+            ctx.line_at = work_at + scan;
+            // Fused single-pass scan (same technique as engine.zig's
+            // scalarAggWorkerScan/gbWorkerScan/scalarProcessChunk, #139
+            // follow-up): finds the record end, every delimiter
+            // position, and whether a quote is present in one SIMD
+            // sweep, replacing findRecordEnd's own scan followed by
+            // parseCSVFields's separate quote-check + delimiter scan
+            // over the same bytes. Falls back to the original quote-aware
+            // path whenever a quote is present.
+            var comma_positions: [256]usize = undefined;
+            const fused = simd.scanRecordFused(work, scan, ctx.delimiter, &comma_positions);
 
-                if (fused.had_quote) {
-                    // The scan is quote-aware: its end and delimiters hold for
-                    // a quoted record too, so only the fields need unwrapping.
-                    const nl = fused.end orelse {
-                        try seam_buf.appendSlice(arena_alloc, work[scan..]);
-                        break;
-                    };
-                    var line: []const u8 = work[scan..nl];
-                    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-                    const row_start = scan;
-                    scan = nl + 1;
-                    if (line.len == 0) {
-                        try processBlankLine(ctx);
-                        continue;
-                    }
-                    if (fused.comma_count == comma_positions.len) {
-                        try processOneLine(ctx, arena_alloc, &fields, line);
-                    } else {
-                        try processFields(ctx, try simd.fieldsFromPositionsUnescaped(line, row_start, comma_positions[0..fused.comma_count], &field_stk, arena_alloc));
-                    }
-                    continue;
-                }
-
-                const abs_end = fused.end orelse {
+            if (fused.had_quote) {
+                // The scan is quote-aware: its end and delimiters hold for
+                // a quoted record too, so only the fields need unwrapping.
+                const nl = fused.end orelse {
                     try seam_buf.appendSlice(arena_alloc, work[scan..]);
                     break;
                 };
-                var content_end = abs_end;
-                if (content_end > scan and work[content_end - 1] == '\r') content_end -= 1;
+                var line: []const u8 = work[scan..nl];
+                if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 const row_start = scan;
-                scan = abs_end + 1;
-                if (content_end <= row_start) {
+                scan = nl + 1;
+                if (line.len == 0) {
                     try processBlankLine(ctx);
                     continue;
                 }
-
-                // 256 positions filled means 257 or more fields: split the
-                // (quote-free) row into the splitter's growable list instead.
                 if (fused.comma_count == comma_positions.len) {
-                    try processFields(ctx, try splitter.splitWide(work[row_start..content_end], ctx.delimiter));
-                    continue;
+                    try processOneLine(ctx, arena_alloc, &fields, line);
+                } else {
+                    try processFields(ctx, try simd.fieldsFromPositionsUnescaped(line, row_start, comma_positions[0..fused.comma_count], &field_stk, arena_alloc));
                 }
-
-                var count: usize = 0;
-                var s = row_start;
-                for (comma_positions[0..fused.comma_count]) |p| {
-                    field_stk[count] = work[s..p];
-                    count += 1;
-                    s = p + 1;
-                }
-                field_stk[count] = work[s..content_end];
-                count += 1;
-                try processFields(ctx, field_stk[0..count]);
+                continue;
             }
+
+            const abs_end = fused.end orelse {
+                try seam_buf.appendSlice(arena_alloc, work[scan..]);
+                break;
+            };
+            var content_end = abs_end;
+            if (content_end > scan and work[content_end - 1] == '\r') content_end -= 1;
+            const row_start = scan;
+            scan = abs_end + 1;
+            if (content_end <= row_start) {
+                try processBlankLine(ctx);
+                continue;
+            }
+
+            // 256 positions filled means 257 or more fields: split the
+            // (quote-free) row into the splitter's growable list instead.
+            if (fused.comma_count == comma_positions.len) {
+                try processFields(ctx, try splitter.splitWide(work[row_start..content_end], ctx.delimiter));
+                continue;
+            }
+
+            var count: usize = 0;
+            var s = row_start;
+            for (comma_positions[0..fused.comma_count]) |p| {
+                field_stk[count] = work[s..p];
+                count += 1;
+                s = p + 1;
+            }
+            field_stk[count] = work[s..content_end];
+            count += 1;
+            try processFields(ctx, field_stk[0..count]);
         }
-        // Flush any partial line in the seam buffer (last line without trailing newline)
-        if (seam_buf.items.len > 0) {
-            ctx.stop = ctx.chunk.end - seam_buf.items.len;
-            var line: []const u8 = seam_buf.items;
-            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line) else try processBlankLine(ctx);
-        }
-    } else {
-        // mmap path: for LIMIT/DISTINCT collect-rows queries.
-        // Field slices point into the mmap'd data and remain valid until munmap (after thread join).
-        const chunk_data = ctx.data[ctx.chunk.start..ctx.chunk.end];
-        var line_start: usize = 0;
-        while (line_start < chunk_data.len) {
-            const remaining = chunk_data[line_start..];
-            const rec_end = csv.findRecordEnd(chunk_data, line_start, ctx.delimiter);
-            if (rec_end == null) ctx.stop = ctx.chunk.start + line_start;
-            const line_end = (rec_end orelse chunk_data.len) - line_start;
-            var line = remaining[0..line_end];
-            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line) else try processBlankLine(ctx);
-            line_start += line_end + 1;
-        }
+    }
+    // Flush any partial line in the seam buffer (last line without trailing newline)
+    if (seam_buf.items.len > 0) {
+        ctx.stop = ctx.chunk.end - seam_buf.items.len;
+        ctx.line_at = ctx.stop;
+        var line: []const u8 = seam_buf.items;
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line) else try processBlankLine(ctx);
     }
 }
 

@@ -8,6 +8,7 @@ const fast_sort = @import("fast_sort.zig");
 const options_mod = @import("options.zig");
 const arena_buffer = @import("arena_buffer.zig");
 const simd = @import("simd.zig");
+const DistinctRows = @import("distinct_rows.zig").DistinctRows;
 const Allocator = std.mem.Allocator;
 
 const ArenaBuffer = arena_buffer.ArenaBuffer;
@@ -274,13 +275,8 @@ pub fn executeMapped(
         sort_src = raw;
     }
 
-    // DISTINCT dedup state
-    var distinct_arena = std.heap.ArenaAllocator.init(allocator);
-    defer distinct_arena.deinit();
-    var distinct_seen = std.StringHashMap(void).init(allocator);
-    defer distinct_seen.deinit();
-    var distinct_key_buf = std.ArrayListUnmanaged(u8){};
-    defer distinct_key_buf.deinit(allocator);
+    var distinct = DistinctRows.init(allocator);
+    defer distinct.deinit();
 
     // Pre-allocate output row buffer (reused across all rows)
     var output_row = try allocator.alloc([]const u8, output_indices.items.len);
@@ -410,19 +406,9 @@ pub fn executeMapped(
                 output_row[i] = if (idx < fields.len) fields[idx] else "";
             }
 
-            // DISTINCT: skip duplicate rows
-            if (query.distinct) {
-                distinct_key_buf.clearRetainingCapacity();
-                for (output_row, 0..) |field, fi| {
-                    if (fi > 0) try distinct_key_buf.append(allocator, 0);
-                    try distinct_key_buf.appendSlice(allocator, field);
-                }
-                const row_key = distinct_key_buf.items;
-                if (distinct_seen.contains(row_key)) {
-                    line_start += line_end + 1;
-                    continue;
-                }
-                try distinct_seen.put(try distinct_arena.allocator().dupe(u8, row_key), {});
+            if (query.distinct and !try distinct.add(output_row)) {
+                line_start += line_end + 1;
+                continue;
             }
 
             if (sort_entries) |*entries| {
@@ -475,18 +461,7 @@ pub fn executeMapped(
                 limit,
             );
 
-            var ob_distinct_arena = std.heap.ArenaAllocator.init(allocator);
-            defer ob_distinct_arena.deinit();
-            var ob_distinct_seen = std.StringHashMap(void).init(allocator);
-            defer ob_distinct_seen.deinit();
-
-            for (sorted) |entry| {
-                if (query.distinct) {
-                    if (ob_distinct_seen.contains(entry.line)) continue;
-                    try ob_distinct_seen.put(try ob_distinct_arena.allocator().dupe(u8, entry.line), {});
-                }
-                try writer.writeRawLine(entry.line);
-            }
+            for (sorted) |entry| try writer.writeRawLine(entry.line);
         }
     }
 

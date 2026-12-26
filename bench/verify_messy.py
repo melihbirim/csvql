@@ -20,7 +20,8 @@ JOIN, which ignored ORDER BY and DISTINCT. And numbers written `0b101`
 every number (csvql dropped it from MAX and comparisons). And ORDER BY over
 stdin, which csvql ignored: it wrote the rows in input order. And text
 literals in function calls: '''' is one quote, and a comma, THEN or ELSE
-inside quotes is text (#279).
+inside quotes is text (#279). And whole rows: DISTINCT * and a LIMIT over
+100,000 crashed on a quoted field.
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
@@ -74,6 +75,12 @@ QUERIES = [
     ("SELECT id, s, k FROM '{f}' WHERE k = 'multi\nline' AND y > 45", False),
     ("SELECT id, k FROM '{f}' WHERE s LIKE '%\"q\"%' AND y = 7", False),
     ("SELECT DISTINCT k FROM '{f}'", False),
+    # Whole rows, and a LIMIT over 100,000, which scans in parallel: both
+    # crashed on a quoted field with two or more threads.
+    ("SELECT DISTINCT * FROM '{f}'", False),
+    ("SELECT DISTINCT * FROM '{f}' WHERE y > 0 ORDER BY id DESC", True),
+    ("SELECT * FROM '{f}' LIMIT 120000", True),
+    ("SELECT id, s, k FROM '{f}' WHERE y > -20 LIMIT 100001", True),
     ("SELECT s, COUNT(*), SUM(y) FROM '{f}' WHERE s LIKE 'mid%' GROUP BY s", False),
     ("SELECT COUNT(*) FROM '{f}' WHERE s = 'midalpha\"\"beta'", False),
     ("SELECT id, s FROM '{f}' WHERE s LIKE 'mid%' ORDER BY s, id LIMIT 40", True),
@@ -148,6 +155,8 @@ QUERIES1 = [
     ("SELECT COUNT(v) FROM '{f}'", False),
     ("SELECT v, COUNT(*) FROM '{f}' GROUP BY v", False),
     ("SELECT DISTINCT v FROM '{f}'", False),
+    ("SELECT DISTINCT * FROM '{f}'", False),
+    ("SELECT * FROM '{f}' LIMIT 200000", True),
     ("SELECT * FROM '{f}'", False),
     ("SELECT COUNT(*) FROM '{f}' WHERE v LIKE 'a%'", False),
     ("SELECT v FROM '{f}' ORDER BY v DESC LIMIT 20", True),
