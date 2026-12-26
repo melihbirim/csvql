@@ -28,6 +28,7 @@ const writeMergedJoinRuns = row_sort.writeMergedRuns;
 const PartTurns = row_sort.PartTurns;
 const TextCode = @import("text_code.zig").TextCode;
 const join_index = @import("join_index.zig");
+const Chain = @import("chain.zig").Chain;
 const JoinIndex = join_index.JoinIndex;
 
 /// macOS libc sysctl accessor — resolved at link time via linkLibC().
@@ -655,6 +656,7 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
         if (opts.no_input_header) return error.DeniedColumn;
         // Simple mode has no SQL text to check, so it is refused outright.
         if (query.sql.len == 0 or deniedColumnIn(query.sql, opts.deny_columns) != null) return error.DeniedColumn;
+        for (query.columns) |c| if (starTable(splitAlias(c).expr) != null) return error.DeniedColumnSelectStar;
         if (query.all_columns) {
             if (query.joins.len > 0 or parser.isStdin(query.file_path))
                 return error.DeniedColumnSelectStar;
@@ -821,7 +823,19 @@ fn bindToData(arena: Allocator, expr: parser.Expression, data: []const u8, opts:
 /// the order of the file.
 fn distinctAsGroupBy(query: parser.Query) bool {
     if (!query.distinct) return false;
-    return !query.all_columns or query.order_by != null;
+    if (query.order_by != null) return true;
+    for (query.columns) |c| if (starTable(c) != null) return false;
+    return !query.all_columns;
+}
+
+/// The table whose columns a SELECT item stands for: `b` for `b.*`, "" (every
+/// table) for `*`. Null for any other item.
+fn starTable(item: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, item, "*")) return "";
+    if (!std.mem.endsWith(u8, item, ".*")) return null;
+    const table = item[0 .. item.len - 2];
+    for (table) |c| if (!isIdentChar(c)) return null;
+    return if (table.len > 0) table else null;
 }
 
 /// DISTINCT without GROUP BY is GROUP BY every select column: the hash-based
@@ -1265,6 +1279,11 @@ const JoinCtx = struct {
     right_ws: []const usize,
     left_outer: []const bool,
     n_steps: usize,
+    /// The functions the SELECT list computes from a merged row, whose values
+    /// follow its `total_w` columns, and the memory they are made in.
+    computed: []const scalar.ScalarSpec,
+    total_w: usize,
+    values: std.heap.ArenaAllocator,
     output_indices: []const usize,
     output_row: [][]const u8,
     where_merged_idx: ?usize,
@@ -1322,10 +1341,11 @@ const JoinCollect = struct {
     /// rows in sort order are kept, not every joined row.
     top: ?*JoinTopRows = null,
     /// Values that outlive the query need no copy: right-table values (merged
-    /// index `base_w` and up, arena-owned for the whole query) and, on the
-    /// parallel path, base values that point into the mapped file
-    /// (`base_data`). Others are only valid for their base row.
-    base_w: usize = std.math.maxInt(usize),
+    /// index `base_w` up to `total_w`, arena-owned for the whole query) and, on
+    /// the parallel path, base values that point into the mapped file
+    /// (`base_data`). Others are only valid for their row.
+    base_w: usize,
+    total_w: usize,
     base_data: []const u8 = &.{},
     /// Number-typed ORDER BY source columns, checked for text past the type
     /// sample (text_columns.lateText) before a row is kept.
@@ -1335,7 +1355,7 @@ const JoinCollect = struct {
     /// `v`, merged-row column `midx`, as a slice that lives as long as the
     /// collected rows: copied unless it already does.
     fn keep(c: *const JoinCollect, midx: usize, v: []const u8) ![]const u8 {
-        if (midx >= c.base_w) return v;
+        if (midx >= c.base_w and midx < c.total_w) return v;
         const d = c.base_data;
         if (d.len > 0 and @intFromPtr(v.ptr) >= @intFromPtr(d.ptr) and @intFromPtr(v.ptr) + v.len <= @intFromPtr(d.ptr) + d.len) return v;
         return c.arena.dupe(u8, v);
@@ -1361,6 +1381,9 @@ const JoinTopRows = struct {
     view: [][]const u8,
     seq: u64 = 0,
     heap: std.ArrayListUnmanaged(Entry) = .empty,
+    /// The first key of the worst row kept once there are `cap`; NaN if that
+    /// is no number.
+    worst: f64 = std.math.nan(f64),
 
     const Entry = struct { row: [][]const u8, seq: u64, bytes: []u8 };
 
@@ -1376,12 +1399,21 @@ const JoinTopRows = struct {
         return self.before(b.row, b.seq, a.row, a.seq);
     }
 
+    /// Whether the row being offered sorts after the worst one kept by the first
+    /// key alone, as most rows do. False says nothing.
+    fn isBehind(self: *const JoinTopRows) bool {
+        if (std.math.isNan(self.worst)) return false;
+        const k = self.keys[0];
+        const v = simd.sortNumber(self.view[k.col_idx]);
+        return if (k.order == .desc) v < self.worst else v > self.worst;
+    }
+
     fn offer(self: *JoinTopRows, gpa: Allocator) !void {
         const seq = self.seq;
         self.seq += 1;
         if (self.cap == 0) return;
         const items = self.heap.items;
-        if (items.len == self.cap and !self.before(self.view, seq, items[0].row, items[0].seq)) return;
+        if (items.len == self.cap and (self.isBehind() or !self.before(self.view, seq, items[0].row, items[0].seq))) return;
         var total: usize = 0;
         for (self.view) |v| total += v.len;
         const bytes = try gpa.alloc(u8, total);
@@ -1421,6 +1453,8 @@ const JoinTopRows = struct {
                 i = w;
             }
         }
+        const k = self.keys[0];
+        if (self.heap.items.len == self.cap and !k.text) self.worst = simd.sortNumber(self.heap.items[0].row[k.col_idx]);
     }
 
     fn freeEntry(gpa: Allocator, e: Entry) void {
@@ -1472,6 +1506,10 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 for (ctx.where_cols) |c| try ctx.where_map.put(c.name, merged[c.midx]);
                 if (!parser.evaluate(expr, ctx.where_map)) return;
             }
+        }
+        if (ctx.computed.len > 0) {
+            _ = ctx.values.reset(.retain_capacity);
+            for (ctx.computed, merged[ctx.total_w..]) |spec, *v| v.* = scalar.eval(spec, merged[0..ctx.total_w], ctx.values.allocator());
         }
         if (ctx.collect) |c| {
             for (c.late) |lk| if (text_columns.lateText(c.text_opts, lk.scope, lk.col, merged[lk.midx])) return error.LateTextColumn;
@@ -1559,6 +1597,7 @@ const JoinLineSource = struct {
     total_w: usize,
     right: []const JoinIndex,
     right_ws: []const usize,
+    computed: []const scalar.ScalarSpec,
     output_indices: []const usize,
     delimiter: u8,
     writer: *const csv.RecordWriter,
@@ -1570,7 +1609,7 @@ const JoinLineSource = struct {
     fn write(ctx: *const anyopaque, s: *row_sort.Scratch, row: JoinSortRow, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const JoinLineSource = @ptrCast(@alignCast(ctx));
         const rec = try s.split(row.record(self.data, self.delimiter), self.delimiter);
-        try s.vals.resize(s.gpa, self.total_w);
+        try s.vals.resize(s.gpa, self.total_w + self.computed.len);
         const merged = s.vals.items;
         for (0..self.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
         const ext = row.word(1);
@@ -1581,6 +1620,7 @@ const JoinLineSource = struct {
             index.read(r, merged[at..][0..rw]);
             at += rw;
         }
+        for (self.computed, merged[at..]) |spec, *v| v.* = scalar.eval(spec, merged[0..self.total_w], s.unescape.allocator());
         try s.out.resize(s.gpa, self.output_indices.len);
         for (self.output_indices, s.out.items) |midx, *v| v.* = merged[midx];
         try self.writer.appendRecord(buf, s.gpa, s.out.items);
@@ -1706,6 +1746,7 @@ const JoinWorkerCtx = struct {
     right_ws: []const usize,
     left_outer: []const bool,
     n_steps: usize,
+    computed: []const scalar.ScalarSpec,
     output_indices: []const usize,
     where_merged_idx: ?usize,
     where_expr: ?parser.Expression,
@@ -1763,6 +1804,9 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         .right_ws = w.right_ws,
         .left_outer = w.left_outer,
         .n_steps = w.n_steps,
+        .computed = w.computed,
+        .total_w = w.total_w,
+        .values = std.heap.ArenaAllocator.init(w.parent_allocator),
         .output_indices = w.output_indices,
         .output_row = try wa.alloc([]const u8, w.output_indices.len),
         .where_merged_idx = w.where_merged_idx,
@@ -1776,6 +1820,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         .max_rows = w.opts.max_join_rows,
         .produced = w.produced,
     };
+    defer ctx.values.deinit();
     var probe = try JoinProbe.init(w, wa);
     defer probe.deinit();
 
@@ -1820,10 +1865,10 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     var collect: JoinCollect = undefined;
     if (w.top_cap) |cap| {
         w.top = .{ .cap = cap, .keys = w.sort_keys.?, .view = try wa.alloc([]const u8, w.output_indices.len + w.hidden.len) };
-        collect = .{ .arena = wa, .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .top = &w.top.?, .late = w.late, .text_opts = w.opts, .base_w = w.base_w };
+        collect = .{ .arena = wa, .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .top = &w.top.?, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .total_w = w.total_w };
     } else {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
-        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .rest_midx = w.rest_midx, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
+        collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .rest_midx = w.rest_midx, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .total_w = w.total_w, .base_data = w.data };
         ctx.right_sel = try wa.alloc(?join_index.Row, w.n_steps);
         // One allocation for about the chunk's rows, sized from the lines in
         // its first MB, so the list is not copied as it grows.
@@ -1850,19 +1895,22 @@ const JoinProbe = struct {
     w: *const JoinWorkerCtx,
     splitter: simd.FieldSplitter,
     unescape: std.heap.ArenaAllocator,
-    /// `batch` merged rows, one after the other.
+    /// `batch` merged rows of `width` values, one after the other.
     merged: [][]const u8,
+    width: usize,
 
     const batch = 32;
 
     fn init(w: *const JoinWorkerCtx, a: Allocator) !JoinProbe {
-        const merged = try a.alloc([]const u8, batch * w.total_w);
+        const width = w.total_w + w.computed.len;
+        const merged = try a.alloc([]const u8, batch * width);
         @memset(merged, "");
         return .{
             .w = w,
             .splitter = simd.FieldSplitter.init(w.parent_allocator),
             .unescape = std.heap.ArenaAllocator.init(w.parent_allocator),
             .merged = merged,
+            .width = width,
         };
     }
 
@@ -1900,7 +1948,7 @@ const JoinProbe = struct {
                 if (line.len == 0 and !csv.blankLineIsRow(w.base_w)) continue;
                 const rec = try self.splitter.split(line, w.delimiter);
                 simd.unescapeSplitFields(self.unescape.allocator(), line, rec);
-                const merged = self.merged[n * w.total_w ..][0..w.base_w];
+                const merged = self.merged[n * self.width ..][0..w.base_w];
                 for (merged, 0..) |*v, ci| v.* = if (ci < rec.len) rec[ci] else "";
                 lines[n] = line;
                 hashes[n] = join_index.hashOf(merged[w.left_key_idxs[0]]);
@@ -1910,7 +1958,7 @@ const JoinProbe = struct {
             for (hashes[0..n]) |h| first.prefetchRow(h);
             for (hashes[0..n], lines[0..n], 0..) |h, line, i| {
                 ctx.base_line = line;
-                try expandMatches(self.merged[i * w.total_w ..][0..w.total_w], w.base_w, 0, h, ctx);
+                try expandMatches(self.merged[i * self.width ..][0..self.width], w.base_w, 0, h, ctx);
             }
         }
         return @min(pos, data.len);
@@ -2024,6 +2072,14 @@ fn isSelected(query: parser.Query, key: []const u8) bool {
     return false;
 }
 
+/// A name of a file's header as the query's names are looked up.
+fn normalizedName(a: Allocator, raw: []const u8) ![]u8 {
+    const name = std.mem.trim(u8, raw, " \t\r\n"); // (#101)
+    const lower = try a.alloc(u8, name.len);
+    parser.normalizeHeaderName(lower, name);
+    return lower;
+}
+
 /// The `col` of an expression that is only `table.col`.
 fn outputName(expr: []const u8) ?[]const u8 {
     const dot = std.mem.indexOfScalar(u8, expr, '.') orelse return null;
@@ -2055,6 +2111,9 @@ fn executeStagedJoin(
     try aliases.append(aa, query.joins[0].left_alias);
     for (query.joins) |j| try aliases.append(aa, j.right_alias);
 
+    // Each table's column names, as its file has them.
+    const table_names = try aa.alloc([]const []const u8, aliases.items.len);
+
     // Detect bare column names that collide across the joined tables' own
     // headers — a qualified reference to one of these can't be safely
     // dealiased without knowing which table's copy was actually meant.
@@ -2064,15 +2123,18 @@ fn executeStagedJoin(
         var file_paths = std.ArrayListUnmanaged([]const u8){};
         try file_paths.append(aa, query.file_path);
         for (query.joins) |j| try file_paths.append(aa, j.right_file);
-        for (file_paths.items) |fp| {
+        for (file_paths.items, table_names) |fp, *names| {
             const f = try std.fs.cwd().openFile(fp, .{});
             defer f.close();
             const stat = try f.stat();
             const data = try file_map.map(f, stat.size);
             defer file_map.unmap(data);
             const hinfo = try csv.resolveMmapHeader(aa, data, opts);
-            for (hinfo.names) |name| {
-                const lower = try std.ascii.allocLowerString(aa, name);
+            const own = try aa.alloc([]const u8, hinfo.names.len);
+            names.* = own;
+            for (hinfo.names, own) |raw, *name| {
+                name.* = try aa.dupe(u8, std.mem.trim(u8, raw, " \t\r\n"));
+                const lower = try normalizedName(aa, raw);
                 if (seen_names.contains(lower)) {
                     try dup_names.put(lower, {});
                 } else {
@@ -2083,12 +2145,40 @@ fn executeStagedJoin(
     }
 
     // Dealias SELECT columns and GROUP BY (raw expression text).
-    var new_columns = try aa.alloc([]u8, query.columns.len);
-    for (query.columns, 0..) |col, i| {
+    var selected = std.ArrayListUnmanaged([]u8){};
+    for (query.columns) |col| {
+        if (starTable(col)) |table| {
+            var found = false;
+            for (aliases.items, table_names) |alias, names| {
+                if (table.len > 0 and !std.ascii.eqlIgnoreCase(table, alias)) continue;
+                found = true;
+                for (names) |name| {
+                    const ref = try aa.dupe(u8, name); // as the parser writes a quoted name
+                    std.mem.replaceScalar(u8, ref, ' ', parser.ident_space);
+                    const dup = dup_names.contains(try normalizedName(aa, name));
+                    try selected.append(aa, if (dup) try std.fmt.allocPrint(aa, "{s}.{s} AS {s}", .{ alias, ref, ref }) else ref);
+                }
+            }
+            if (!found) return error.ColumnNotFound;
+            continue;
+        }
         const text = try dealiasText(aa, col, aliases.items, &dup_names);
-        // Still "table.col": a name that both tables have. The output has `col`.
-        new_columns[i] = if (outputName(text)) |name| try std.fmt.allocPrint(aa, "{s} AS {s}", .{ text, name }) else @constCast(text);
+        // Still "table.col": a name that both tables have. The output has
+        // `col`, as that table's file spells it.
+        const name = outputName(text) orelse {
+            try selected.append(aa, @constCast(text));
+            continue;
+        };
+        var spelled = name;
+        for (aliases.items, table_names) |alias, names| {
+            if (!std.ascii.eqlIgnoreCase(alias, text[0 .. text.len - name.len - 1])) continue;
+            for (names) |n| if (std.ascii.eqlIgnoreCase(n, name)) {
+                spelled = n;
+            };
+        }
+        try selected.append(aa, try std.fmt.allocPrint(aa, "{s} AS {s}", .{ text, spelled }));
     }
+    const new_columns = selected.items;
     var new_group_by = try aa.alloc([]u8, query.group_by.len);
     for (query.group_by, 0..) |col, i| {
         new_group_by[i] = @constCast(try dealiasText(aa, col, aliases.items, &dup_names));
@@ -2208,12 +2298,24 @@ const JoinStaging = struct {
     read: ?[]const u8,
 
     fn reads(self: JoinStaging, name: []const u8) bool {
-        const text = self.read orelse return true;
-        // A name written in quotes may differ from the header's text.
-        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return true;
-        return std.ascii.indexOfIgnoreCase(text, name) != null;
+        return namesColumn(self.read orelse return true, name);
     }
 };
+
+/// Whether the SQL `text` may name the column `name`: false is certain.
+fn namesColumn(text: []const u8, name: []const u8) bool {
+    // A name written in quotes may differ from the header's text.
+    for (name) |c| if (!isIdentChar(c)) return true;
+    var from: usize = 0;
+    while (std.ascii.indexOfIgnoreCasePos(text, from, name)) |at| : (from = at + 1) {
+        const end = at + name.len;
+        if ((at == 0 or !isIdentChar(text[at - 1])) and (end == text.len or !isIdentChar(text[end]))) return true;
+    }
+    return false;
+}
+
+/// The columns of a JOIN's merged row that a table has.
+const AliasRange = struct { name: []const u8, start: usize, width: usize };
 
 /// With `staging`, SELECT * output names a column that exists in more than one
 /// joined table "alias.col" instead of the bare name, so GROUP BY d.dept can
@@ -2244,16 +2346,15 @@ fn executeJoinImpl(
     defer base_reader.freeRecord(base_hdr_raw);
     const base_w = base_hdr_raw.len;
     base_reader.skip_blank = !csv.blankLineIsRow(base_w);
-    var base_headers = try aa.alloc([]const u8, base_w);
-    if (opts.no_input_header) {
-        // Headerless: synthesize c1..cN; base_hdr_raw is the first data row (Step 4).
-        for (base_headers, 0..) |*h, i| h.* = try std.fmt.allocPrint(aa, "c{d}", .{i + 1});
-    } else {
-        for (base_hdr_raw, 0..) |col, i| {
-            const lower = try aa.alloc(u8, col.len);
-            parser.normalizeHeaderName(lower, col);
-            base_headers[i] = lower;
-        }
+    // Every table's column names, base table first: as they are looked up, and
+    // as the files have them. Headerless: c1..cN for each table; base_hdr_raw is
+    // then the first data row (Step 4).
+    var acc_hdrs = std.ArrayList([]const u8){};
+    var file_names = std.ArrayList([]const u8){};
+    for (base_hdr_raw, 0..) |col, i| {
+        const name = if (opts.no_input_header) try std.fmt.allocPrint(aa, "c{d}", .{i + 1}) else std.mem.trim(u8, col, " \t\r\n");
+        try file_names.append(aa, name);
+        try acc_hdrs.append(aa, try normalizedName(aa, name));
     }
 
     // ── Step 2: Read the right tables' headers; resolve the join keys ────────
@@ -2264,7 +2365,6 @@ fn executeJoinImpl(
     // alias_ranges[0] = base table; alias_ranges[1..] = right tables in join order.
     // Each entry records which contiguous slice of acc_hdrs belongs to that alias,
     // enabling precise alias.col → index lookups without first-hit collisions.
-    const AliasRange = struct { name: []const u8, start: usize, width: usize };
     const right_srcs = try aa.alloc(join_index.Source, joins.len);
     @memset(right_srcs, .{ .data = &.{}, .start = 0, .delimiter = opts.delimiter, .key_col = 0, .kept = &.{} });
     defer for (right_srcs) |src| if (src.data.len > 0) file_map.unmap(src.data);
@@ -2275,9 +2375,6 @@ fn executeJoinImpl(
     var alias_ranges = try aa.alloc(AliasRange, joins.len + 1);
     alias_ranges[0] = .{ .name = joins[0].left_alias, .start = 0, .width = base_w };
     var acc_offset: usize = base_w;
-
-    var acc_hdrs = std.ArrayList([]const u8){};
-    for (base_headers) |h| try acc_hdrs.append(aa, h);
 
     for (joins, 0..) |join, ji| {
         // Resolve left join key using alias-range-precise lmap.
@@ -2321,17 +2418,14 @@ fn executeJoinImpl(
         alias_ranges[ji + 1] = .{ .name = join.right_alias, .start = acc_offset, .width = rw };
         acc_offset += rw;
 
-        var right_lh = try aa.alloc([]const u8, rw);
         var right_col_map = std.StringHashMap(usize).init(aa);
         for (rh_raw, 0..) |col, i| {
-            const name = if (opts.no_input_header)
-                try std.fmt.allocPrint(aa, "c{d}", .{i + 1})
-            else name_blk: {
-                const lower = try aa.alloc(u8, col.len);
-                parser.normalizeHeaderName(lower, col);
-                break :name_blk lower;
-            };
-            right_lh[i] = name;
+            // Copied: the splitter's fields point into the file, unmapped before
+            // the header is written.
+            const own = if (opts.no_input_header) try std.fmt.allocPrint(aa, "c{d}", .{i + 1}) else try aa.dupe(u8, std.mem.trim(u8, col, " \t\r\n"));
+            const name = try normalizedName(aa, own);
+            try file_names.append(aa, own);
+            try acc_hdrs.append(aa, name);
             try right_col_map.put(name, i);
             if (join.right_alias.len > 0) {
                 const qname = try std.fmt.allocPrint(aa, "{s}.{s}", .{ join.right_alias, name });
@@ -2339,9 +2433,6 @@ fn executeJoinImpl(
             }
         }
         right_srcs[ji].key_col = right_col_map.get(join.right_col) orelse return error.JoinColumnNotFound;
-
-        // Extend accumulated schema with this right table's headers.
-        for (right_lh) |h| try acc_hdrs.append(aa, h);
     }
 
     const final_headers = acc_hdrs.items;
@@ -2370,48 +2461,71 @@ fn executeJoinImpl(
         }
     }
 
+    // The names that more than one table has.
+    var ambiguous = std.StringArrayHashMapUnmanaged(void){};
+    for (final_headers) |h| if ((bare_count.get(h) orelse 0) > 1) try ambiguous.put(aa, h, {});
+
+    // Each output value's place in the merged row. The functions of the SELECT
+    // list follow the tables' columns there.
     var output_indices = std.ArrayList(usize){};
     var output_header_names = std.ArrayList([]const u8){};
+    var computed = std.ArrayListUnmanaged(scalar.ScalarSpec){};
+    var computed_text = std.ArrayListUnmanaged([]const u8){};
 
     if (query.all_columns) {
         for (0..total_w) |i| {
             const h = final_headers[i];
+            const shown = file_names.items[i];
             if (staging) |s| if (!s.reads(h)) continue;
             try output_indices.append(aa, i);
             if (staging != null and (bare_count.get(h) orelse 0) > 1) {
                 for (alias_ranges) |ar| {
                     if (ar.name.len > 0 and i >= ar.start and i < ar.start + ar.width) {
-                        try output_header_names.append(aa, try std.fmt.allocPrint(aa, "{s}.{s}", .{ ar.name, h }));
+                        try output_header_names.append(aa, try std.fmt.allocPrint(aa, "{s}.{s}", .{ ar.name, shown }));
                         break;
                     }
-                } else try output_header_names.append(aa, h);
-            } else try output_header_names.append(aa, h);
+                } else try output_header_names.append(aa, shown);
+            } else try output_header_names.append(aa, shown);
         }
         // COUNT(*) alone reads no column but needs the rows.
         if (output_indices.items.len == 0) {
             try output_indices.append(aa, left_key_idxs[0]);
-            try output_header_names.append(aa, final_headers[left_key_idxs[0]]);
+            try output_header_names.append(aa, file_names.items[left_key_idxs[0]]);
         }
     } else {
-        for (query.columns) |col_raw| {
-            const col = blk: {
-                const tmp = try std.ascii.allocLowerString(aa, col_raw);
-                break :blk tmp;
+        for (query.columns) |col| {
+            if (starTable(col)) |table| {
+                var found = false;
+                for (alias_ranges) |ar| {
+                    if (table.len > 0 and !std.ascii.eqlIgnoreCase(table, ar.name)) continue;
+                    found = true;
+                    for (ar.start..ar.start + ar.width) |i| {
+                        try output_indices.append(aa, i);
+                        try output_header_names.append(aa, file_names.items[i]);
+                    }
+                }
+                if (!found) return error.ColumnNotFound;
+                continue;
+            }
+            const item = splitAlias(col);
+            const name = try std.ascii.allocLowerString(aa, item.expr);
+            if (col_map.get(name)) |idx| {
+                if (ambiguous.contains(name)) return error.AmbiguousColumnReference;
+                try output_indices.append(aa, idx);
+                try output_header_names.append(aa, item.alias orelse file_names.items[idx]);
+                continue;
+            }
+            const function = try scalar.tryParseScalarAt(item.expr, col_map, aa, query.now_ts) orelse return scalar.columnLookupError(item.expr);
+            for (ambiguous.keys()) |n| if (namesColumn(item.expr, n)) {
+                // Named, in a string or as `t.name`, or read by that name?
+                var others = try col_map.clone();
+                _ = others.remove(n);
+                _ = scalar.tryParseScalarAt(item.expr, others, aa, query.now_ts) catch return error.AmbiguousColumnReference;
             };
-            if (std.mem.indexOfScalar(u8, col, '.') == null) {
-                if ((bare_count.get(col) orelse 0) > 1) return error.AmbiguousColumnReference;
-            }
-            if (col_map.get(col)) |idx| {
-                try output_indices.append(aa, idx);
-                try output_header_names.append(aa, final_headers[idx]);
-            } else {
-                // Qualified reference (alias.col) that missed col_map means the alias is
-                // unknown — never silently fall back to bare name.
-                if (std.mem.indexOf(u8, col, ".") != null) return error.ColumnNotFound;
-                const idx = col_map.get(col) orelse return error.ColumnNotFound;
-                try output_indices.append(aa, idx);
-                try output_header_names.append(aa, final_headers[idx]);
-            }
+            try output_indices.append(aa, total_w + computed.items.len);
+            try output_header_names.append(aa, item.alias orelse item.expr);
+            try computed.append(aa, function);
+            try computed_text.append(aa, item.expr);
         }
     }
 
@@ -2442,7 +2556,12 @@ fn executeJoinImpl(
         };
         query.where_expr = try parser.bindColumns(aa, we, JoinColumns{ .aa = aa, .map = col_map, .ranges = alias_ranges, .query = &query, .opts = opts });
     };
-    if (query.where_expr) |we| try parser.validateWhereExprColumnsMap(we, col_map);
+    if (query.where_expr) |we| {
+        try parser.validateWhereExprColumnsMap(we, col_map);
+        var names = std.StringArrayHashMapUnmanaged(void){};
+        try parser.whereExprColumns(aa, we, col_map, &names);
+        for (names.keys()) |n| if (ambiguous.contains(n)) return error.AmbiguousColumnReference;
+    }
 
     var where_merged_idx: ?usize = null;
     if (query.where_expr) |expr| {
@@ -2489,7 +2608,7 @@ fn executeJoinImpl(
     var key_midx = std.ArrayListUnmanaged(usize){};
     var hidden = std.ArrayListUnmanaged(usize){};
     var join_late = std.ArrayListUnmanaged(JoinLateKey){};
-    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{}, .text_opts = opts, .base_w = base_w };
+    var collect = JoinCollect{ .arena = aa, .gpa = allocator, .hidden = &.{}, .text_opts = opts, .base_w = base_w, .total_w = total_w };
     defer collect.rows.deinit(allocator);
     var top: ?JoinTopRows = null;
     defer if (top) |*t| t.deinit(allocator);
@@ -2531,11 +2650,14 @@ fn executeJoinImpl(
                 try join_keys.append(aa, .{ .col_idx = col_idx, .order = k.order, .nulls_first = k.nulls_first });
                 try key_midx.append(aa, midx);
             }
-            // Each table is typed once, for its key columns only.
+            // Each table is typed once, for its key columns and those a key's
+            // function names.
             for (alias_ranges, 0..) |ar, ri| {
                 var cols = std.ArrayListUnmanaged(usize){};
                 for (key_midx.items) |midx| {
                     if (midx >= ar.start and midx < ar.start + ar.width) try cols.append(aa, midx - ar.start);
+                    if (midx < total_w) continue;
+                    for (final_headers[ar.start..][0..ar.width], 0..) |h, ci| if (namesColumn(computed_text.items[midx - total_w], h)) try cols.append(aa, ci);
                 }
                 if (cols.items.len == 0) continue;
                 const path = if (ri == 0) query.file_path else joins[ri - 1].right_file;
@@ -2543,12 +2665,20 @@ fn executeJoinImpl(
                 defer f.close();
                 samples[ri] = try text_columns.sampleFileColumns(aa, f, opts, @intCast(ri), cols.items);
             }
+            const is_text = try aa.alloc(bool, total_w);
+            @memset(is_text, false);
+            for (alias_ranges, samples) |ar, sample| if (sample) |s| {
+                for (is_text[ar.start..][0..ar.width], 0..) |*t, ci| t.* = text_columns.columnIsText(s, ci);
+            };
             for (join_keys.items, key_midx.items) |*jk, midx| {
+                if (midx >= total_w) {
+                    jk.text = computed.items[midx - total_w].resultIsText(is_text);
+                    continue;
+                }
                 jk.text = for (alias_ranges, 0..) |ar, ri| {
                     if (midx < ar.start or midx >= ar.start + ar.width) continue;
-                    const is_text = text_columns.columnIsText(samples[ri].?, midx - ar.start);
-                    if (!is_text) try join_late.append(aa, .{ .midx = midx, .scope = @intCast(ri), .col = midx - ar.start });
-                    break is_text;
+                    if (!is_text[midx]) try join_late.append(aa, .{ .midx = midx, .scope = @intCast(ri), .col = midx - ar.start });
+                    break is_text[midx];
                 } else false;
             }
         }
@@ -2571,9 +2701,16 @@ fn executeJoinImpl(
     // Read the right tables, keeping the columns that something above reads.
     const read_cols = try aa.alloc(bool, total_w);
     @memset(read_cols, false);
-    for (output_indices.items) |m| read_cols[m] = true;
+    for (output_indices.items) |m| if (m < total_w) {
+        read_cols[m] = true;
+    };
+    for (computed_text.items) |text| for (final_headers, read_cols) |h, *read| if (namesColumn(text, h)) {
+        read.* = true;
+    };
     for (left_key_idxs) |m| read_cols[m] = true;
-    for (key_midx.items) |m| read_cols[m] = true;
+    for (key_midx.items) |m| if (m < total_w) {
+        read_cols[m] = true;
+    };
     for (hidden.items) |m| read_cols[m] = true;
     for (where_cols.items) |c| read_cols[c.midx] = true;
     if (where_merged_idx) |m| read_cols[m] = true;
@@ -2634,6 +2771,8 @@ fn executeJoinImpl(
             if (slot.* == .rest) {
                 try rest_midx.append(aa, midx);
                 if (midx < base_w) try rest_base.append(aa, midx);
+                // About as long as what it is made from.
+                if (midx >= total_w) for (final_headers[0..base_w], 0..) |h, ci| if (namesColumn(computed_text.items[midx - total_w], h)) try rest_base.append(aa, ci);
             }
         }
         const keep_values = parallel_sort and rest_midx.items.len <= max_kept_rest and
@@ -2658,6 +2797,7 @@ fn executeJoinImpl(
                     .right_ws = right_ws,
                     .left_outer = left_outer,
                     .n_steps = joins.len,
+                    .computed = computed.items,
                     .output_indices = output_indices.items,
                     .where_merged_idx = where_merged_idx,
                     .where_expr = query.where_expr,
@@ -2730,7 +2870,7 @@ fn executeJoinImpl(
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
-                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right = right, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter, .writer = &writer };
+                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right = right, .right_ws = right_ws, .computed = computed.items, .output_indices = output_indices.items, .delimiter = opts.delimiter, .writer = &writer };
                 const kept_src = row_sort.KeptSource{ .slots = slots, .keys = join_keys.items, .writer = &writer };
                 const src = if (keep_values) kept_src.source() else line_src.source();
                 try writeMergedJoinRuns(allocator, runs, join_keys.items, src, .init(query.offset, query.limit), nthreads, &writer);
@@ -2743,7 +2883,7 @@ fn executeJoinImpl(
         }
     }
 
-    var merged_row = try aa.alloc([]const u8, total_w);
+    var merged_row = try aa.alloc([]const u8, total_w + computed.items.len);
     @memset(merged_row, "");
     const output_row = try aa.alloc([]const u8, output_indices.items.len);
 
@@ -2753,6 +2893,9 @@ fn executeJoinImpl(
         .right_ws = right_ws,
         .left_outer = left_outer,
         .n_steps = joins.len,
+        .computed = computed.items,
+        .total_w = total_w,
+        .values = std.heap.ArenaAllocator.init(allocator),
         .output_indices = output_indices.items,
         .output_row = output_row,
         .where_merged_idx = where_merged_idx,
@@ -2767,6 +2910,7 @@ fn executeJoinImpl(
         .max_rows = opts.max_join_rows,
         .produced = &join_rows_produced,
     };
+    defer ctx.values.deinit();
 
     if (buffered) {
         ctx.collect = &collect;
@@ -3007,9 +3151,9 @@ const CaseWhenSpec = struct {
 /// the matching aggregate exists, in which case the array is allocated per group
 /// as before.
 const OptionalSlots = struct {
-    values: ?[]?std.ArrayList(f64) = null,
+    values: ?[]Chain(f64) = null,
     modes: ?[]?std.StringHashMap(u64) = null,
-    concat: ?[]?std.ArrayList([]const u8) = null,
+    concat: ?[]Chain(u8) = null,
     text_mins: ?[]?std.ArrayListUnmanaged(u8) = null,
     text_maxs: ?[]?std.ArrayListUnmanaged(u8) = null,
     means: ?[]f64 = null,
@@ -3036,8 +3180,8 @@ const OptionalSlots = struct {
         };
         var opt = OptionalSlots{};
         if (!needs_values) {
-            const v = try ka.alloc(?std.ArrayList(f64), n_aggs);
-            for (v) |*x| x.* = null;
+            const v = try ka.alloc(Chain(f64), n_aggs);
+            @memset(v, .{});
             opt.values = v;
         }
         if (!needs_modes) {
@@ -3046,8 +3190,8 @@ const OptionalSlots = struct {
             opt.modes = m;
         }
         if (!needs_concat) {
-            const c = try ka.alloc(?std.ArrayList([]const u8), n_aggs);
-            for (c) |*x| x.* = null;
+            const c = try ka.alloc(Chain(u8), n_aggs);
+            @memset(c, .{});
             opt.concat = c;
         }
         if (!needs_text_mins) opt.text_mins = try nullTexts(ka, n_aggs);
@@ -3076,9 +3220,9 @@ const CompactAccum = struct {
     sum_counts: []i64, // non-null input count per agg (for AVG), arena-alloc
     mins: []f64, // min[i], arena-alloc, init to +inf
     maxs: []f64, // max[i], arena-alloc, init to -inf
-    value_lists: []?std.ArrayList(f64), // per-slot numeric values for MEDIAN and QUANTILE (buffers all values)
+    value_lists: []Chain(f64), // per-slot numeric values for MEDIAN and QUANTILE (buffers all values)
     mode_counts: []?std.StringHashMap(u64), // per-slot value -> occurrences for MODE (O(distinct) per group)
-    concat_lists: []?std.ArrayList([]const u8), // per-slot string values for GROUP_CONCAT
+    concat_lists: []Chain(u8), // per-slot result so far of GROUP_CONCAT
     text_mins: []?std.ArrayListUnmanaged(u8), // smallest string so far for MIN over a text column
     text_maxs: []?std.ArrayListUnmanaged(u8), // largest string so far for MAX over a text column
 
@@ -3092,8 +3236,8 @@ const CompactAccum = struct {
         // query unless some aggregate actually uses them, so every group can
         // share one all-null array instead of allocating three of its own.
         const value_lists = opt.values orelse blk: {
-            const v = try ka.alloc(?std.ArrayList(f64), n_aggs);
-            for (v) |*vl| vl.* = null;
+            const v = try ka.alloc(Chain(f64), n_aggs);
+            @memset(v, .{});
             break :blk v;
         };
         const mode_counts = opt.modes orelse blk: {
@@ -3112,8 +3256,8 @@ const CompactAccum = struct {
             break :blk c;
         };
         const concat_lists = opt.concat orelse blk: {
-            const c = try ka.alloc(?std.ArrayList([]const u8), n_aggs);
-            for (c) |*cl| cl.* = null;
+            const c = try ka.alloc(Chain(u8), n_aggs);
+            @memset(c, .{});
             break :blk c;
         };
         const text_mins = opt.text_mins orelse try nullTexts(ka, n_aggs);
@@ -3784,9 +3928,7 @@ fn quickselectF64(a: []f64, k: usize) f64 {
     return a[k];
 }
 
-fn fmtMedian(allocator: Allocator, vl: ?std.ArrayList(f64), round_digits: ?u8) ![]u8 {
-    const list = vl orelse return allocator.dupe(u8, "");
-    const items = list.items;
+fn fmtMedian(allocator: Allocator, items: []f64, round_digits: ?u8) ![]u8 {
     if (items.len == 0) return allocator.dupe(u8, "");
     const n = items.len;
     const med = if (n % 2 == 1)
@@ -3805,9 +3947,7 @@ fn fmtMedian(allocator: Allocator, vl: ?std.ArrayList(f64), round_digits: ?u8) !
 /// Format the QUANTILE(p) of a per-group value list, interpolating linearly
 /// between the two neighbouring order statistics (DuckDB `quantile_cont`).
 /// Empty/absent list gives "". Reorders the list in place.
-fn fmtQuantile(allocator: Allocator, vl: ?std.ArrayList(f64), p: f64, round_digits: ?u8) ![]u8 {
-    const list = vl orelse return allocator.dupe(u8, "");
-    const items = list.items;
+fn fmtQuantile(allocator: Allocator, items: []f64, p: f64, round_digits: ?u8) ![]u8 {
     if (items.len == 0) return allocator.dupe(u8, "");
     const pos = p * @as(f64, @floatFromInt(items.len - 1));
     const lo_idx: usize = @intFromFloat(@floor(pos));
@@ -3887,11 +4027,19 @@ fn mergeModeCounts(ka: Allocator, dst: *?std.StringHashMap(u64), src: std.String
     }
 }
 
-/// Join a per-group string list with `sep` for GROUP_CONCAT. Empty/absent → "".
-fn fmtGroupConcat(allocator: Allocator, cl: ?std.ArrayList([]const u8), sep: []const u8) ![]u8 {
-    const list = cl orelse return allocator.dupe(u8, "");
-    if (list.items.len == 0) return allocator.dupe(u8, "");
-    return std.mem.join(allocator, sep, list.items);
+/// Add a value to what GROUP_CONCAT has so far. An empty one is NULL and left
+/// out, so an empty result has no values yet.
+inline fn concatAdd(a: Allocator, so_far: *Chain(u8), value: []const u8, sep: []const u8) !void {
+    if (value.len == 0) return;
+    if (so_far.len > 0) try so_far.appendSlice(a, sep);
+    try so_far.appendSlice(a, value);
+}
+
+/// The same for the values of another part of the file.
+fn concatMerge(a: Allocator, so_far: *Chain(u8), more: *const Chain(u8), sep: []const u8) !void {
+    if (more.len == 0) return;
+    if (so_far.len > 0) try so_far.appendSlice(a, sep);
+    try so_far.appendChain(a, more);
 }
 
 /// True for the aggregates that need Welford state rather than a plain sum.
@@ -4140,44 +4288,15 @@ fn hasRegularColumns(query: parser.Query) bool {
 fn formatF64(alloc: Allocator, val: f64) ![]u8 {
     const as_int: i64 = @intFromFloat(val);
     if (@as(f64, @floatFromInt(as_int)) == val) return formatInt(alloc, as_int);
-    if (decimalOf(val)) |d| {
-        // `units` has d.places digits after the point; print one more digit
-        // than that so there is always one before it.
-        var buf: [24]u8 = undefined;
-        const digits = std.fmt.bufPrint(&buf, "{d}", .{@abs(d.units)}) catch unreachable;
-        const zeros = (d.places + 1) -| digits.len;
-        const neg = @intFromBool(val < 0);
-        const out = try alloc.alloc(u8, neg + zeros + digits.len + 1);
-        if (neg == 1) out[0] = '-';
-        const all = out[neg..];
-        @memset(all[0..zeros], '0');
-        const whole = zeros + digits.len - d.places;
-        // Digits before the point, then the point, then the rest.
-        for (digits, zeros..) |c, k| all[if (k < whole) k else k + 1] = c;
-        if (zeros > whole) std.mem.copyBackwards(u8, all[whole + 1 .. zeros + 1], all[whole..zeros]);
-        all[whole] = '.';
-        return out;
-    }
+    var buf: [32]u8 = undefined;
+    const digits = scalar.fmtFraction(&buf, val);
+    if (digits.len > 0) return alloc.dupe(u8, digits);
     return std.fmt.allocPrint(alloc, "{d}", .{val});
 }
 
 fn formatInt(alloc: Allocator, v: i64) ![]u8 {
     var buf: [24]u8 = undefined;
     return alloc.dupe(u8, buf[0..std.fmt.printInt(&buf, v, 10, .lower, .{})]);
-}
-
-/// `val` as a whole number of 10^-places, for the few decimals money and the
-/// like have; null if it takes more. The digits are the shortest that read
-/// back as `val`, those `{d}` prints: a decimal of up to 15 digits is the only
-/// one of that length that reads as its double. Several times as fast.
-fn decimalOf(val: f64) ?struct { units: i64, places: usize } {
-    if (!(@abs(val) < 1e13)) return null;
-    for ([_]f64{ 1e1, 1e2, 1e3, 1e4 }, 1..) |scale, places| {
-        const units = @round(val * scale);
-        if (@abs(units) >= 1e15) return null;
-        if (units / scale == val) return .{ .units = @intFromFloat(units), .places = places };
-    }
-    return null;
 }
 
 test "formatF64 prints the shortest digits that read back" {
@@ -4533,6 +4652,21 @@ fn executeScalarAgg(
                 return e;
             };
 
+            // The lists' final sizes, so that each is copied once.
+            for (0..n_aggs) |i| {
+                var values: usize = 0;
+                var text: usize = 0;
+                for (thread_ctxs) |*ctx| {
+                    values += ctx.partial_accum.value_lists[i].len;
+                    text += ctx.partial_accum.concat_lists[i].len + agg_specs.items[i].sep.len;
+                }
+                switch (agg_specs.items[i].func_type) {
+                    .median, .quantile => try accum.value_lists[i].reserve(ka.allocator(), values),
+                    .group_concat => try accum.concat_lists[i].reserve(ka.allocator(), text),
+                    else => {},
+                }
+            }
+
             // Merge partial accumulators into the single `accum`
             for (thread_ctxs) |*ctx| {
                 defer ctx.arena.deinit();
@@ -4546,16 +4680,9 @@ fn executeScalarAgg(
                     numMax(&accum.maxs[i], partial.maxs[i]);
                     try textMerge(ka.allocator(), &accum, partial, i);
                     // Concatenate MEDIAN value lists
-                    if (partial.value_lists[i]) |pl| {
-                        if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
-                        try accum.value_lists[i].?.appendSlice(ka.allocator(), pl.items);
-                    }
+                    if (partial.value_lists[i].len > 0) try accum.value_lists[i].appendChain(ka.allocator(), &partial.value_lists[i]);
                     if (partial.mode_counts[i]) |pm| try mergeModeCounts(ka.allocator(), &accum.mode_counts[i], pm);
-                    // GROUP_CONCAT string lists — re-dupe (partial arena is freed after merge)
-                    if (partial.concat_lists[i]) |pl| {
-                        if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
-                        for (pl.items) |s| try accum.concat_lists[i].?.append(ka.allocator(), try ka.allocator().dupe(u8, s));
-                    }
+                    try concatMerge(ka.allocator(), &accum.concat_lists[i], &partial.concat_lists[i], agg_specs.items[i].sep);
                 }
             }
             break :retry;
@@ -4563,89 +4690,71 @@ fn executeScalarAgg(
     }
 
     // -- Emit one result row --
-    var agg_allocs = std.ArrayListUnmanaged([]u8){};
-    defer {
-        for (agg_allocs.items) |s| allocator.free(s);
-        agg_allocs.deinit(allocator);
-    }
-    var agg_results = try allocator.alloc([]const u8, n_aggs);
-    defer allocator.free(agg_results);
-
+    const a = ka.allocator();
+    const agg_results = try a.alloc([]const u8, n_aggs);
     for (agg_specs.items, 0..) |spec, i| {
-        const s: []u8 = switch (spec.func_type) {
-            .min_text => try allocator.dupe(u8, if (accum.text_mins[i]) |t| t.items else ""),
-            .max_text => try allocator.dupe(u8, if (accum.text_maxs[i]) |t| t.items else ""),
+        agg_results[i] = switch (spec.func_type) {
+            .min_text => if (accum.text_mins[i]) |t| t.items else "",
+            .max_text => if (accum.text_maxs[i]) |t| t.items else "",
             .count => if (spec.col_idx != null or spec.case_when != null)
                 // COUNT(col): only non-empty values were counted into sum_counts[i]
-                try std.fmt.allocPrint(allocator, "{d}", .{accum.sum_counts[i]})
+                try std.fmt.allocPrint(a, "{d}", .{accum.sum_counts[i]})
             else
                 // COUNT(*): all rows
-                try std.fmt.allocPrint(allocator, "{d}", .{accum.count}),
+                try std.fmt.allocPrint(a, "{d}", .{accum.count}),
             // The values each worker was the first to see.
-            .count_distinct => try formatInt(allocator, accum.sum_counts[i]),
+            .count_distinct => try formatInt(a, accum.sum_counts[i]),
             .sum => blk: {
                 // SQL semantics: SUM over zero matching rows is NULL, not 0 (issue #104).
                 // COUNT is the only aggregate where "no rows" and "0" coincide.
                 break :blk if (accum.sum_counts[i] > 0)
-                    try fmtAggrF64(allocator, sumTotal(accum.sums, accum.sum_comps, i), spec.round_digits)
+                    try fmtAggrF64(a, sumTotal(accum.sums, accum.sum_comps, i), spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
             .avg => blk: {
                 const cnt = accum.sum_counts[i];
                 break :blk if (cnt > 0)
-                    try fmtAggrF64(allocator, sumTotal(accum.sums, accum.sum_comps, i) / @as(f64, @floatFromInt(cnt)), spec.round_digits)
+                    try fmtAggrF64(a, sumTotal(accum.sums, accum.sum_comps, i) / @as(f64, @floatFromInt(cnt)), spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
             .min => blk: {
                 const v = accum.mins[i];
                 break :blk if (v < std.math.inf(f64) or std.math.isNan(v))
-                    try fmtAggrF64(allocator, v, spec.round_digits)
+                    try fmtAggrF64(a, v, spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
             .max => blk: {
                 const v = accum.maxs[i];
                 break :blk if (v > -std.math.inf(f64) or std.math.isNan(v))
-                    try fmtAggrF64(allocator, v, spec.round_digits)
+                    try fmtAggrF64(a, v, spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
-            .variance => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], false, false, spec.round_digits),
-            .stddev => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], true, false, spec.round_digits),
-            .variance_samp => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], false, true, spec.round_digits),
-            .stddev_samp => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], true, true, spec.round_digits),
-            .median => try fmtMedian(allocator, accum.value_lists[i], spec.round_digits),
-            .quantile => try fmtQuantile(allocator, accum.value_lists[i], spec.quantile, spec.round_digits),
-            .mode => try fmtMode(allocator, accum.mode_counts[i]),
+            .variance => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], false, false, spec.round_digits),
+            .stddev => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], true, false, spec.round_digits),
+            .variance_samp => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], false, true, spec.round_digits),
+            .stddev_samp => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], true, true, spec.round_digits),
+            .median => try fmtMedian(a, try accum.value_lists[i].together(a), spec.round_digits),
+            .quantile => try fmtQuantile(a, try accum.value_lists[i].together(a), spec.quantile, spec.round_digits),
+            .mode => try fmtMode(a, accum.mode_counts[i]),
 
-            .group_concat => try fmtGroupConcat(allocator, accum.concat_lists[i], spec.sep),
+            .group_concat => try accum.concat_lists[i].together(a),
         };
-        try agg_allocs.append(allocator, s);
-        agg_results[i] = s;
     }
 
-    var output_row = try allocator.alloc([]const u8, col_kinds.items.len);
-    defer allocator.free(output_row);
+    const output_row = try a.alloc([]const u8, col_kinds.items.len);
     for (col_kinds.items, 0..) |kind, i| {
         output_row[i] = switch (kind) {
             .regular => "",
             .group_key => "",
             .group_key_scalar => "",
             .aggregate => |agg_idx| agg_results[agg_idx],
-            .agg_arith => |aa| blk: {
-                const out = try formatAggArith(allocator, aa.expr.eval(agg_results), aa.digits);
-                try agg_allocs.append(allocator, out);
-                break :blk out;
-            },
-            .agg_case => |ac| blk: {
-                // CASE WHEN with an aggregate in its condition (#113). Only
-                // one output row ever exists here, so a dedicated arena for
-                // this one allocation would be overkill — plain allocator.
-                const rec: [1][]const u8 = .{agg_results[ac.agg_idx]};
-                break :blk scalar.eval(ac.spec, &rec, allocator);
-            },
+            .agg_arith => |aa| try formatAggArith(a, aa.expr.eval(agg_results), aa.digits),
+            // CASE WHEN with an aggregate in its condition (#113).
+            .agg_case => |ac| scalar.eval(ac.spec, &.{agg_results[ac.agg_idx]}, a),
         };
     }
     if (query.limit != 0 and query.offset == 0) {
@@ -4936,9 +5045,9 @@ const GroupState = struct {
             }
         };
     }
-    const Values = Ref(std.ArrayList(f64)); // MEDIAN, QUANTILE
+    const Values = Ref(Chain(f64)); // MEDIAN, QUANTILE
     const Tally = Ref(std.StringHashMap(u64)); // MODE
-    const Strings = Ref(std.ArrayList([]const u8)); // GROUP_CONCAT
+    const Joined = Ref(Chain(u8)); // GROUP_CONCAT: the result so far
     const Text = Ref(?std.ArrayListUnmanaged(u8)); // MIN and MAX of a text column
 };
 
@@ -4997,8 +5106,7 @@ inline fn scalarAdd(
                 accum.sum_counts[i] += try distinct[i].?.addValue(field);
             },
             .median, .quantile => if (spec.col_idx != null) if (parseNumericFast(field)) |val| {
-                if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
-                try accum.value_lists[i].?.append(a, val);
+                try accum.value_lists[i].append(a, val);
             } else |_| {},
             .mode => if (field.len > 0) {
                 if (accum.mode_counts[i] == null) accum.mode_counts[i] = std.StringHashMap(u64).init(a);
@@ -5009,10 +5117,7 @@ inline fn scalarAdd(
                 }
                 gop.value_ptr.* += 1;
             },
-            .group_concat => if (field.len > 0) {
-                if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
-                try accum.concat_lists[i].?.append(a, try a.dupe(u8, field));
-            },
+            .group_concat => try concatAdd(a, &accum.concat_lists[i], field, spec.sep),
             .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => if (aggNumber(spec, record)) |val| {
                 accum.sum_counts[i] += 1;
                 if (needsVariance(spec.func_type))
@@ -5089,7 +5194,7 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []
             .max_text => try textKeep(a, try L.at(GroupState.Text, row, i).get(a, null), field, .gt),
             .count_distinct => L.at(GroupState.Count, row, i).n += try ctx.distinct[i].?.addInGroup(L.table, row, field),
             .median, .quantile => if (aggNumber(spec, record)) |v| {
-                try (try L.at(GroupState.Values, row, i).get(a, .empty)).append(a, v);
+                try (try L.at(GroupState.Values, row, i).get(a, .{})).append(a, v);
             },
             .mode => if (field.len > 0) {
                 const tally = try L.at(GroupState.Tally, row, i).get(a, .init(a));
@@ -5101,7 +5206,7 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []
                 gop.value_ptr.* += 1;
             },
             .group_concat => if (field.len > 0) {
-                try (try L.at(GroupState.Strings, row, i).get(a, .empty)).append(a, try a.dupe(u8, field));
+                try concatAdd(a, try L.at(GroupState.Joined, row, i).get(a, .{}), field, spec.sep);
             },
         }
     }
@@ -5149,17 +5254,15 @@ const GroupFold = struct {
                 if (spec.func_type == .min_text) try textKeep(a, slot, s.items, .lt) else try textKeep(a, slot, s.items, .gt);
             },
             .median, .quantile => if (L.at(GroupState.Values, src, i).p) |s| {
-                try (try L.at(GroupState.Values, dst, i).get(a, .empty)).appendSlice(a, s.items);
+                try (try L.at(GroupState.Values, dst, i).get(a, .{})).appendChain(a, s);
             },
             .mode => if (L.at(GroupState.Tally, src, i).p) |s| {
                 var tally: ?std.StringHashMap(u64) = (try L.at(GroupState.Tally, dst, i).get(a, .init(a))).*;
                 try mergeModeCounts(a, &tally, s.*);
                 L.at(GroupState.Tally, dst, i).p.?.* = tally.?;
             },
-            .group_concat => if (L.at(GroupState.Strings, src, i).p) |s| {
-                const list = try L.at(GroupState.Strings, dst, i).get(a, .empty);
-                try list.ensureUnusedCapacity(a, s.items.len);
-                for (s.items) |v| list.appendAssumeCapacity(try a.dupe(u8, v));
+            .group_concat => if (L.at(GroupState.Joined, src, i).p) |s| {
+                try concatMerge(a, try L.at(GroupState.Joined, dst, i).get(a, .{}), s, spec.sep);
             },
         };
     }
@@ -5828,6 +5931,8 @@ const GroupRowMaker = struct {
     out: *const GroupOutput align(std.atomic.cache_line),
     scratch: std.heap.ArenaAllocator,
     made: usize = 0,
+    /// Whether an aggregate puts a group's values together in `scratch`.
+    lists: bool = false,
     arena: std.heap.ArenaAllocator,
     aggs: [][]const u8,
     row: [][]const u8,
@@ -5853,6 +5958,10 @@ const GroupRowMaker = struct {
         errdefer self.deinit();
         const a = self.arena.allocator();
         self.having = .init(a);
+        self.lists = for (out.agg_specs) |s| switch (s.func_type) {
+            .median, .quantile, .group_concat => break true,
+            else => {},
+        } else false;
         self.aggs = try a.alloc([]const u8, out.agg_specs.len);
         self.row = try a.alloc([]const u8, out.kinds.len);
         if (out.query.having_expr == null) return self;
@@ -5954,7 +6063,8 @@ const GroupRowMaker = struct {
     /// than most rows take.
     inline fn nextRow(self: *GroupRowMaker) void {
         self.made +%= 1;
-        if (self.made % 64 == 0) _ = self.scratch.reset(.retain_capacity);
+        const kept = 1024 * 1024;
+        if (self.made % 64 == 0 or (self.lists and self.scratch.queryCapacity() > kept)) _ = self.scratch.reset(.{ .retain_with_limit = kept });
     }
 
     /// The output row of a group, valid until the next call; null when HAVING
@@ -6021,10 +6131,10 @@ fn aggText(a: Allocator, L: *const GroupLayout, spec: *const AggSpec, row: group
         },
         .min_text, .max_text => if (L.at(GroupState.Text, row, i).value() orelse null) |t| t.items else "",
 
-        .median => fmtMedian(a, L.at(GroupState.Values, row, i).value(), digits),
-        .quantile => fmtQuantile(a, L.at(GroupState.Values, row, i).value(), spec.quantile, digits),
+        .median => fmtMedian(a, if (L.at(GroupState.Values, row, i).p) |l| try l.together(a) else &.{}, digits),
+        .quantile => fmtQuantile(a, if (L.at(GroupState.Values, row, i).p) |l| try l.together(a) else &.{}, spec.quantile, digits),
         .mode => fmtMode(a, L.at(GroupState.Tally, row, i).value()),
-        .group_concat => fmtGroupConcat(a, L.at(GroupState.Strings, row, i).value(), spec.sep),
+        .group_concat => if (L.at(GroupState.Joined, row, i).p) |l| try l.together(a) else "",
     };
 }
 
@@ -9480,6 +9590,45 @@ test "COALESCE: returns fallback for empty field" {
 
     try std.testing.expect(std.mem.containsAtLeast(u8, data, 1, "unknown"));
     try std.testing.expect(std.mem.containsAtLeast(u8, data, 1, "Bob"));
+}
+
+test "a query over several lines, with tabs, comments or no space around a bracket, is the same query" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "k,v,w\na,1,5\nb,2.55,6\na,4,7\nc,0,8\n";
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        .{ .sql = "SELECT k, v FROM '{s}' WHERE v > 1 AND w < 8 ORDER  BY v\tDESC", .want = "k,v\na,4\nb,2.55\n" },
+        .{ .sql = "SELECT k, v\nFROM '{s}'\nWHERE v > 1\n  AND (k = 'a'\n   OR k = 'b')", .want = "k,v\nb,2.55\na,4\n" },
+        .{ .sql = "-- by key, FROM 'x\nSELECT k, -- the key\n  COUNT(*)\tAS n, /* total */ SUM(v)\nAS s\nFROM '{s}'\nGROUP\nBY k\nHAVING COUNT(*)\n> 1", .want = "k,n,s\na,2,5\n" },
+        .{ .sql = "SELECT k FROM'{s}'WHERE(k='a'OR k='b')AND NOT(v<2)ORDER BY v DESC", .want = "k\na\nb\n" },
+        .{ .sql = "SELECT k FROM '{s}' WHERE k\nNOT\nIN('a','b')", .want = "k\nc\n" },
+        .{ .sql = "SELECT CASE\nWHEN v > 1\nTHEN'x  y'\nELSE'n'\nEND\nAS c FROM '{s}' WHERE k = 'a'", .want = "c\nn\nx  y\n" },
+        // Parentheses around one value or name.
+        .{ .sql = "SELECT v FROM '{s}' WHERE v BETWEEN (1) AND (3)", .want = "v\n1\n2.55\n" },
+        .{ .sql = "SELECT v FROM '{s}' WHERE (v) NOT BETWEEN (1) AND (3) AND (w) = (8)", .want = "v\n0\n" },
+        // ORDER BY: a key with a comma in it, and one that is selected.
+        .{ .sql = "SELECT k, ROUND(AVG(v), 1) AS r FROM '{s}' GROUP BY k ORDER BY round( AVG(v),1 ) DESC", .want = "k,r\nb,2.6\na,2.5\nc,0.0\n" },
+        .{ .sql = "SELECT k, v*2 AS d FROM '{s}' ORDER BY v * 2 DESC LIMIT 2", .want = "k,d\na,8\nb,5.1\n" },
+        .{ .sql = "SELECT UPPER(k) AS u, v FROM '{s}' ORDER BY UPPER(k), v DESC", .want = "u,v\nA,4\nA,1\nB,2.55\nC,0\n" },
+    };
+    for (cases) |c| {
+        const out = try runQueryForTest(allocator, &tmp, data, c.sql);
+        defer allocator.free(out);
+        std.testing.expectEqualStrings(c.want, out) catch |e| {
+            std.debug.print("{s}\n", .{c.sql});
+            return e;
+        };
+    }
+}
+
+test "CAST AS INTEGER keeps every digit, and what is past 64 bits as it is" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try runQueryForTest(allocator, &tmp, "v\n9007199254740993\n-9223372036854775808\n99999999999999999999\n0042\n1.5e1\ninf\nnan\n", "SELECT CAST(v AS BIGINT) AS i FROM '{s}'");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("i\n9007199254740993\n-9223372036854775808\n99999999999999999999\n42\n15\ninf\nnan\n", out);
 }
 
 test "CAST AS INT: truncates float to integer" {
@@ -12995,6 +13144,147 @@ test "DISTINCT and GROUP BY over a JOIN: names both tables have, JSON, text lite
         const json = try runLargeQueryForTest(allocator, &tmp, json_sql, .{ .format = .jsonl });
         defer allocator.free(json);
         try std.testing.expectEqualStrings("{\"town\":\"Oslo, NO\",\"k\":\"x\",\"m\":1}\n{\"town\":\"Rome\",\"k\":\"x\",\"m\":1}\n{\"town\":\"Rome\",\"k\":\"y\",\"m\":2}\n", json);
+    }
+}
+
+test "a JOIN's SELECT list: aliases, functions, stars, and names both tables have" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const left = "Id, City,n\n1,Oslo,5\n2,Rome,7\n3,Oslo,x\n4,,1\n"; // " City": spaces around a name do not count
+    try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "City,Zone Name,n\nOslo,North,1\nRome,South,2\n" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    const cases = [_]struct { select: []const u8, rest: []const u8 = "", left: bool = false, want: anyerror![]const u8 }{
+        // Names as the files spell them.
+        .{ .select = "*", .want = "Id,City,n,City,Zone Name,n\n1,Oslo,5,Oslo,North,1\n2,Rome,7,Rome,South,2\n3,Oslo,x,Oslo,North,1\n" },
+        .{ .select = "a.id AS x, b.\"zone name\", b.n m", .want = "x,Zone Name,m\n1,North,1\n2,South,2\n3,North,1\n" },
+        .{ .select = "b.*, a.id", .want = "City,Zone Name,n,Id\nOslo,North,1,1\nRome,South,2,2\nOslo,North,1,3\n" },
+        .{ .select = "a.*, 1 + b.n AS m", .rest = "WHERE a.n > 0", .want = "Id,City,n,m\n1,Oslo,5,2\n2,Rome,7,3\n" },
+        .{ .select = "*, UPPER(a.city)", .rest = "LIMIT 1 OFFSET 1", .want = "Id,City,n,City,Zone Name,n,UPPER(a.city)\n2,Rome,7,Rome,South,2,ROME\n" },
+        .{ .select = "COALESCE(b.city, 'none') AS c, LENGTH(b.\"zone name\") AS l, a.id * 10 AS t", .left = true, .want = "c,l,t\nOslo,5,10\nRome,5,20\nOslo,5,30\nnone,,40\n" },
+        .{ .select = "a.id * 10 AS t, a.id", .rest = "ORDER BY t DESC LIMIT 2", .want = "t,Id\n30,3\n20,2\n" },
+        // An alias goes before a column of that name.
+        .{ .select = "CONCAT(b.\"zone name\", '-', a.id) AS id", .rest = "ORDER BY id DESC", .want = "id\nSouth-2\nNorth-3\nNorth-1\n" },
+        .{ .select = "DISTINCT b.*", .want = "City,Zone Name,n\nOslo,North,1\nRome,South,2\n" },
+        .{ .select = "DISTINCT b.*, a.city AS c", .rest = "ORDER BY c DESC", .want = "City,Zone Name,n,c\nRome,South,2,Rome\nOslo,North,1,Oslo\n" },
+        .{ .select = "a.CITY, COUNT(*) AS c", .rest = "GROUP BY a.city ORDER BY a.city", .want = "City,c\nOslo,2\nRome,1\n" },
+        .{ .select = "city", .want = error.AmbiguousColumnReference },
+        .{ .select = "UPPER(city)", .want = error.AmbiguousColumnReference },
+        .{ .select = "a.id + n", .want = error.AmbiguousColumnReference },
+        .{ .select = "a.id", .rest = "WHERE n > 1", .want = error.AmbiguousColumnReference },
+        .{ .select = "a.id", .rest = "WHERE a.n > 1 AND b.n < n", .want = error.AmbiguousColumnReference },
+        .{ .select = "CONCAT(a.id, 'n') AS c", .want = "c\n1n\n2n\n3n\n" }, // a text, no name
+        .{ .select = "c.*", .want = error.ColumnNotFound },
+        .{ .select = "UPPER(a.nope)", .want = error.ColumnNotFound },
+    };
+    for (cases) |c| {
+        const sql = try std.fmt.allocPrint(allocator, "SELECT {s} FROM '{{s}}' a {s} '{s}' b ON a.city = b.city {s}", .{ c.select, if (c.left) "LEFT JOIN" else "JOIN", rp, c.rest });
+        defer allocator.free(sql);
+        errdefer std.debug.print("query: {s}\n", .{sql});
+        const got = runQueryForTest(allocator, &tmp, left, sql);
+        defer if (got) |g| allocator.free(g) else |_| {};
+        if (c.want) |want| try std.testing.expectEqualStrings(want, try got) else |e| try std.testing.expectError(e, got);
+        // --deny-columns: a star may not show what it hides.
+        if (std.mem.indexOf(u8, c.select, "*,") != null or std.mem.endsWith(u8, c.select, ".*"))
+            try std.testing.expectError(error.DeniedColumnSelectStar, runQueryForTestOpts(allocator, &tmp, left, sql, .{ .deny_columns = &.{"Zone Name"} }));
+    }
+}
+
+test "functions over a JOIN write what they write over the base table" {
+    // Each base row has one right row, so the join has the rows of the base
+    // table, on every path of each: streamed, sorted with the values kept or
+    // with the record (`pad` is long), the first rows of an order, cut.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "g,label\ng0,zero\ng1,one\ng2,two\n" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    for ([_]usize{ 300, 40_000 }) |rows| {
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [64 * 1024]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,g,t,n,pad\n");
+            for (0..rows) |i| {
+                const x = i *% 7919 % 1009;
+                try w.print("{d},g{d},", .{ i, i % 3 });
+                switch (x % 5) {
+                    0 => {},
+                    1 => try w.print("\"Say \"\"{d}\"\", ok\"", .{x}),
+                    2 => try w.print("\"two\nlines {d}\"", .{x % 40}),
+                    else => try w.print("word{d}", .{x}),
+                }
+                if (x % 7 == 0) try w.writeAll(",,") else try w.print(",{d}.{d},", .{ x % 50, x % 100 });
+                try w.print("padding-{d}-to-make-each-record-of-the-file-longer\n", .{x});
+            }
+            try w.flush();
+        }
+        for ([_][]const u8{
+            "UPPER($t) AS u, $id",
+            "$id, $n * 2 AS d, $pad WHERE $n > 25",
+            "$id*2 AS d, LENGTH($t) AS l LIMIT 90 OFFSET 170",
+            "UPPER($t) AS u, $id ORDER BY u, $id",
+            "UPPER($t) AS u, $pad, $n + 1 AS m, $id ORDER BY m DESC, $id",
+            "$n * -1.5 AS d, $id ORDER BY d DESC NULLS FIRST, $id LIMIT 20 OFFSET 30",
+            "SUBSTR($t, 2, 4) AS s, $id ORDER BY s NULLS FIRST, $id DESC LIMIT 35",
+            "REVERSE($t) AS r, $g ORDER BY $n, $id LIMIT 20000",
+        }) |tail| {
+            // The clauses start at the first WHERE, ORDER BY or LIMIT.
+            var cut = tail.len;
+            for ([_][]const u8{ " WHERE", " ORDER BY", " LIMIT" }) |kw| cut = @min(cut, std.mem.indexOf(u8, tail, kw) orelse cut);
+            const plain = try std.mem.replaceOwned(u8, allocator, tail, "$", "");
+            defer allocator.free(plain);
+            const joined = try std.mem.replaceOwned(u8, allocator, tail, "$", "a.");
+            defer allocator.free(joined);
+            const plain_cut = cut - std.mem.count(u8, tail[0..cut], "$");
+            const joined_cut = cut + std.mem.count(u8, tail[0..cut], "$");
+            const base_sql = try std.fmt.allocPrint(allocator, "SELECT {s} FROM '{{s}}'{s}", .{ plain[0..plain_cut], plain[plain_cut..] });
+            defer allocator.free(base_sql);
+            const join_sql = try std.fmt.allocPrint(allocator, "SELECT {s} FROM '{{s}}' a JOIN '{s}' b ON a.g = b.g{s}", .{ joined[0..joined_cut], rp, joined[joined_cut..] });
+            defer allocator.free(join_sql);
+            errdefer std.debug.print("{d} rows, query: {s}\n", .{ rows, join_sql });
+            for ([_]options_mod.OutputFormat{ .csv, .jsonl }) |format| {
+                const want = try runLargeQueryForTest(allocator, &tmp, base_sql, .{ .format = format });
+                defer allocator.free(want);
+                for ([_]usize{ 1, 4 }) |threads| {
+                    const got = try runLargeQueryForTest(allocator, &tmp, join_sql, .{ .threads = threads, .format = format });
+                    defer allocator.free(got);
+                    try std.testing.expect(std.mem.eql(u8, want, got));
+                }
+            }
+        }
+    }
+}
+
+test "SELECT t.* is SELECT *, and a star stands beside other items" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(allocator);
+    try data.appendSlice(allocator, "Id,City\n1,Oslo\n2,Rome\n1,Oslo\n");
+    for (0..2) |size| {
+        if (size == 1) for (0..100_000) |_| try data.appendSlice(allocator, "1,Oslo City\n");
+        for ([_][2][]const u8{
+            .{ "SELECT t.* FROM '{s}' t WHERE t.id = 2", "Id,City\n2,Rome\n" },
+            .{ "SELECT *, UPPER(city) AS u FROM '{s}' LIMIT 2", "Id,City,u\n1,Oslo,OSLO\n2,Rome,ROME\n" },
+            .{ "SELECT t.id + 1 AS n, t.*, t.city c FROM '{s}' t ORDER BY n DESC, 3 LIMIT 2", "n,Id,City,c\n3,2,Rome,Rome\n2,1,Oslo,Oslo\n" },
+            .{ "SELECT DISTINCT *, LENGTH(city) AS l FROM '{s}' LIMIT 2", "Id,City,l\n1,Oslo,4\n2,Rome,4\n" },
+        }) |c| {
+            errdefer std.debug.print("query: {s}\n", .{c[0]});
+            const got = try runQueryForTest(allocator, &tmp, data.items, c[0]);
+            defer allocator.free(got);
+            try std.testing.expectEqualStrings(c[1], got);
+        }
+        for ([_][]const u8{ "SELECT *, 1 + id FROM '{s}'", "SELECT id, t.* FROM '{s}' t", "SELECT DISTINCT *, id AS i FROM '{s}'" }) |sql|
+            try std.testing.expectError(error.DeniedColumnSelectStar, runQueryForTestOpts(allocator, &tmp, data.items, sql, .{ .deny_columns = &.{"city"} }));
+        const shown = try runQueryForTestOpts(allocator, &tmp, data.items, "SELECT t.* FROM '{s}' t LIMIT 1", .{ .deny_columns = &.{"city"} });
+        defer allocator.free(shown);
+        try std.testing.expectEqualStrings("Id\n1\n", shown);
     }
 }
 

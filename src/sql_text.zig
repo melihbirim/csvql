@@ -71,6 +71,83 @@ pub const ArgIterator = struct {
     }
 };
 
+/// `sql` with one space between its words: for each run of spaces, tabs, line
+/// breaks and comments outside quotes, and where a keyword touches a
+/// parenthesis or a quote, as in `(a = 'x')AND(b = 1)`. The parser finds
+/// clauses and operators as words with one space on each side, so a query
+/// over several lines was an error, or read as another one: a line break
+/// before the OR of `(a = 1 OR b = 2)` matched nothing. `sql` itself if there
+/// is nothing to change.
+pub fn oneLine(allocator: Allocator, sql: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var copied: usize = 0; // sql[0..copied] is in `out`
+    var i: usize = 0;
+    var closed = false; // sql[i - 1] closes a quote or a parenthesis
+    while (i < sql.len) {
+        const gap = gapEnd(sql, i);
+        const quoted = quotedEnd(sql, i);
+        const missing = if (quoted != null or sql[i] == '(') endsWithKeyword(sql[0..i]) else closed and std.ascii.isAlphabetic(sql[i]);
+        if (missing or (gap > i and !std.mem.eql(u8, sql[i..gap], " "))) {
+            try out.appendSlice(allocator, sql[copied..i]);
+            try out.append(allocator, ' ');
+            copied = gap;
+        }
+        closed = quoted != null or sql[i] == ')';
+        i = quoted orelse @max(gap, i + 1);
+    }
+    if (out.items.len == 0) return sql;
+    try out.appendSlice(allocator, sql[copied..]);
+    return out.toOwnedSlice(allocator);
+}
+
+/// The words that a parenthesis or a quote may follow and that are not the
+/// name of a function.
+const keywords = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{"select"}, .{"distinct"}, .{"from"}, .{"join"}, .{"on"},      .{"where"}, .{"having"}, .{"by"},
+    .{"and"},    .{"or"},       .{"not"},  .{"in"},   .{"between"}, .{"like"},  .{"ilike"},  .{"as"},
+    .{"when"},   .{"then"},     .{"else"},
+});
+
+fn endsWithKeyword(sql: []const u8) bool {
+    var b = sql.len;
+    while (b > 0 and (std.ascii.isAlphanumeric(sql[b - 1]) or sql[b - 1] == '_')) b -= 1;
+    return keywords.has(sql[b..]);
+}
+
+/// Where the literal or the quoted name that starts at `i` ends; null if none
+/// does, or if it is never closed.
+fn quotedEnd(sql: []const u8, i: usize) ?usize {
+    const close: u8 = switch (sql[i]) {
+        '\'' => return if (closingQuote(sql, i + 1)) |q| q + 1 else null,
+        '"', '`' => |c| c,
+        '[' => ']',
+        else => return null,
+    };
+    return if (std.mem.indexOfScalarPos(u8, sql, i + 1, close)) |q| q + 1 else null;
+}
+
+/// `sql` from its first word on: without the white space and comments before.
+pub fn fromFirstWord(sql: []const u8) []const u8 {
+    return sql[gapEnd(sql, 0)..];
+}
+
+/// Where the white space and comments that start at `from` end.
+fn gapEnd(sql: []const u8, from: usize) usize {
+    var i = from;
+    while (i < sql.len) {
+        const rest = sql[i..];
+        if (std.ascii.isWhitespace(rest[0])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, rest, "--")) {
+            i += std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        } else if (std.mem.startsWith(u8, rest, "/*")) {
+            i += 2 + (std.mem.indexOf(u8, rest[2..], "*/") orelse return i) + 2;
+        } else break;
+    }
+    return i;
+}
+
 /// Index of the first case-insensitive `needle` that starts outside quotes.
 pub fn indexOfOutsideQuotes(s: []const u8, needle: []const u8) ?usize {
     var in_quote = false;
@@ -113,6 +190,32 @@ pub const CaseParts = struct {
         };
     }
 };
+
+test "oneLine: white space and comments outside quotes" {
+    const a = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "SELECT a FROM 'f.csv'", "SELECT a FROM 'f.csv'" },
+        .{ "SELECT a,\n\tb\r\nFROM  'f.csv'\n", "SELECT a, b FROM 'f.csv' " },
+        .{ "x = 'a\n  b' AND\ty = 'it''s  --'", "x = 'a\n  b' AND y = 'it''s  --'" },
+        .{ "\"unit  price\", `a\tb`, [c  d]\n", "\"unit  price\", `a\tb`, [c  d] " },
+        .{ "\"it's\"\n= 'b  c'", "\"it's\" = 'b  c'" },
+        .{ "a -- one, 'two\n, b --three", "a , b " },
+        .{ "a/* one\n'two */+/**/b", "a + b" },
+        .{ "a /* never closed\nb", "a /* never closed b" },
+        .{ "a = 'never closed\n b", "a = 'never closed b" },
+        .{ "a - -1 / 2 * 3", "a - -1 / 2 * 3" },
+        .{ "WHERE(a='x')AND(NOT(b LIKE'y%'))ORDER BY\"n m\"DESC", "WHERE (a='x') AND (NOT (b LIKE 'y%')) ORDER BY \"n m\" DESC" },
+        .{ "SELECT UPPER(a)AS u, COUNT(DISTINCT(b))FROM'f'", "SELECT UPPER(a) AS u, COUNT(DISTINCT (b)) FROM 'f'" },
+        .{ "a IN('x','y')OR b IN (1)", "a IN ('x','y') OR b IN (1)" },
+        .{ "LEFT(brand(c), 2)", "LEFT(brand(c), 2)" },
+        .{ "", "" },
+    };
+    for (cases) |c| {
+        const got = try oneLine(a, c[0]);
+        defer if (got.ptr != c[0].ptr) a.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
 
 test "Literal: doubled quotes collapse, anything but one literal is null" {
     const a = std.testing.allocator;
