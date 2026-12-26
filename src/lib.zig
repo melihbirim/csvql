@@ -32,8 +32,8 @@ const gpa_alloc = std.heap.c_allocator;
 /// Stack for the thread the engine actually runs on (#149).
 ///
 /// The engine's sequential path is designed around large stack buffers —
-/// `csv.CsvWriter` embeds a 1 MB write buffer by value, `JsonWriter` another
-/// 1 MB, the readers 256 KB each. The standalone binary starts on the
+/// `csv.CsvWriter` embeds a 1 MB write buffer by value, the readers 256 KB
+/// each. The standalone binary starts on the
 /// process main stack and has room. A host that dlopen()s this library does
 /// not necessarily: the caller's thread may already be deep, or have been
 /// created with a small stack, and the engine then walks off the end of it.

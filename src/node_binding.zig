@@ -38,8 +38,7 @@ const gpa_alloc = std.heap.c_allocator;
 ///
 /// The engine's sequential path puts megabytes on the stack by design —
 /// `csv.CsvWriter` alone embeds a 1 MB write buffer by value
-/// (`buffer: [1048576]u8`), `JsonWriter` another 1 MB, and the readers carry
-/// 256 KB each. That is fine in the standalone binary, which starts on the
+/// (`buffer: [1048576]u8`), and the readers carry 256 KB each. That is fine in the standalone binary, which starts on the
 /// process's main stack (8 MB by default) and does nothing else with it.
 ///
 /// It is NOT fine here. An N-API method runs on whatever stack Node hands
