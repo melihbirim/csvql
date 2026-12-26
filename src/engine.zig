@@ -3841,12 +3841,30 @@ fn resolveAggArg(allocator: Allocator, agg_func: *aggregation.AggregateFunc, col
 const CaseWhenValue = union(enum) {
     constant: f64,
     col_idx: usize,
+    null_value, // ELSE NULL, or no ELSE
 
-    fn resolve(self: CaseWhenValue, record: []const []const u8) f64 {
+    fn resolve(self: CaseWhenValue, record: []const []const u8) ?f64 {
         return switch (self) {
             .constant => |v| v,
-            .col_idx => |idx| if (idx < record.len) parseNumericFast(record[idx]) catch 0.0 else 0.0,
+            .col_idx => |idx| if (idx < record.len) parseNumericFast(record[idx]) catch null else null,
+            .null_value => null,
         };
+    }
+
+    fn isNull(self: CaseWhenValue, record: []const []const u8) bool {
+        return switch (self) {
+            .constant => false,
+            .col_idx => |idx| idx >= record.len or record[idx].len == 0,
+            .null_value => true,
+        };
+    }
+
+    fn parse(allocator: Allocator, text: []const u8, column_map: std.StringHashMap(usize)) !CaseWhenValue {
+        if (std.ascii.eqlIgnoreCase(text, "NULL")) return .null_value;
+        if (simd.parseFloatFast(text)) |v| return .{ .constant = v } else |_| {}
+        const lower = try std.ascii.allocLowerString(allocator, text);
+        defer allocator.free(lower);
+        return .{ .col_idx = column_map.get(lower) orelse return error.ColumnNotFound };
     }
 };
 
@@ -3860,13 +3878,13 @@ const CaseWhenSpec = struct {
     else_val: CaseWhenValue, // value to accumulate when condition is false
     columns: ?parser.ColumnComparison = null, // in place of comp when its value is a column
 
-    /// The value this row adds.
-    inline fn value(self: *const CaseWhenSpec, record: []const []const u8) f64 {
+    /// The branch this row takes.
+    inline fn branch(self: *const CaseWhenSpec, record: []const []const u8) CaseWhenValue {
         const holds = if (self.columns) |cc|
             cc.evalDirect(record) == true
         else
             parser.compareValues(self.comp, if (self.cond_col_idx < record.len) record[self.cond_col_idx] else "");
-        return if (holds) self.then_val.resolve(record) else self.else_val.resolve(record);
+        return if (holds) self.then_val else self.else_val;
     }
 };
 
@@ -4487,28 +4505,10 @@ fn parseCaseAggCall(
 
     const parts = sql_text.CaseParts.parse(inner) orelse return null;
     const cond_str = parts.cond;
-    const then_str = parts.then;
-    const else_str = parts.@"else";
 
     // THEN/ELSE: numeric constant or column reference.
-    const then_val: CaseWhenValue = if (simd.parseFloatFast(then_str)) |v|
-        .{ .constant = v }
-    else |_| blk: {
-        const lower_then = try allocator.alloc(u8, then_str.len);
-        defer allocator.free(lower_then);
-        _ = std.ascii.lowerString(lower_then, then_str);
-        const idx = column_map.get(lower_then) orelse return error.ColumnNotFound;
-        break :blk .{ .col_idx = idx };
-    };
-    const else_val: CaseWhenValue = if (simd.parseFloatFast(else_str)) |v|
-        .{ .constant = v }
-    else |_| blk: {
-        const lower_else = try allocator.alloc(u8, else_str.len);
-        defer allocator.free(lower_else);
-        _ = std.ascii.lowerString(lower_else, else_str);
-        const idx = column_map.get(lower_else) orelse return error.ColumnNotFound;
-        break :blk .{ .col_idx = idx };
-    };
+    const then_val = try CaseWhenValue.parse(allocator, parts.then, column_map);
+    const else_val = try CaseWhenValue.parse(allocator, parts.@"else", column_map);
 
     // Resolve outer function name
     const func_lower_buf = try allocator.alloc(u8, func_name.len);
@@ -4521,6 +4521,10 @@ fn parseCaseAggCall(
         if (std.mem.eql(u8, func_lower_buf, "max")) break :blk .max;
         if (std.mem.eql(u8, func_lower_buf, "count")) break :blk .count;
         return null;
+    };
+    // The values are added up or compared as numbers; only COUNT takes text.
+    if (func_type != .count) for ([_]CaseWhenValue{ then_val, else_val }) |v| {
+        if (v == .col_idx and cols.isText(v.col_idx)) return error.UnsupportedCaseExpression;
     };
 
     // Parse the WHEN condition using the existing expression parser.
@@ -5822,116 +5826,7 @@ fn executeScalarAgg(
             }
 
             // Accumulate
-            accum.count += 1;
-            for (agg_specs.items, 0..) |spec, i| {
-                switch (spec.func_type) {
-                    .min_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(ka.allocator(), &accum.text_mins[i], record[cidx], .lt);
-                    },
-                    .max_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(ka.allocator(), &accum.text_maxs[i], record[cidx], .gt);
-                    },
-                    .count => {
-                        // COUNT(col): only count rows where the column is non-empty.
-                        // COUNT(*) (col_idx == null) relies on accum.count above.
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                accum.sum_counts[i] += 1;
-                            }
-                        }
-                    },
-                    .count_distinct => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) accum.sum_counts[i] += try distinct.worker(0)[i].?.addValue(record[cidx]);
-                        }
-                    },
-                    .median, .quantile => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    const vl_ptr = &accum.value_lists[i];
-                                    if (vl_ptr.* == null) vl_ptr.* = std.ArrayList(f64){};
-                                    try vl_ptr.*.?.append(ka.allocator(), val);
-                                } else |_| {}
-                            }
-                        }
-                    },
-                    .mode => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                const mc_ptr = &accum.mode_counts[i];
-                                if (mc_ptr.* == null) mc_ptr.* = std.StringHashMap(u64).init(ka.allocator());
-                                const gop_e = try mc_ptr.*.?.getOrPut(record[cidx]);
-                                if (gop_e.found_existing) {
-                                    gop_e.value_ptr.* += 1;
-                                } else {
-                                    gop_e.key_ptr.* = try ka.allocator().dupe(u8, record[cidx]);
-                                    gop_e.value_ptr.* = 1;
-                                }
-                            }
-                        }
-                    },
-                    .group_concat => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const cl_ptr = &accum.concat_lists[i];
-                                if (cl_ptr.* == null) cl_ptr.* = std.ArrayList([]const u8){};
-                                try cl_ptr.*.?.append(ka.allocator(), try ka.allocator().dupe(u8, record[cidx]));
-                            }
-                        }
-                    },
-                    .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
-                        if (spec.case_when) |cw| {
-                            const val = cw.value(record);
-                            if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                            accum.sum_counts[i] += 1;
-                            if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                        } else if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                                    accum.sum_counts[i] += 1;
-                                    if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                                } else |_| {}
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                                accum.sum_counts[i] += 1;
-                                if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                            }
-                        }
-                    },
-                    .min => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMin(&accum.mins[i], val);
-                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMin(&accum.mins[i], val);
-                            }
-                        }
-                    },
-                    .max => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMax(&accum.maxs[i], val);
-                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMax(&accum.maxs[i], val);
-                            }
-                        }
-                    },
-                }
-            }
+            try scalarAdd(&accum, ka.allocator(), agg_specs.items, distinct.worker(0), opts, record);
         }
     }
 
@@ -5948,7 +5843,7 @@ fn executeScalarAgg(
         const s: []u8 = switch (spec.func_type) {
             .min_text => try allocator.dupe(u8, if (accum.text_mins[i]) |t| t.items else ""),
             .max_text => try allocator.dupe(u8, if (accum.text_maxs[i]) |t| t.items else ""),
-            .count => if (spec.col_idx != null)
+            .count => if (spec.col_idx != null or spec.case_when != null)
                 // COUNT(col): only non-empty values were counted into sum_counts[i]
                 try std.fmt.allocPrint(allocator, "{d}", .{accum.sum_counts[i]})
             else
@@ -6344,11 +6239,70 @@ const GroupLayout = struct {
     }
 };
 
-/// The number a numeric aggregate takes from a record, null if it has none.
-inline fn aggNumber(spec: AggSpec, record: []const []const u8) ?f64 {
-    if (spec.case_when) |cw| {
-        return cw.value(record);
+/// Add a record to the one row of a scalar aggregate. `a` keeps the values.
+inline fn scalarAdd(
+    accum: *CompactAccum,
+    a: Allocator,
+    specs: []const AggSpec,
+    distinct: []?DistinctValues,
+    opts: options_mod.Options,
+    record: []const []const u8,
+) !void {
+    accum.count += 1; // COUNT(*)
+    for (specs, 0..) |*spec, i| {
+        const field: []const u8 = if (spec.col_idx) |c| (if (c < record.len) record[c] else "") else "";
+        switch (spec.func_type) {
+            .min_text => if (spec.col_idx) |c| if (c < record.len) try textKeep(a, &accum.text_mins[i], field, .lt),
+            .max_text => if (spec.col_idx) |c| if (c < record.len) try textKeep(a, &accum.text_maxs[i], field, .gt),
+            .count => {
+                const counts = if (spec.case_when) |*cw| !cw.branch(record).isNull(record) else field.len > 0;
+                if (counts) accum.sum_counts[i] += 1;
+            },
+            .count_distinct => if (spec.col_idx) |c| if (c < record.len) {
+                accum.sum_counts[i] += try distinct[i].?.addValue(field);
+            },
+            .median, .quantile => if (spec.col_idx != null) if (parseNumericFast(field)) |val| {
+                if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
+                try accum.value_lists[i].?.append(a, val);
+            } else |_| {},
+            .mode => if (field.len > 0) {
+                if (accum.mode_counts[i] == null) accum.mode_counts[i] = std.StringHashMap(u64).init(a);
+                const gop = try accum.mode_counts[i].?.getOrPut(field);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try a.dupe(u8, field);
+                    gop.value_ptr.* = 0;
+                }
+                gop.value_ptr.* += 1;
+            },
+            .group_concat => if (field.len > 0) {
+                if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
+                try accum.concat_lists[i].?.append(a, try a.dupe(u8, field));
+            },
+            .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => if (aggNumber(spec, record)) |val| {
+                accum.sum_counts[i] += 1;
+                if (needsVariance(spec.func_type))
+                    welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val)
+                else
+                    sumAdd(accum.sums, accum.sum_comps, i, val);
+            },
+            .min, .max => {
+                const number = aggNumber(spec, record);
+                if (number) |val| if (spec.func_type == .min) numMin(&accum.mins[i], val) else numMax(&accum.maxs[i], val);
+                if (spec.col_idx) |c| if (c < record.len) {
+                    const late = if (number != null)
+                        text_columns.lateParsed(opts, opts.text_scope, c, field)
+                    else
+                        text_columns.lateText(opts, opts.text_scope, c, field);
+                    if (late) return error.LateTextColumn;
+                };
+            },
+        }
     }
+}
+
+/// The number a numeric aggregate takes from a record, null if it has none.
+inline fn aggNumber(spec: *const AggSpec, record: []const []const u8) ?f64 {
+    if (spec.case_when) |*cw| return cw.branch(record).resolve(record);
     if (spec.col_idx) |c| return if (c < record.len) parseNumericFast(record[c]) catch null else null;
     if (spec.arith) |ex| return ex.eval(record);
     return null;
@@ -6357,10 +6311,10 @@ inline fn aggNumber(spec: AggSpec, record: []const []const u8) ?f64 {
 /// Add a record to its group. `a` is the arena of the group's table.
 fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []const []const u8) !void {
     const L = ctx.layout;
-    for (ctx.agg_specs, 0..) |spec, i| {
+    for (ctx.agg_specs, 0..) |*spec, i| {
         const field: []const u8 = if (spec.col_idx) |c| (if (c < record.len) record[c] else "") else "";
         switch (spec.func_type) {
-            .count => if (spec.col_idx == null or field.len > 0) {
+            .count => if (if (spec.case_when) |*cw| !cw.branch(record).isNull(record) else spec.col_idx == null or field.len > 0) {
                 L.at(GroupState.Count, row, i).n += 1;
             },
             .sum => if (aggNumber(spec, record)) |v| L.at(GroupState.Sum, row, i).add(v),
@@ -6411,7 +6365,7 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []
                 }
                 gop.value_ptr.* += 1;
             },
-            .group_concat => if (spec.col_idx) |c| if (c < record.len) {
+            .group_concat => if (field.len > 0) {
                 try (try L.at(GroupState.Strings, row, i).get(a, .empty)).append(a, try a.dupe(u8, field));
             },
         }
@@ -6975,114 +6929,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     if (!parser.evaluateDirect(expr, record, ctx.lower_header)) continue;
                 }
             };
-            ctx.partial_accum.count += 1;
-            for (ctx.agg_specs, 0..) |spec, i| {
-                switch (spec.func_type) {
-                    .min_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_mins[i], record[cidx], .lt);
-                    },
-                    .max_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_maxs[i], record[cidx], .gt);
-                    },
-                    .count => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                ctx.partial_accum.sum_counts[i] += 1;
-                            }
-                        }
-                    },
-                    .count_distinct => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) ctx.partial_accum.sum_counts[i] += try ctx.distinct[i].?.addValue(record[cidx]);
-                        }
-                    },
-                    .median, .quantile => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    const vl_ptr = &ctx.partial_accum.value_lists[i];
-                                    if (vl_ptr.* == null) vl_ptr.* = std.ArrayList(f64){};
-                                    try vl_ptr.*.?.append(aa, val);
-                                } else |_| {}
-                            }
-                        }
-                    },
-                    .mode => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                const mc_ptr = &ctx.partial_accum.mode_counts[i];
-                                if (mc_ptr.* == null) mc_ptr.* = std.StringHashMap(u64).init(aa);
-                                const gop_e = try mc_ptr.*.?.getOrPut(record[cidx]);
-                                if (gop_e.found_existing) {
-                                    gop_e.value_ptr.* += 1;
-                                } else {
-                                    gop_e.key_ptr.* = try aa.dupe(u8, record[cidx]);
-                                    gop_e.value_ptr.* = 1;
-                                }
-                            }
-                        }
-                    },
-                    .group_concat => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const cl_ptr = &ctx.partial_accum.concat_lists[i];
-                                if (cl_ptr.* == null) cl_ptr.* = std.ArrayList([]const u8){};
-                                try cl_ptr.*.?.append(aa, try aa.dupe(u8, record[cidx]));
-                            }
-                        }
-                    },
-                    .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
-                        if (spec.case_when) |cw| {
-                            const val = cw.value(record);
-                            if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
-                            ctx.partial_accum.sum_counts[i] += 1;
-                            if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
-                        } else if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
-                                    ctx.partial_accum.sum_counts[i] += 1;
-                                    if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
-                                } else |_| {}
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
-                                ctx.partial_accum.sum_counts[i] += 1;
-                                if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
-                            }
-                        }
-                    },
-                    .min => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMin(&ctx.partial_accum.mins[i], val);
-                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMin(&ctx.partial_accum.mins[i], val);
-                            }
-                        }
-                    },
-                    .max => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMax(&ctx.partial_accum.maxs[i], val);
-                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMax(&ctx.partial_accum.maxs[i], val);
-                            }
-                        }
-                    },
-                }
-            }
+            try scalarAdd(&ctx.partial_accum, aa, ctx.agg_specs, ctx.distinct, ctx.text_opts, record);
         }
     }
     // Flush remaining seam bytes (last line without trailing newline).
@@ -7101,7 +6948,10 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     if (cidx >= record.len) break :row;
                     const fv = record[cidx];
                     if (comp.numeric_value) |threshold| {
-                        const val = parseNumericFast(fv) catch break :row;
+                        const val = parseNumericFast(fv) catch {
+                            if (ctx.strict) return error.StrictModeNonNumericValue;
+                            break :row;
+                        };
                         const matches = switch (comp.operator) {
                             .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
@@ -7116,114 +6966,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     if (!parser.evaluateDirect(expr, record, ctx.lower_header)) break :row;
                 }
             }
-            ctx.partial_accum.count += 1;
-            for (ctx.agg_specs, 0..) |spec, i| {
-                switch (spec.func_type) {
-                    .min_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_mins[i], record[cidx], .lt);
-                    },
-                    .max_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(aa, &ctx.partial_accum.text_maxs[i], record[cidx], .gt);
-                    },
-                    .count => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                ctx.partial_accum.sum_counts[i] += 1;
-                            }
-                        }
-                    },
-                    .count_distinct => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) ctx.partial_accum.sum_counts[i] += try ctx.distinct[i].?.addValue(record[cidx]);
-                        }
-                    },
-                    .median, .quantile => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    const vl_ptr = &ctx.partial_accum.value_lists[i];
-                                    if (vl_ptr.* == null) vl_ptr.* = std.ArrayList(f64){};
-                                    try vl_ptr.*.?.append(aa, val);
-                                } else |_| {}
-                            }
-                        }
-                    },
-                    .mode => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                const mc_ptr = &ctx.partial_accum.mode_counts[i];
-                                if (mc_ptr.* == null) mc_ptr.* = std.StringHashMap(u64).init(aa);
-                                const gop_e = try mc_ptr.*.?.getOrPut(record[cidx]);
-                                if (gop_e.found_existing) {
-                                    gop_e.value_ptr.* += 1;
-                                } else {
-                                    gop_e.key_ptr.* = try aa.dupe(u8, record[cidx]);
-                                    gop_e.value_ptr.* = 1;
-                                }
-                            }
-                        }
-                    },
-                    .group_concat => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const cl_ptr = &ctx.partial_accum.concat_lists[i];
-                                if (cl_ptr.* == null) cl_ptr.* = std.ArrayList([]const u8){};
-                                try cl_ptr.*.?.append(aa, try aa.dupe(u8, record[cidx]));
-                            }
-                        }
-                    },
-                    .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
-                        if (spec.case_when) |cw| {
-                            const val = cw.value(record);
-                            if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
-                            ctx.partial_accum.sum_counts[i] += 1;
-                            if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
-                        } else if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
-                                    ctx.partial_accum.sum_counts[i] += 1;
-                                    if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
-                                } else |_| {}
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
-                                ctx.partial_accum.sum_counts[i] += 1;
-                                if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
-                            }
-                        }
-                    },
-                    .min => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMin(&ctx.partial_accum.mins[i], val);
-                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMin(&ctx.partial_accum.mins[i], val);
-                            }
-                        }
-                    },
-                    .max => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMax(&ctx.partial_accum.maxs[i], val);
-                                    if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMax(&ctx.partial_accum.maxs[i], val);
-                            }
-                        }
-                    },
-                }
-            }
+            try scalarAdd(&ctx.partial_accum, aa, ctx.agg_specs, ctx.distinct, ctx.text_opts, record);
         }
     }
 }
@@ -7269,7 +7012,10 @@ const GroupRowMaker = struct {
     having_from: std.ArrayListUnmanaged(HavingFrom) = .empty,
     having_expr: ?parser.Expression = null,
 
-    const HavingFrom = struct { value: *[]const u8, col: ?usize = null, agg: usize = 0 };
+    const HavingFrom = struct {
+        value: *[]const u8,
+        from: union(enum) { col: usize, agg: usize, key: usize },
+    };
 
     fn init(gpa: Allocator, out: *const GroupOutput) !GroupRowMaker {
         var self = GroupRowMaker{
@@ -7287,15 +7033,16 @@ const GroupRowMaker = struct {
         self.row = try a.alloc([]const u8, out.kinds.len);
         if (out.query.having_expr == null) return self;
 
-        // An output name, the expression it stands for, and the aggregates
-        // that only HAVING names (#108).
-        try self.having.ensureTotalCapacity(@intCast(2 * out.header.len + out.having_extra.len));
-        for (out.header, 0..) |name, i| try self.addName(try std.ascii.allocLowerString(a, name), true, .{ .value = undefined, .col = i });
+        // An output name, the expression it stands for, the aggregates that
+        // only HAVING names (#108) and the group keys, selected or not.
+        try self.having.ensureTotalCapacity(@intCast(2 * out.header.len + out.having_extra.len + out.group_specs.len));
+        for (out.header, 0..) |name, i| try self.addName(try std.ascii.allocLowerString(a, name), true, .{ .value = undefined, .from = .{ .col = i } });
         for (out.query.columns, 0..) |col, i| {
             if (i >= out.kinds.len) break;
-            try self.addName(try std.ascii.allocLowerString(a, splitAlias(col).expr), false, .{ .value = undefined, .col = i });
+            try self.addName(try std.ascii.allocLowerString(a, splitAlias(col).expr), false, .{ .value = undefined, .from = .{ .col = i } });
         }
-        for (out.having_extra) |e| try self.addName(e.text, false, .{ .value = undefined, .agg = e.idx });
+        for (out.having_extra) |e| try self.addName(e.text, false, .{ .value = undefined, .from = .{ .agg = e.idx } });
+        for (out.query.group_by, 0..) |name, g| try self.addName(try std.ascii.allocLowerString(a, name), false, .{ .value = undefined, .from = .{ .key = g } });
         // "HAVING spent > budget": two output columns.
         self.having_expr = try parser.bindColumns(a, out.query.having_expr.?, struct {
             names: *const std.StringHashMap([]const u8),
@@ -7310,6 +7057,7 @@ const GroupRowMaker = struct {
                 return false;
             }
         }{ .names = &self.having });
+        try parser.validateWhereExprColumnsMap(self.having_expr.?, self.having);
         return self;
     }
 
@@ -7349,7 +7097,11 @@ const GroupRowMaker = struct {
             .agg_case => |ac| scalar.eval(ac.spec, &.{self.aggs[ac.agg_idx]}, a),
         };
         if (self.having_expr) |expr| {
-            for (self.having_from.items) |f| f.value.* = if (f.col) |c| self.row[c] else self.aggs[f.agg];
+            for (self.having_from.items) |f| f.value.* = switch (f.from) {
+                .col => |c| self.row[c],
+                .agg => |i| self.aggs[i],
+                .key => |g| out.layout.table.keyCol(group, g),
+            };
             if (!parser.evaluate(expr, self.having)) return null;
         }
         return self.row;
@@ -14699,4 +14451,70 @@ test "a stream types the columns it compares by the rows a file would be typed b
     const out = try runQueryForTest(allocator, &tmp, data.items, "SELECT id FROM '{s}' WHERE t > u OR id = 29999");
     defer allocator.free(out);
     try std.testing.expectEqualStrings("id\n15000\n29999\n", out);
+}
+
+test "an empty value is NULL in LEAST, GROUP_CONCAT and CASE, and HAVING sees every group key" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "id,g,a,b,t\n1,p,4,,x\n2,p,,-3,\n3,q,10,9,y\n4,q,,,\n5,r,,,\n";
+    const cases = [_][2][]const u8{
+        .{ "SELECT id, LEAST(a, b) AS l, GREATEST(a, b, 5) AS h FROM '{s}'", "id,l,h\n1,4,5\n2,-3,5\n3,9,10\n4,,5\n5,,5\n" },
+        .{ "SELECT id, LEAST(t, 'm') AS l, GREATEST(t, 'm') AS h FROM '{s}' WHERE id < 3", "id,l,h\n1,m,x\n2,m,m\n" },
+        .{ "SELECT g, GROUP_CONCAT(t) AS s FROM '{s}' GROUP BY g", "g,s\np,x\nq,y\nr,\n" },
+        .{ "SELECT STRING_AGG(a, '|') AS s FROM '{s}'", "s\n4|10\n" },
+        // An empty column in THEN or ELSE is NULL, not 0.
+        .{ "SELECT AVG(CASE WHEN id > 0 THEN a ELSE 0 END) AS v, COUNT(CASE WHEN id > 0 THEN a ELSE 0 END) AS n FROM '{s}'", "v,n\n7,2\n" },
+        .{ "SELECT MIN(CASE WHEN id > 0 THEN a ELSE 0 END) AS l, MAX(CASE WHEN id > 1 THEN b ELSE a END) AS h FROM '{s}'", "l,h\n4,9\n" },
+        .{ "SELECT g, SUM(CASE WHEN id > 0 THEN a ELSE 0 END) AS s, MIN(CASE WHEN id > 0 THEN b ELSE 0 END) AS l FROM '{s}' GROUP BY g", "g,s,l\np,4,-3\nq,10,9\nr,,\n" },
+        // No ELSE is ELSE NULL.
+        .{ "SELECT COUNT(CASE WHEN a > 3 THEN 1 END) AS n, SUM(CASE WHEN a > 3 THEN 1 ELSE NULL END) AS s, COUNT(CASE WHEN id > 0 THEN t END) AS t FROM '{s}'", "n,s,t\n2,2,2\n" },
+        .{ "SELECT g, COUNT(CASE WHEN a > 3 THEN 1 END) AS n FROM '{s}' GROUP BY g", "g,n\np,1\nq,1\nr,0\n" },
+        .{ "SELECT id, CASE WHEN a > 3 THEN a END AS k FROM '{s}' ORDER BY k DESC, id", "id,k\n3,10\n1,4\n2,\n4,\n5,\n" },
+        // Group keys that are not selected.
+        .{ "SELECT COUNT(*) AS n FROM '{s}' GROUP BY g HAVING g = 'q'", "n\n2\n" },
+        .{ "SELECT SUM(a) AS s FROM '{s}' GROUP BY g HAVING g != 'q' AND COUNT(*) > 1", "s\n4\n" },
+        .{ "SELECT COUNT(*) AS n FROM '{s}' GROUP BY g, a HAVING a IS NULL AND g < 'r'", "n\n1\n1\n" },
+    };
+    for ([_]options_mod.Options{ .{}, .{ .threads = 1 } }) |opts| for (cases) |c| {
+        const out = try runQueryForTestOpts(allocator, &tmp, data, c[0], opts);
+        defer allocator.free(out);
+        std.testing.expectEqualStrings(c[1], out) catch |err| {
+            std.debug.print("{s}\n", .{c[0]});
+            return err;
+        };
+    };
+    const errors = [_]struct { sql: []const u8, err: anyerror }{
+        // Dropped every group without a word.
+        .{ .sql = "SELECT g FROM '{s}' GROUP BY g HAVING nosuch > 3", .err = error.ColumnNotFound },
+        .{ .sql = "SELECT g FROM '{s}' GROUP BY g HAVING a > 3", .err = error.ColumnNotFound },
+        // Added up text as 0.
+        .{ .sql = "SELECT MIN(CASE WHEN id > 0 THEN t ELSE 0 END) FROM '{s}'", .err = error.UnsupportedCaseExpression },
+    };
+    for (errors) |c| try std.testing.expectError(c.err, runQueryForTest(allocator, &tmp, data, c.sql));
+}
+
+test "scalar aggregates of a file cut into chunks take every row once, CASE included" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        try fw.interface.writeAll("id,v,pad\n");
+        // Over 10 MB, the size every core gets a chunk of; every third v is empty.
+        for (0..200_000) |i| {
+            if (i % 3 == 0) try fw.interface.print("{d},,", .{i}) else try fw.interface.print("{d},{d},", .{ i, i % 100 });
+            try fw.interface.writeAll("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n");
+        }
+        try fw.interface.flush();
+    }
+    const sql = "SELECT COUNT(*) AS n, COUNT(v) AS v, COUNT(CASE WHEN id >= 100000 THEN v END) AS c, SUM(CASE WHEN id >= 100000 THEN 1 ELSE 0 END) AS s, MIN(CASE WHEN id >= 199990 THEN v ELSE id END) AS l, MAX(CASE WHEN v > 50 THEN id END) AS h FROM '{s}'";
+    for ([_]usize{ 1, 3, 0 }) |threads| {
+        const out = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings("n,v,c,s,l,h\n200000,133333,66667,100000,0,199999\n", out);
+    }
 }

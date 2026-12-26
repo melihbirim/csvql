@@ -1139,6 +1139,26 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+# -- Empty values are NULL in functions and CASE, and HAVING sees every key.
+EMPTY="$TMP/empty_values.csv"
+awk 'BEGIN{print "id,g,a,b,t"; for(i=1;i<=60000;i++){a=(i%3==0)?"":(i*7)%41-20; b=(i%5==0)?"":(i*11)%37-18; t=(i%4==0)?"":((i%4==1)?"x":"B"); print i ",g" i%4 "," a "," b "," t}}' > "$EMPTY"
+check \
+  "LEAST and GREATEST skip empty values" \
+  "SELECT id, LEAST(a, b) AS l, GREATEST(a, b, 5) AS h, LEAST(t, 'm') AS m FROM '$EMPTY' WHERE a IS NOT NULL OR b IS NOT NULL" \
+  "SELECT id, LEAST(a, b) AS l, GREATEST(a, b, 5) AS h, LEAST(t, 'm') AS m FROM read_csv_auto('$EMPTY') WHERE a IS NOT NULL OR b IS NOT NULL"
+check \
+  "CASE in an aggregate: an empty column is NULL, not 0" \
+  "SELECT AVG(CASE WHEN g = 'g1' THEN a ELSE 7 END) AS v, COUNT(CASE WHEN g = 'g1' THEN a ELSE 7 END) AS n, MIN(CASE WHEN a > b THEN a ELSE b END) AS l, MAX(CASE WHEN a > b THEN a ELSE b END) AS h FROM '$EMPTY'" \
+  "SELECT AVG(CASE WHEN g = 'g1' THEN a ELSE 7 END) AS v, COUNT(CASE WHEN g = 'g1' THEN a ELSE 7 END) AS n, MIN(CASE WHEN a > b THEN a ELSE b END) AS l, MAX(CASE WHEN a > b THEN a ELSE b END) AS h FROM read_csv_auto('$EMPTY')"
+check \
+  "CASE without ELSE, by group" \
+  "SELECT g, COUNT(CASE WHEN a > 3 THEN 1 END) AS n, SUM(CASE WHEN a > 3 THEN b END) AS s, MIN(CASE WHEN a > 3 THEN b END) AS l FROM '$EMPTY' GROUP BY g" \
+  "SELECT g, COUNT(CASE WHEN a > 3 THEN 1 END) AS n, SUM(CASE WHEN a > 3 THEN b END) AS s, MIN(CASE WHEN a > 3 THEN b END) AS l FROM read_csv_auto('$EMPTY') GROUP BY g"
+check \
+  "HAVING on a group key that is not selected" \
+  "SELECT COUNT(*) AS n, SUM(a) AS s FROM '$EMPTY' GROUP BY g HAVING g != 'g1' AND COUNT(*) > 3" \
+  "SELECT COUNT(*) AS n, SUM(a) AS s FROM read_csv_auto('$EMPTY') GROUP BY g HAVING g != 'g1' AND COUNT(*) > 3"
+
 # -- #301: a quoted literal is text for = and !=, so '007' does not match 7
 #    or 7.0. 60k rows so the parallel scan path runs, not just the small one.
 CODES="$TMP/codes.csv"

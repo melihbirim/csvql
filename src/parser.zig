@@ -2353,13 +2353,12 @@ pub fn validateWhereExprColumns(expr: Expression, lower_header: []const []const 
     }
 }
 
-/// Same validation as validateWhereExprColumns, for the JOIN path, whose
-/// merged-row column lookup is a col_map (bare + alias-qualified names) built
-/// during the merge, not a flat lower_header array.
-pub fn validateWhereExprColumnsMap(expr: Expression, col_map: std.StringHashMap(usize)) !void {
+/// Same validation as validateWhereExprColumns, for a map keyed by the names:
+/// a JOIN's columns (bare + alias-qualified), and what HAVING may name.
+pub fn validateWhereExprColumnsMap(expr: Expression, col_map: anytype) !void {
     switch (expr) {
         .arith_comparison => |ac| try ac.validate(struct {
-            m: std.StringHashMap(usize),
+            m: @TypeOf(col_map),
             pub fn has(c: @This(), n: []const u8) bool {
                 return c.m.get(n) != null;
             }

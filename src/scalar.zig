@@ -194,6 +194,7 @@ pub const ScalarSpec = union(enum) {
         numeric_lit: f64,
         col_idx: usize,
         scalar: *const ScalarSpec,
+        null_lit, // ELSE NULL, or no ELSE
 
         pub fn deinit(self: CaseValue, allocator: Allocator) void {
             switch (self) {
@@ -203,7 +204,7 @@ pub const ScalarSpec = union(enum) {
                     allocator.destroy(inner);
                 },
                 .string_lit => |l| l.deinit(allocator),
-                .numeric_lit, .col_idx => {},
+                .numeric_lit, .col_idx, .null_lit => {},
             }
         }
     };
@@ -333,7 +334,7 @@ pub const ScalarSpec = union(enum) {
     fn caseValueText(v: CaseValue, is_text: []const bool) bool {
         return switch (v) {
             .string_lit => true,
-            .numeric_lit => false,
+            .numeric_lit, .null_lit => false,
             .col_idx => |c| c < is_text.len and is_text[c],
             .scalar => |s| s.resultIsText(is_text),
         };
@@ -1001,6 +1002,7 @@ fn tryParseCaseWhen(t: []const u8, column_map: std.StringHashMap(usize), allocat
 /// THEN/ELSE branch: quoted string literal, numeric literal, column reference,
 /// or any scalar expression (UPPER(s), NOW(), a nested CASE) (#258).
 fn parseCaseValue(s: []const u8, column_map: std.StringHashMap(usize), allocator: Allocator, now_ts: i64) !ScalarSpec.CaseValue {
+    if (std.ascii.eqlIgnoreCase(s, "NULL")) return .null_lit;
     if (try Literal.parse(allocator, s)) |lit| return .{ .string_lit = lit };
     if (std.fmt.parseFloat(f64, s)) |v| {
         return .{ .numeric_lit = v };
@@ -1396,6 +1398,7 @@ fn resolveCaseValue(v: ScalarSpec.CaseValue, record: []const []const u8, arena: 
             break :blk fmtNum(buf, n);
         },
         .scalar => |sp| eval(sp.*, record, arena),
+        .null_lit => "",
     };
 }
 
@@ -1413,29 +1416,22 @@ pub fn evalOutputCol(spec: OutputColSpec, record: []const []const u8, arena: All
 
 /// Safe indexed field access (returns "" when index is out of range).
 /// Row-wise max/min across columns. Numeric compare when every value parses as a
-/// number, otherwise lexicographic. Returns the winning field slice (no alloc).
+/// number, otherwise lexicographic. Empty values are NULL and are skipped, as
+/// in DuckDB. Returns the winning field slice (no alloc).
 fn pickExtremeValues(values: []const []const u8, want_max: bool) []const u8 {
-    var all_num = true;
+    const all_num = for (values) |v| {
+        if (v.len == 0) continue; // NULL
+        _ = std.fmt.parseFloat(f64, v) catch break false;
+    } else true;
+    var best: []const u8 = "";
+    var best_num: f64 = 0;
     for (values) |v| {
-        _ = std.fmt.parseFloat(f64, v) catch {
-            all_num = false;
-            break;
-        };
-    }
-    var best = values[0];
-    if (all_num) {
-        var best_num = std.fmt.parseFloat(f64, values[0]) catch 0;
-        for (values[1..]) |v| {
-            const n = std.fmt.parseFloat(f64, v) catch 0;
-            if ((want_max and n > best_num) or (!want_max and n < best_num)) {
-                best_num = n;
-                best = v;
-            }
-        }
-    } else {
-        for (values[1..]) |v| {
-            const cmp = std.mem.order(u8, v, best);
-            if ((want_max and cmp == .gt) or (!want_max and cmp == .lt)) best = v;
+        if (v.len == 0) continue;
+        const n = if (all_num) std.fmt.parseFloat(f64, v) catch 0 else 0;
+        const better = if (best.len == 0) true else if (all_num) (if (want_max) n > best_num else n < best_num) else std.mem.order(u8, v, best) == (if (want_max) std.math.Order.gt else .lt);
+        if (better) {
+            best = v;
+            best_num = n;
         }
     }
     return best;
@@ -2360,6 +2356,9 @@ test "CASE WHEN: scalar functions and clock keywords in WHEN, THEN and ELSE (#25
         .{ .sql = "CASE WHEN d < NOW() THEN 'old' ELSE 'new' END", .want = "old" },
         .{ .sql = "CASE WHEN d >= CURRENT_DATE THEN 'new' ELSE LENGTH(s) END", .want = "2" },
         .{ .sql = "CASE WHEN s > 'aa' THEN 'gt' ELSE 'le' END", .want = "gt" },
+        .{ .sql = "CASE WHEN v = 5 THEN 'a' END", .want = "a" },
+        .{ .sql = "CASE WHEN v = 6 THEN 'a' END", .want = "" },
+        .{ .sql = "CASE WHEN v = 6 THEN 'a' ELSE null END", .want = "" },
     };
     for (cases) |c| {
         var spec = (try tryParseScalarAt(c.sql, cm, allocator, ts)).?;
@@ -2367,7 +2366,7 @@ test "CASE WHEN: scalar functions and clock keywords in WHEN, THEN and ELSE (#25
         try std.testing.expectEqualStrings(c.want, eval(spec, &row, arena.allocator()));
     }
     try std.testing.expectError(error.ColumnNotFound, tryParseScalarAt("CASE WHEN v = 5 THEN nope ELSE 'x' END", cm, allocator, ts));
-    try std.testing.expectError(error.UnsupportedCaseExpression, tryParseScalarAt("CASE WHEN v = 5 THEN 'a' END", cm, allocator, ts));
+    try std.testing.expectError(error.UnsupportedCaseExpression, tryParseScalarAt("CASE WHEN v = 5 THEN 'a'", cm, allocator, ts));
     // A column that merely starts with "case" is still a column.
     try std.testing.expect((try tryParseScalarAt("case_id", cm, allocator, ts)) == null);
 }
