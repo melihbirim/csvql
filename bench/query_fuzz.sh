@@ -270,9 +270,14 @@ function gen_predicate() {
         kw = (myrand() < 0.5) ? "IN" : "NOT IN"
         return col " " kw " (" list ")"
     } else {
-        col = pick(string_cols, 3)
-        op = pick(string_ops, 3)
-        return col " " op " " sql_quote(rand_string_val(col))
+        # A column on the right. Until this branch every value here was a
+        # literal, and "x > y" silently compared x with the text "y".
+        if (myrand() < 0.7) {
+            col = pick(numeric_cols, 3)
+            if (myrand() < 0.3) return col " BETWEEN " pick(numeric_cols, 3) " AND " pick(numeric_cols, 3)
+            return col " " pick(numeric_ops, 7) " " pick(numeric_cols, 3)
+        }
+        return pick(string_cols, 3) " " pick(numeric_ops, 7) " " pick(string_cols, 3)
     }
 }
 
@@ -628,24 +633,17 @@ fi
 # `distinct` — unique query TEXT. Includes the randomly-drawn literals, so
 # it mostly measures literal churn, not coverage: `WHERE salary != 90483`
 # and `WHERE salary != 4122` are two distinct queries testing one code
-# path. It does NOT saturate (measured: 81.5% distinct at count=50000,
-# still 66.3% at 400000, climbing near-linearly throughout) because the
-# numeric literals are drawn from wide ranges. Kept because it's the
-# denominator-free "how much repetition was in this run" number, but it is
-# NOT the saturation signal — it reads ~81% at count=50000 regardless of
-# how wide the generator's templates are.
+# path. It does NOT saturate (measured: 95% distinct at count=50000, 88% at
+# 400000) because the numeric literals are drawn from wide ranges. Kept
+# because it's the denominator-free "how much repetition was in this run"
+# number, but it is NOT the saturation signal.
 #
 # `templates` — unique query SHAPE: literals normalized away and column
 # names collapsed to their type class, leaving just the SQL surface being
-# exercised. This is the number that actually plateaus, so it's the one
-# that answers "has this seed/count stopped finding new query shapes, and
-# does the generator need widening?". Measured: ~8,900 templates total,
-# stable across seeds (8424/8434/8466 at count=200000 for seeds
-# 99/12345/7); count=50000 reaches ~6,300 of them (~71%; 6311 and 6214 on
-# two real seeds), count=200000 reaches ~8,400 (~95%), and +200000 more
-# queries past that buys only ~450 new templates. A templates number that stops growing while the SQL
-# surface csvql supports keeps growing is the signal to widen the
-# templates — see VERIFICATION-LOG.md.
+# exercised: the coverage number. Measured: 68375/68646/68423 at
+# count=200000 for seeds 99/12345/7, about 23,500 at 50000 and 111,545 at
+# 400000. It would flatten once the generator had nothing new to say; at
+# these volumes it does not. See VERIFICATION-LOG.md.
 distinct="$(awk -F'\t' '{print $2}' "$QUERIES_FILE" | sort -u | wc -l | tr -d ' ')"
 
 # The column names below are the fixture's schema (bench/gen_fixture.sh):

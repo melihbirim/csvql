@@ -12,24 +12,13 @@ them matters:
 - **`Distinct`** — unique query *text* out of `Queries` total. Because query text embeds
   the randomly-drawn literals, this mostly measures literal churn rather than coverage:
   `WHERE salary != 90483` and `WHERE salary != 4122` count as two distinct queries while
-  testing one code path. It does **not** saturate — measured on the generator as it
-  stands: 81.5% distinct at count=50000, still 66.3% at count=400000, climbing
-  near-linearly throughout. It will read ~81% at count=50000 no matter how narrow or wide
-  the templates are, so **it is not the saturation signal** (an earlier version of this
-  file claimed it was — that was wrong, and reading ~82% as evidence of a rich query
-  space was reading the randomness of the literals, not the coverage).
+  testing one code path. It does **not** saturate, so **it is not the saturation signal**.
 - **`Templates`** — unique query *shape*: the same queries with literals normalized away
   and column names collapsed to their type class, leaving just the SQL surface exercised.
-  This one does plateau, so this is the number that answers "has this run stopped finding
-  new query shapes?". Measured: **~8,900 templates total**, and it's a property of the
-  generator rather than the seed — 8424 / 8434 / 8466 at count=200000 for seeds
-  99 / 12345 / 7. count=50000 reaches ~6,300 of them (~71%); count=200000 reaches ~8,400
-  (~95%); another 200,000 queries past that buys only ~450 new templates.
-
-So the honest read of a typical nightly row is "~71% of the generator's own template space
-covered", not the ~81% the `Distinct` column suggests. Widen the templates when
-`Templates` sits near its ceiling while the SQL surface csvql supports has grown past it —
-which is already true today: see Scope below.
+  It is a property of the generator rather than the seed: 68,375 / 68,646 / 68,423 at
+  count=200000 for seeds 99 / 12345 / 7 (measured 2026-12-26; the earlier ~8,900 dates
+  from a narrower generator). count=50000 reaches about 23,500 and count=400000 111,545,
+  so a nightly row covers a small part of the space and is still finding new shapes.
 
 Scope, stated honestly: single table, WHERE predicates (numeric + string columns,
 compound AND/OR, LIKE, IS NULL/IS NOT NULL) and five aggregates (COUNT/SUM/AVG/MIN/MAX,

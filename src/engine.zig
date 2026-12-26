@@ -634,7 +634,7 @@ fn resolveInSubqueries(allocator: Allocator, expr: *parser.Expression, opts: opt
                 c.in_values_set = set;
             }
         },
-        .scalar_comparison, .arith_comparison => {},
+        .scalar_comparison, .arith_comparison, .column_comparison => {},
         .binary => |b| {
             try resolveInSubqueries(allocator, &b.left, opts);
             try resolveInSubqueries(allocator, &b.right, opts);
@@ -781,12 +781,19 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
 /// typed text, as DuckDB types it when it reads every row. A path stops with
 /// error.LateTextColumn before it writes a row, so the output starts over
 /// clean. Every run types at least one more column, so this ends.
-fn executeRetryingLateText(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, spool: ?std.fs.File) !void {
+fn executeRetryingLateText(allocator: Allocator, parsed: parser.Query, output_file: std.fs.File, opts: options_mod.Options, spool: ?std.fs.File) !void {
     var late = options_mod.LateText{};
     var forced = std.ArrayListUnmanaged(options_mod.TextCol){};
     defer forced.deinit(allocator);
     var o = opts;
     o.late_text = &late;
+    var bound = std.heap.ArenaAllocator.init(allocator);
+    defer bound.deinit();
+    var query = parsed;
+    // A JOIN binds its own WHERE: its names are those of the joined row.
+    if (query.joins.len == 0) if (query.where_expr) |we| if (parser.hasNamedValues(we)) {
+        query.where_expr = try bindToFile(bound.allocator(), we, query.file_path, opts, spool);
+    };
     while (true) {
         o.forced_text = forced.items;
         late.len = 0;
@@ -805,6 +812,46 @@ fn executeRetryingLateText(allocator: Allocator, query: parser.Query, output_fil
         };
         return;
     }
+}
+
+/// The columns of a mapped file, for parser.bindColumns.
+const FileColumns = struct {
+    gpa: Allocator,
+    header: []const []const u8, // lowercase
+    data: []const u8,
+    start: usize, // of the first data row
+    opts: options_mod.Options,
+
+    pub fn index(self: FileColumns, name: []const u8) ?usize {
+        for (self.header, 0..) |h, i| if (std.mem.eql(u8, h, name)) return i;
+        return null;
+    }
+
+    pub fn isText(self: FileColumns, col: usize) bool {
+        return text_columns.isText(self.gpa, self.data, self.start, self.opts, self.opts.text_scope, col);
+    }
+};
+
+/// parser.bindColumns over the header of the query's file.
+fn bindToFile(arena: Allocator, expr: parser.Expression, path: []const u8, opts: options_mod.Options, spool: ?std.fs.File) !parser.Expression {
+    const file = spool orelse try std.fs.cwd().openFile(path, .{});
+    defer if (spool == null) file.close();
+    const size = (try file.stat()).size;
+    if (size == 0) return error.EmptyFile;
+    const data = try file_map.map(file, size);
+    defer file_map.unmap(data);
+    const hinfo = csv.resolveMmapHeader(arena, data, opts) catch |err| switch (err) {
+        error.NoHeader => return expr, // a header alone: no row to compare
+        else => return err,
+    };
+    const header = try arena.alloc([]const u8, hinfo.names.len);
+    for (header, hinfo.names) |*h, raw| {
+        const name = std.mem.trim(u8, raw, " \t\r\n");
+        const lower = try arena.alloc(u8, name.len);
+        parser.normalizeHeaderName(lower, name);
+        h.* = lower;
+    }
+    return parser.bindColumns(arena, expr, FileColumns{ .gpa = arena, .header = header, .data = data, .start = hinfo.data_start, .opts = opts });
 }
 
 fn distinctAsGroupBy(query: parser.Query) bool {
@@ -2598,11 +2645,12 @@ const JoinStaging = struct {
 /// still pick one of two "dept" columns after the join is flattened.
 fn executeJoinImpl(
     allocator: Allocator,
-    query: parser.Query,
+    parsed: parser.Query,
     output_file: std.fs.File,
     opts: options_mod.Options,
     staging: ?JoinStaging,
 ) !void {
+    var query = parsed;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -2792,6 +2840,33 @@ fn executeJoinImpl(
         }
     }
 
+    if (query.where_expr) |we| if (parser.hasNamedValues(we)) {
+        const JoinColumns = struct {
+            aa: Allocator,
+            map: std.StringHashMap(usize),
+            ranges: []const AliasRange,
+            query: *const parser.Query,
+            opts: options_mod.Options,
+
+            pub fn index(self: @This(), name: []const u8) ?usize {
+                return self.map.get(name);
+            }
+
+            pub fn isText(self: @This(), midx: usize) bool {
+                for (self.ranges, 0..) |ar, ri| {
+                    if (midx < ar.start or midx >= ar.start + ar.width) continue;
+                    const path = if (ri == 0) self.query.file_path else self.query.joins[ri - 1].right_file;
+                    const f = std.fs.cwd().openFile(path, .{}) catch return false;
+                    defer f.close();
+                    const col = midx - ar.start;
+                    const is_text = text_columns.sampleFileColumns(self.aa, f, self.opts, @intCast(ri), &.{col}) catch return false;
+                    return text_columns.columnIsText(is_text, col);
+                }
+                return false;
+            }
+        };
+        query.where_expr = try parser.bindColumns(aa, we, JoinColumns{ .aa = aa, .map = col_map, .ranges = alias_ranges, .query = &query, .opts = opts });
+    };
     if (query.where_expr) |we| try parser.validateWhereExprColumnsMap(we, col_map);
 
     var where_merged_idx: ?usize = null;
@@ -3210,10 +3285,11 @@ fn executeJoinImpl(
 /// Execute query from stdin
 fn executeFromStdin(
     allocator: Allocator,
-    query: parser.Query,
+    parsed: parser.Query,
     output_file: std.fs.File,
     opts: options_mod.Options,
 ) !void {
+    var query = parsed;
     const stdin = if (builtin.os.tag == .windows)
         std.fs.File{ .handle = try std.os.windows.GetStdHandle(std.os.windows.STD_INPUT_HANDLE) }
     else
@@ -3317,6 +3393,64 @@ fn executeFromStdin(
     // Write output header
     try writer.writeHeader(output_header.items, opts.no_header);
 
+    // Rows read ahead of the loop below.
+    var ahead = std.ArrayListUnmanaged([][]u8){};
+    var ahead_next: usize = 0;
+    defer {
+        for (ahead.items[ahead_next..]) |r| reader.freeRecord(r);
+        ahead.deinit(allocator);
+    }
+    var bound = std.heap.ArenaAllocator.init(allocator);
+    defer bound.deinit();
+    if (query.where_expr) |we| if (parser.hasNamedValues(we)) {
+        // Two columns compare by their types, and those take the rows a file
+        // is typed by: read them first and keep them.
+        const Ahead = struct {
+            header: []const []u8,
+            first: ?[]const []const u8,
+            reader: *csv.CsvReader,
+            rows: *std.ArrayListUnmanaged([][]u8),
+            gpa: Allocator,
+            failed: *?anyerror,
+
+            pub fn index(self: @This(), name: []const u8) ?usize {
+                for (self.header, 0..) |h, i| if (std.mem.eql(u8, h, name)) return i;
+                return null;
+            }
+
+            fn textIn(row: []const []const u8, col: usize) bool {
+                return col < row.len and row[col].len > 0 and !csv.sniffsAsNumber(row[col]);
+            }
+
+            pub fn isText(self: @This(), col: usize) bool {
+                while (self.rows.items.len < text_columns.sample_rows) {
+                    const r = self.reader.readRecord() catch |err| {
+                        self.failed.* = err;
+                        return false;
+                    } orelse break;
+                    self.rows.append(self.gpa, r) catch |err| {
+                        self.reader.freeRecord(r);
+                        self.failed.* = err;
+                        return false;
+                    };
+                }
+                if (self.first) |r| if (textIn(r, col)) return true;
+                for (self.rows.items) |r| if (textIn(r, col)) return true;
+                return false;
+            }
+        };
+        var failed: ?anyerror = null;
+        query.where_expr = try parser.bindColumns(bound.allocator(), we, Ahead{
+            .header = lower_header,
+            .first = first_data,
+            .reader = &reader,
+            .rows = &ahead,
+            .gpa = allocator,
+            .failed = &failed,
+        });
+        if (failed) |err| return err;
+    };
+
     if (query.where_expr) |we| try parser.validateWhereExprColumns(we, lower_header);
 
     // OPTIMIZATION: Find WHERE column index for fast lookup (avoid HashMap in hot path)
@@ -3359,7 +3493,10 @@ fn executeFromStdin(
             pending_first = null;
             break :blk p;
         } else blk: {
-            const r = (try reader.readRecord()) orelse break;
+            const r = if (ahead_next < ahead.items.len) next: {
+                ahead_next += 1;
+                break :next ahead.items[ahead_next - 1];
+            } else (try reader.readRecord()) orelse break;
             owned_rec = r;
             break :blk r;
         };
@@ -3721,6 +3858,16 @@ const CaseWhenSpec = struct {
     comp: parser.Comparison, // comparison operator + values (column field unused at eval time)
     then_val: CaseWhenValue, // value to accumulate when condition is true
     else_val: CaseWhenValue, // value to accumulate when condition is false
+    columns: ?parser.ColumnComparison = null, // in place of comp when its value is a column
+
+    /// The value this row adds.
+    inline fn value(self: *const CaseWhenSpec, record: []const []const u8) f64 {
+        const holds = if (self.columns) |cc|
+            cc.evalDirect(record) == true
+        else
+            parser.compareValues(self.comp, if (self.cond_col_idx < record.len) record[self.cond_col_idx] else "");
+        return if (holds) self.then_val.resolve(record) else self.else_val.resolve(record);
+    }
 };
 
 /// Compact per-group accumulator using flat arrays instead of HashMaps.
@@ -4060,6 +4207,7 @@ pub fn describeError(err: anyerror) ?[]const u8 {
         error.UnsupportedCaseExpression => "this CASE expression is not supported",
         error.UnsupportedHavingComparesTwoAggregates => "HAVING cannot compare two aggregates with each other",
         error.ArithmeticExpressionsNotSupported => "arithmetic is not supported in this position",
+        error.UnsupportedWhereFunction => "WHERE cannot compare a column with a function call",
         error.NegativeLimitNotAllowed => "LIMIT cannot be negative",
         error.NegativeOffsetNotAllowed => "OFFSET cannot be negative",
         error.StrictModeNonNumericValue => "--strict: a non-numeric value was compared as a number",
@@ -4226,7 +4374,7 @@ fn looksLikeFunctionCall(s: []const u8) bool {
 fn collectComparisons(expr: parser.Expression, out: *std.ArrayListUnmanaged(parser.Comparison), allocator: Allocator) !void {
     switch (expr) {
         .comparison => |c| try out.append(allocator, c),
-        .scalar_comparison, .arith_comparison => {},
+        .scalar_comparison, .arith_comparison, .column_comparison => {},
         .binary => |b| {
             try collectComparisons(b.left, out, allocator);
             try collectComparisons(b.right, out, allocator);
@@ -4328,6 +4476,7 @@ fn parseCaseAggCall(
     allocator: Allocator,
     expr: []const u8,
     column_map: std.StringHashMap(usize),
+    cols: FileColumns,
 ) !?struct { func_type: aggregation.AggregateType, case_spec: CaseWhenSpec } {
     const t = std.mem.trim(u8, expr, &std.ascii.whitespace);
     // Outer call: FUNCNAME(...)
@@ -4387,6 +4536,20 @@ fn parseCaseAggCall(
         comp.deinit(allocator);
         return error.ColumnNotFound;
     };
+    const columns: ?parser.ColumnComparison = if (parser.hasNamedValues(cond_expr)) blk: {
+        errdefer comp.deinit(allocator);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var cc = switch (try parser.bindColumns(arena.allocator(), cond_expr, cols)) {
+            .comparison => break :blk null,
+            .column_comparison => |cc| cc,
+            else => return error.UnsupportedCaseExpression, // BETWEEN or IN with a column
+        };
+        // Read by position only, and the names go with the arena.
+        cc.left = "";
+        cc.right = "";
+        break :blk cc;
+    } else null;
 
     return .{
         .func_type = func_type,
@@ -4395,6 +4558,7 @@ fn parseCaseAggCall(
             .comp = comp,
             .then_val = then_val,
             .else_val = else_val,
+            .columns = columns,
         },
     };
 }
@@ -5369,7 +5533,7 @@ fn executeScalarAgg(
 
         // CASE WHEN: check before parseAggregateFunc
         if (std.ascii.indexOfIgnoreCase(effective_col, "CASE") != null) cw_blk: {
-            if (try parseCaseAggCall(allocator, effective_col, column_map)) |cw_result| {
+            if (try parseCaseAggCall(allocator, effective_col, column_map, .{ .gpa = allocator, .header = lower_header, .data = data, .start = hinfo.data_start, .opts = opts })) |cw_result| {
                 const alias = if (sa.alias) |ua|
                     try allocator.dupe(u8, ua)
                 else
@@ -5718,8 +5882,7 @@ fn executeScalarAgg(
                     },
                     .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
                         if (spec.case_when) |cw| {
-                            const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
-                            const val = if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
+                            const val = cw.value(record);
                             if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
                             accum.sum_counts[i] += 1;
                             if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
@@ -6184,8 +6347,7 @@ const GroupLayout = struct {
 /// The number a numeric aggregate takes from a record, null if it has none.
 inline fn aggNumber(spec: AggSpec, record: []const []const u8) ?f64 {
     if (spec.case_when) |cw| {
-        const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
-        return if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
+        return cw.value(record);
     }
     if (spec.col_idx) |c| return if (c < record.len) parseNumericFast(record[c]) catch null else null;
     if (spec.arith) |ex| return ex.eval(record);
@@ -6871,8 +7033,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     },
                     .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
                         if (spec.case_when) |cw| {
-                            const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
-                            const val = if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
+                            const val = cw.value(record);
                             if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
                             ctx.partial_accum.sum_counts[i] += 1;
                             if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
@@ -7013,8 +7174,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     },
                     .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
                         if (spec.case_when) |cw| {
-                            const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
-                            const val = if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
+                            const val = cw.value(record);
                             if (!needsVariance(spec.func_type)) sumAdd(ctx.partial_accum.sums, ctx.partial_accum.sum_comps, i, val);
                             ctx.partial_accum.sum_counts[i] += 1;
                             if (needsVariance(spec.func_type)) welfordAdd(ctx.partial_accum.means, ctx.partial_accum.sum_sqs, ctx.partial_accum.sum_counts[i], i, val);
@@ -7107,6 +7267,7 @@ const GroupRowMaker = struct {
     /// Names HAVING may use, and where each one's value comes from.
     having: std.StringHashMap([]const u8),
     having_from: std.ArrayListUnmanaged(HavingFrom) = .empty,
+    having_expr: ?parser.Expression = null,
 
     const HavingFrom = struct { value: *[]const u8, col: ?usize = null, agg: usize = 0 };
 
@@ -7135,6 +7296,20 @@ const GroupRowMaker = struct {
             try self.addName(try std.ascii.allocLowerString(a, splitAlias(col).expr), false, .{ .value = undefined, .col = i });
         }
         for (out.having_extra) |e| try self.addName(e.text, false, .{ .value = undefined, .agg = e.idx });
+        // "HAVING spent > budget": two output columns.
+        self.having_expr = try parser.bindColumns(a, out.query.having_expr.?, struct {
+            names: *const std.StringHashMap([]const u8),
+
+            pub fn index(cols: @This(), name: []const u8) ?usize {
+                return if (cols.names.contains(name)) 0 else null; // read by name
+            }
+
+            // ponytail: compared by value: two text keys that look like
+            // numbers compare as numbers.
+            pub fn isText(_: @This(), _: usize) bool {
+                return false;
+            }
+        }{ .names = &self.having });
         return self;
     }
 
@@ -7173,7 +7348,7 @@ const GroupRowMaker = struct {
             // CASE WHEN over an aggregate (#113): the spec reads slot 0.
             .agg_case => |ac| scalar.eval(ac.spec, &.{self.aggs[ac.agg_idx]}, a),
         };
-        if (out.query.having_expr) |expr| {
+        if (self.having_expr) |expr| {
             for (self.having_from.items) |f| f.value.* = if (f.col) |c| self.row[c] else self.aggs[f.agg];
             if (!parser.evaluate(expr, self.having)) return null;
         }
@@ -7589,6 +7764,7 @@ fn executeGroupBy(
     var agg_specs = std.ArrayListUnmanaged(AggSpec){};
     defer {
         for (agg_specs.items) |spec| {
+            if (spec.case_when) |cw| cw.comp.deinit(allocator);
             allocator.free(spec.alias);
             if (spec.func_type == .group_concat) allocator.free(spec.sep);
             if (spec.arith) |e| e.deinit(allocator);
@@ -7636,7 +7812,7 @@ fn executeGroupBy(
 
             // CASE WHEN: check before parseAggregateFunc
             if (std.ascii.indexOfIgnoreCase(effective_col, "CASE") != null) cw_blk: {
-                if (try parseCaseAggCall(allocator, effective_col, column_map)) |cw_result| {
+                if (try parseCaseAggCall(allocator, effective_col, column_map, .{ .gpa = allocator, .header = lower_header, .data = data, .start = hinfo.data_start, .opts = opts })) |cw_result| {
                     const alias = if (sa.alias) |ua|
                         try allocator.dupe(u8, ua)
                     else
@@ -14386,4 +14562,141 @@ test "JOIN applies ORDER BY, DISTINCT, OFFSET and LIMIT" {
             }
         }
     }
+}
+
+test "WHERE compares two columns, not a column and the name of one" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // ids 9007199254740992 and ...993 are one double; "10" and "9" are text
+    // in t and u; First Name is a number column.
+    const data =
+        "id,x,y,b1,b2,t,u,First Name\n" ++
+        "1,5,3,9007199254740993,9007199254740992,a,b,5\n" ++
+        "2,3,5,9007199254740992,9007199254740992,10,9,1\n" ++
+        "3,,5,1,2,b,b,\n" ++
+        "4,4,,3,2,,a,4\n" ++
+        "5,10,9,1,1,ab,a%,7\n" ++
+        "6,7,7,2,1,y,x,7\n";
+    const cases = [_][2][]const u8{
+        .{ "x > y", "1 5" },
+        .{ "x>y", "1 5" },
+        .{ "X > (Y)", "1 5" },
+        .{ "x = \"y\"", "6" },
+        .{ "x != `y`", "1 2 5" },
+        .{ "x <= [y]", "2 6" },
+        .{ "NOT x > y", "2 6" }, // empty is unknown, either way
+        .{ "x = `First Name`", "1 4 6" },
+        .{ "x = \"First Name\"", "1 4 6" },
+        .{ "b1 > b2", "1 4 6" },
+        .{ "t > u", "6 5" }, // "10" < "9": both columns are text
+        .{ "t = 'y'", "6" },
+        .{ "t = y", "" }, // the column y, not the text
+        .{ "t = b", "3" }, // no such column: text
+        .{ "t LIKE u", "3 5" },
+        .{ "t NOT LIKE u", "1 2 6" },
+        .{ "x BETWEEN y AND 9", "1 6" },
+        .{ "x NOT BETWEEN y AND 9", "2 5" },
+        .{ "x NOT BETWEEN 4 AND 7", "2 5" },
+        .{ "x IN (y, 3)", "2 6" },
+        .{ "x NOT IN (y, 3)", "1 5" },
+        .{ "x > y AND t = 'a' OR x = y", "1 6" },
+        .{ "x > y + 1", "1" },
+        .{ "x > -y", "1 2 5 6" },
+        .{ "NOT x + 1 > y", "2" },
+        .{ "x = NULL", "" },
+        .{ "x != NULL", "" },
+        .{ "x IN (NULL, 3)", "2" },
+        .{ "x NOT IN (NULL, 3)", "" },
+        .{ "t = DATE 'a'", "1" },
+    };
+    for (cases) |c| {
+        const sql = try std.fmt.allocPrint(allocator, "SELECT id FROM '{{s}}' WHERE {s}", .{c[0]});
+        defer allocator.free(sql);
+        const out = try runQueryForTest(allocator, &tmp, data, sql);
+        defer allocator.free(out);
+        var want = std.ArrayList(u8){};
+        defer want.deinit(allocator);
+        try want.appendSlice(allocator, "id\n");
+        // In file order.
+        for ("123456") |id| if (std.mem.indexOfScalar(u8, c[1], id) != null) try want.appendSlice(allocator, &.{ id, '\n' });
+        std.testing.expectEqualStrings(want.items, out) catch |err| {
+            std.debug.print("WHERE {s}\n", .{c[0]});
+            return err;
+        };
+    }
+    const errors = [_]struct { where: []const u8, err: anyerror }{
+        .{ .where = "t = UPPER(u)", .err = error.UnsupportedWhereFunction },
+        .{ .where = "x = `No Such`", .err = error.ColumnNotFound },
+        .{ .where = "x BETWEEN y - 1 AND 9", .err = error.ArithmeticExpressionsNotSupported },
+        .{ .where = "x IN (y + 1, 9)", .err = error.ArithmeticExpressionsNotSupported },
+    };
+    for (errors) |c| {
+        const sql = try std.fmt.allocPrint(allocator, "SELECT id FROM '{{s}}' WHERE {s}", .{c.where});
+        defer allocator.free(sql);
+        try std.testing.expectError(c.err, runQueryForTest(allocator, &tmp, data, sql));
+    }
+}
+
+test "two columns compare in GROUP BY, CASE, HAVING and a JOIN" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "id,w,t\n1,4,a\n2,4,z\n3,1,b\n4,,c\n" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    const data = "id,g,x,y,t\n1,a,5,3,a\n2,a,3,5,b\n3,b,,5,b\n4,b,4,1,c\n";
+    const cases = [_][2][]const u8{
+        .{ "SELECT g, COUNT(*) AS n FROM '{s}' WHERE x > y GROUP BY g", "g,n\na,1\nb,1\n" },
+        .{ "SELECT SUM(CASE WHEN x > y THEN 1 ELSE 0 END) AS n FROM '{s}'", "n\n2\n" },
+        .{ "SELECT g, SUM(CASE WHEN x <= y THEN 10 ELSE 1 END) AS n FROM '{s}' GROUP BY g", "g,n\na,11\nb,2\n" },
+        .{ "SELECT g, SUM(x) AS sx, SUM(y) AS sy FROM '{s}' GROUP BY g HAVING sx < sy", "g,sx,sy\nb,4,6\n" },
+        .{ "SELECT DISTINCT g FROM '{s}' WHERE x < y", "g\na\n" },
+        .{ "SELECT id FROM '{s}' WHERE x > y ORDER BY id DESC", "id\n4\n1\n" },
+        .{ "SELECT l.id FROM '{s}' l JOIN '{r}' r ON l.id = r.id WHERE l.x > r.w", "id\n1\n" },
+        .{ "SELECT l.id FROM '{s}' l JOIN '{r}' r ON l.id = r.id WHERE l.t = r.t AND l.x + 1 > y", "id\n1\n4\n" },
+        .{ "SELECT l.id FROM '{s}' l LEFT JOIN '{r}' r ON l.id = r.id WHERE w BETWEEN x AND y", "id\n2\n" },
+        .{ "SELECT l.g, COUNT(*) AS n FROM '{s}' l JOIN '{r}' r ON l.id = r.id WHERE l.x < r.w GROUP BY l.g", "g,n\na,1\n" },
+    };
+    for (cases) |c| {
+        const sql = try std.mem.replaceOwned(u8, allocator, c[0], "{r}", rp);
+        defer allocator.free(sql);
+        const out = try runQueryForTest(allocator, &tmp, data, sql);
+        defer allocator.free(out);
+        std.testing.expectEqualStrings(c[1], out) catch |err| {
+            std.debug.print("{s}\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
+test "a stream types the columns it compares by the rows a file would be typed by" {
+    // t and u look like numbers up to row 15,000: they are text, so "10" is
+    // before "9" from the first row on.
+    const allocator = std.testing.allocator;
+    var data = std.ArrayList(u8){};
+    defer data.deinit(allocator);
+    try data.appendSlice(allocator, "id,t,u\n");
+    for (0..30_000) |i| try data.writer(allocator).print("{d},{s},{s}\n", .{ i, if (i == 15_000) "x" else "10", if (i == 15_001) "a" else "9" });
+    const Ctx = struct {
+        fn go(alloc: Allocator) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var q = try parser.parse(alloc, "SELECT id FROM '-' WHERE t > u OR id = 29999");
+            defer q.deinit();
+            const out = try tmp.dir.createFile("out.csv", .{ .read = true });
+            defer out.close();
+            try execute(alloc, q, out, .{});
+            try out.seekTo(0);
+            const got = try out.readToEndAlloc(alloc, 4096);
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings("id\n15000\n29999\n", got);
+        }
+    };
+    try withStdinContent(data.items, Ctx.go, .{allocator});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try runQueryForTest(allocator, &tmp, data.items, "SELECT id FROM '{s}' WHERE t > u OR id = 29999");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("id\n15000\n29999\n", out);
 }

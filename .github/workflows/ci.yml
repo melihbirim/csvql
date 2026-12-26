@@ -212,6 +212,11 @@ jobs:
     - name: Run late-text differential
       run: python3 bench/verify_late_text.py --seed 1
 
+    # A column on the right of a comparison (x > y, BETWEEN lo AND hi, IN,
+    # HAVING a > b) was compared as the text of its name. About 30s.
+    - name: Run column-comparison differential
+      run: python3 bench/verify_columns.py --seed 1
+
   # The N-API addon — built AND executed on every platform we publish for.
   #
   # This job exists because of #149: the npm package shipped a binding that

@@ -268,8 +268,9 @@ const Parser = struct {
             return p.node(.{ .num = n });
         }
         if (std.ascii.isAlphabetic(c) or c == '_') {
-            // 0x1F is a space inside a quoted identifier (parser.ident_space).
-            while (p.i < p.s.len and (std.ascii.isAlphanumeric(p.s[p.i]) or p.s[p.i] == '_' or p.s[p.i] == 0x1F)) p.i += 1;
+            // 0x1F is a space inside a quoted identifier (parser.ident_space);
+            // a dot is in `alias.col`.
+            while (p.i < p.s.len and (std.ascii.isAlphanumeric(p.s[p.i]) or p.s[p.i] == '_' or p.s[p.i] == 0x1F or p.s[p.i] == '.')) p.i += 1;
             const name = p.s[start..p.i];
             if (p.peek() == '(') {
                 // A call is only meaningful when a hook resolves it.
@@ -298,7 +299,7 @@ const Parser = struct {
 };
 
 /// Index of the ')' matching the '(' at `open`, skipping quoted text.
-fn matchParen(s: []const u8, open: usize) ?usize {
+pub fn matchParen(s: []const u8, open: usize) ?usize {
     var depth: usize = 0;
     var quote: u8 = 0;
     var i = open;

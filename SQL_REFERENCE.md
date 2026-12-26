@@ -12,10 +12,12 @@ Full syntax reference and runnable examples for every SQL feature csvql supports
 | **Input files** | `.csv`, `.tsv` and `.xlsx`. The delimiter is `,` unless you pass `-d`, so a TSV needs `-d '\t'`; the file extension does not pick it. `.xlsx` reads the first worksheet only, entirely in memory: formulas give their saved value, dates come out as `YYYY-MM-DD`. Other sheets, `.xls` and `.xlsb` are not supported |
 | **FROM**      | `FROM 'file.csv'` or `FROM -` (stdin); optional table alias — `FROM 'file.csv' AS t` or bare `FROM 'file.csv' t`, reference columns as `t.col` |
 | **WHERE**     | `=`, `!=`, `>`, `>=`, `<`, `<=`. An unquoted number compares numerically when the field parses as a number, so `code = 7` matches `7`, `007` and `7.0`. A single-quoted literal is text for `=` and `!=`: `code = '007'` matches only `007`. `<`, `>`, `<=`, `>=` and `BETWEEN` compare numerically whenever both sides parse, quoted or not, so `salary > '50000'` is a numeric comparison |
+| **Column on the right** | `WHERE spent > budget`, `BETWEEN low AND high`, `IN (a, b)`, `LIKE pattern_col`, `HAVING s1 > s2` on output names, across a `JOIN` (`a.x > b.y`) and in `CASE WHEN` inside an aggregate. A bare or double-quoted word is the column of that name; if there is none it is text, so `city = Paris` works and a mistyped column gives no error (DuckDB gives one). Write text in single quotes. Two numbers compare as numbers, two text columns byte by byte (`'10' < '9'`), and an empty field on either side matches nothing. The left side must be a column: write `y < 5`, not `5 > y`. Arithmetic is supported beside `=`, `<`, `>` and the like, not inside `BETWEEN` or `IN`; a function call on the right is an error |
+| **NULL and typed literals** | `x = NULL` and `x != NULL` match nothing, as in SQL; use `IS NULL`. `DATE '2025-01-31'` and `TIMESTAMP '...'` are read as the text in the quotes |
 | **Modulo**    | `WHERE col % n = val` — integer remainder test in WHERE (also `MOD(col, n)` as a SELECT expression) |
 | **LIKE / NOT LIKE** | `WHERE col LIKE 'pattern'`, `WHERE col NOT LIKE 'pattern'` — `%` any sequence, `_` any single character (one UTF-8 character, so `'Z_rich'` matches `Zürich`) |
 | **ILIKE / NOT ILIKE** | `WHERE col ILIKE 'pattern'`, `WHERE col NOT ILIKE 'pattern'` — same as LIKE but case-insensitive (ASCII letters) |
-| **BETWEEN**   | `WHERE col BETWEEN low AND high` — inclusive numeric or string range    |
+| **BETWEEN**   | `WHERE col [NOT] BETWEEN low AND high` — inclusive numeric or string range |
 | **IN / NOT IN** | `WHERE col IN ('a', 'b', 'c')`, `WHERE col NOT IN ('a', 'b')` — membership test and its negation |
 | **IN (subquery)** | `WHERE col IN (SELECT col FROM 'other.csv' WHERE ...)` — non-correlated, subquery must select exactly one column (also `NOT IN`); see [CORRECTNESS.md](CORRECTNESS.md#subqueries) |
 | **IS NULL**   | `WHERE col IS NULL` / `WHERE col IS NOT NULL` — empty-field test; also usable as a SELECT expression (`SELECT col IS NOT NULL AS has_val`), returns `true`/`false` |
@@ -183,6 +185,10 @@ csvql "SELECT t.name, t.salary FROM 'data.csv' AS t WHERE t.salary > 100000"
 ```bash
 # Comparison operators
 csvql "SELECT name, salary FROM 'data.csv' WHERE salary > 80000"
+
+# Two columns of the same row
+csvql "SELECT project FROM 'projects.csv' WHERE spent > budget"
+csvql "SELECT id FROM 'orders.csv' WHERE shipped_date NOT BETWEEN order_date AND due_date"
 
 # BETWEEN — inclusive range (numeric or string)
 csvql "SELECT name, salary FROM 'data.csv' WHERE salary BETWEEN 50000 AND 80000"
