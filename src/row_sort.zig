@@ -1079,8 +1079,11 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
     defer tmp.cleanup();
     const f = try tmp.dir.createFile("out.csv", .{ .read = true });
     defer f.close();
-    const vs = ValuesSource{ .n = 2, .delimiter = ',' };
-    try writeMergedRuns(gpa, &runs, &keys, vs.source(), .all, 4, f);
+    var writer = csv.RecordWriter.init(f, .{});
+    defer writer.deinit();
+    const vs = ValuesSource{ .n = 2, .writer = &writer };
+    try writeMergedRuns(gpa, &runs, &keys, vs.source(), .all, 4, &writer);
+    try writer.flush();
     try f.seekTo(0);
     const got = try f.readToEndAlloc(gpa, 64 << 20);
     defer gpa.free(got);
