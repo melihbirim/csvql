@@ -75,7 +75,7 @@ Two intentional differences, found via differential testing against DuckDB (see 
 | `LENGTH(col)` on a unicode string | Byte length (UTF-8 bytes) | Character count (codepoints) |
 | `LEFT(col, n)` / `RIGHT(col, n)` on a unicode string | `n` counts bytes; a character that would be split is dropped | `n` counts codepoints |
 | `POSITION` / `INSTR` after a unicode character | The index counts bytes | The index counts codepoints |
-| Empty CSV field | Stays an empty string in output and in `GROUP BY`; in `WHERE` it behaves like `NULL` (no comparison, `!=`, `NOT` or `NOT IN` matches it; `IS NULL` and `= ''` do) | Inferred as `NULL` |
+| Empty CSV field | Stays an empty string in output and in `GROUP BY`; in `WHERE` it behaves like `NULL` (no comparison, `!=`, `NOT` or `NOT IN` matches it, and neither does a `JOIN` key; `IS NULL` and `= ''` do) | Inferred as `NULL` |
 | `MODE(col)` with several equally frequent values | The smallest value | Not specified |
 | `DATEDIFF('hour'/'minute'/etc, a, b)` on a non-exact interval | Fractional (e.g. `8.5` hours) | Truncated to whole units (e.g. `8`) |
 | A row with fewer or more fields than the header | Padded with empty fields or truncated, silently. `--strict` makes it an error (exit 3) naming the first such line | Error by default; padded only with `null_padding` or `ignore_errors` |
@@ -362,7 +362,9 @@ csvql "SELECT name FROM 'data.tsv'" -d '\t'
 **Join notes:**
 - Table aliases are required when using qualified column references (`alias.col`)
 - Unqualified column names are resolved from the left table first, then the right
-- The right table is fully loaded into memory (build side); the left table is streamed (probe side)
+- The right table is indexed in memory (the hash and place of each row, not the rows themselves); the left table is streamed. Put the smaller file on the right
+- An empty join key matches nothing, not even another empty key: it is NULL, as in SQL. A `LEFT JOIN` still keeps the row
+- Without `ORDER BY`, rows come out in the left table's order
 
 ## Simple Mode
 

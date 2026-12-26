@@ -76,7 +76,7 @@ Row counts verified identical to DuckDB. Run the benchmark yourself: [`bench/ben
 | `3-table JOIN` (2M × 6 × 3)                    | 0.058s     | 3.294s  | **57x**   |
 | `4-table JOIN` (2M × 6 × 3 × 6)               | 0.076s     | 3.948s  | **52x**   |
 
-The base table is memory-mapped, split into line-aligned chunks, and probed against the right-side hash maps across all cores in parallel — output order in a join is undefined, so each worker streams its matches straight out with no merge step. Combined with cat-speed CSV reading (DuckDB spends most of a join parsing the CSV), joins that used to be roughly on par are now a clear win. Byte-for-byte verified against DuckDB in [`bench/verify_correctness.sh`](bench/verify_correctness.sh).
+The base table is memory-mapped, split into line-aligned chunks, and probed against an index of the right table's rows across all cores in parallel; workers write their chunks in turn, so rows come out in the base table's order. Combined with cat-speed CSV reading (DuckDB spends most of a join parsing the CSV), joins that used to be roughly on par are now a clear win. Byte-for-byte verified against DuckDB in [`bench/verify_correctness.sh`](bench/verify_correctness.sh).
 
 ## WHERE col IN (subquery)
 
