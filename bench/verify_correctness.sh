@@ -147,8 +147,8 @@ check() {
 # DuckDB involved. This is the shape that catches the #139 class of bug: a
 # parallel scan losing quote state across an internal IO-buffer boundary,
 # where COUNT(*) still comes out right but a numeric WHERE filter silently
-# undercounts. --threads 1 takes the sequential/mmap path that reads the
-# whole file in one mapping (no buffer-boundary chunking), so any divergence
+# undercounts. --threads 1 reads the whole file in one piece (no chunk
+# boundaries), so any divergence
 # from the auto-threaded run is a real parallel-path bug, not an oracle
 # disagreement.
 check_self() {

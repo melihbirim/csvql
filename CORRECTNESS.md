@@ -65,7 +65,7 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   quoted values, literal quotes inside unquoted fields (`ab""c`), blank lines and
   columns DuckDB types as text though most values parse as numbers (zero-padded,
   `n/a`), integers written in binary and hex (`0b101`, `0x1f`) and decimals with
-  `nan`, sized for each execution path (under 5 MB, 5 to 10 MB, over 10 MB), and
+  `nan`, sized for each execution path (up to 1 MiB, 1 to 10 MiB, over 10 MiB), and
   compares 46 queries (scalar and `GROUP BY` aggregates, text `MIN`/`MAX`,
   `DISTINCT`, filters on quoted values, projections, full and top-N sorts, sorts of
   those text columns, `NULL` ordering with and without `NULLS FIRST`, text top-N
@@ -73,7 +73,7 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   and sorts over the binary and NaN columns). Three one-column files with blank lines get 8
   more, since a blank line is a row there. All at `--threads 1`, `3` and the
   default against DuckDB, and every ordered query once more reading the file from
-  stdin: 552 comparisons per seed. Run against the builds before
+  a pipe: 684 comparisons per seed. Run against the builds before
   #334, #338, #339, #342, #343, #344, #345, #346, #349 and the stdin `ORDER BY` fix it fails on
   each of those bugs.
   `python3 bench/verify_messy.py --seed N --keep DIR` keeps the files to reproduce.
@@ -82,7 +82,7 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   `HAVING a > b`, `CASE WHEN x > y`, `a.x > b.x` in a `JOIN`). Until this script every
   generated value was a literal, and csvql up to 3.3.1 compared `x` with the *text* `y`:
   no error, wrong rows. 210 random queries per seed over three file sizes, at 1 thread, at
-  the default and from stdin; the columns hold empty fields, ids past 2^53, `nan`, dates,
+  the default and from a pipe; the columns hold empty fields, ids past 2^53, `nan`, dates,
   numbers as text and quoted fields.
 
 ## Oracle methodology
@@ -229,7 +229,7 @@ DuckDB types a CSV column from its first 20,480 rows. A later value that isn't a
 number (`x`, or a zero-padded `007`) makes `read_csv(..., sample_size=-1)` type the
 whole column as text, and the default `read_csv` errors. csvql samples the same rows,
 then checks every value it is about to compare as a number: ORDER BY keys (sequential,
-mmap, parallel, stdin and JOIN), MIN/MAX, and GROUP BY / DISTINCT keys under ORDER BY.
+parallel, pipe and JOIN), MIN/MAX, and GROUP BY / DISTINCT keys under ORDER BY.
 The first text value stops the query before any row is written, and it runs again with
 that column as text. On the 1 GB benchmark file this costs nothing measurable. `bench/verify_late_text.py`
 (per PR) compares 147 queries with DuckDB's `read_csv(..., sample_size=-1)` across every

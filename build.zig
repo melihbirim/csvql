@@ -327,7 +327,6 @@ pub fn build(b: *std.Build) void {
         "arith", // price * qty, SUM(price * qty)
         "xlsx", // zip, shared strings, date serials
         "bulk_csv", // TooManyColumns, etc.
-        "mmap_engine", // DISTINCT, ORDER BY, scan paths
         "simd", // parseIntFast, stringsEqualFast, parseCSVFields
         "arena_buffer", // grow/realloc, JSON escaping
         "file_map", // mmap on POSIX, MapViewOfFile on Windows

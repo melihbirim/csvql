@@ -15,6 +15,7 @@
 //! a shard the rows go to rising slots. That is what makes `Shards.absorb`
 //! cheap: one lock for a few hundred rows, with their memory asked for ahead.
 const std = @import("std");
+const file_map = @import("file_map.zig");
 const fast_sort = @import("fast_sort.zig");
 const TextCode = @import("text_code.zig").TextCode;
 const Allocator = std.mem.Allocator;
@@ -155,6 +156,7 @@ pub const Table = struct {
         var len = @max(min_slots, self.slots.len + self.slots.len / 2);
         while (len / 5 * 4 < want) len += len / 2;
         const new = try self.slotAllocator(len).alloc(Slot, len);
+        file_map.hugePages(std.mem.sliceAsBytes(new));
         @memset(new, .{});
         const old = self.slots;
         self.slots = new;

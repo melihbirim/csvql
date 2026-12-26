@@ -2,7 +2,6 @@ const std = @import("std");
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
 const bulk_csv = @import("bulk_csv.zig");
-const mmap_engine = @import("mmap_engine.zig");
 const parallel_mmap = @import("parallel_mmap.zig");
 const fast_count = @import("fast_count.zig");
 const DistinctRows = @import("distinct_rows.zig").DistinctRows;
@@ -349,64 +348,6 @@ pub const parseQuery = parser.parse;
 /// Re-export Query type for the same reason.
 pub const Query = parser.Query;
 
-/// Return true when any SELECT column is a scalar function that needs per-row
-/// evaluation (UPPER, LOWER, TRIM, REVERSE, LENGTH, SUBSTR, ABS, SIGN, CEIL, FLOOR, MOD,
-/// COALESCE, CAST, STRFTIME).  Aggregate functions, SUBSTR-as-GROUP-BY-key,
-/// and CASE WHEN are handled by their own dedicated paths and are excluded.
-fn hasScalarSelectFunctions(query: parser.Query) bool {
-    if (query.all_columns) return false;
-    for (query.columns) |col| {
-        const sa = splitAlias(col);
-        const e = std.mem.trim(u8, sa.expr, &std.ascii.whitespace);
-        // Bare CASE WHEN (not wrapped in an aggregate) has no parens at all,
-        // so it needs the scalar path too — SUM(CASE WHEN ...) still starts
-        // with "SUM(" and is unaffected, that stays on the aggregate path (#105).
-        if (std.ascii.startsWithIgnoreCase(e, "case ")) return true;
-        // "col IS NULL" / "col IS NOT NULL" also has no parens. Without this
-        // check these silently fell through to the size-routed mmap/parallel
-        // paths on files > 5-10MB, which have no scalar-function support at
-        // all, giving ColumnNotFound instead of the correct true/false value.
-        if (sql_text.indexOfOutsideQuotes(e, " is null") != null or
-            sql_text.indexOfOutsideQuotes(e, " is not null") != null) return true;
-        // CURRENT_DATE and CURRENT_TIMESTAMP have no parens either, and the
-        // size-routed paths cannot evaluate them (#202).
-        if (datetime.matchClockKeyword(e)) |m| {
-            if (m.len == e.len) return true;
-        }
-        // price * qty: only the scalar path evaluates arithmetic. A column
-        // whose name contains an operator also lands here, which is harmless.
-        if (arith.hasTopLevelOp(e)) return true;
-        const open = std.mem.indexOf(u8, e, "(") orelse continue;
-        const fn_raw = std.mem.trim(u8, e[0..open], &std.ascii.whitespace);
-        // Skip empty (would be a syntax error anyway)
-        if (fn_raw.len == 0) continue;
-        // Aggregate + special functions handled elsewhere
-        if (std.ascii.eqlIgnoreCase(fn_raw, "count") or
-            std.ascii.eqlIgnoreCase(fn_raw, "sum") or
-            std.ascii.eqlIgnoreCase(fn_raw, "avg") or
-            std.ascii.eqlIgnoreCase(fn_raw, "min") or
-            std.ascii.eqlIgnoreCase(fn_raw, "max") or
-            std.ascii.eqlIgnoreCase(fn_raw, "count_distinct") or
-            std.ascii.eqlIgnoreCase(fn_raw, "group_concat") or
-            std.ascii.eqlIgnoreCase(fn_raw, "string_agg") or
-            std.ascii.eqlIgnoreCase(fn_raw, "median") or
-            std.ascii.eqlIgnoreCase(fn_raw, "quantile") or
-            std.ascii.eqlIgnoreCase(fn_raw, "mode") or
-            std.ascii.eqlIgnoreCase(fn_raw, "variance") or
-            std.ascii.eqlIgnoreCase(fn_raw, "var") or
-            std.ascii.eqlIgnoreCase(fn_raw, "var_pop") or
-            std.ascii.eqlIgnoreCase(fn_raw, "var_samp") or
-            std.ascii.eqlIgnoreCase(fn_raw, "stddev") or
-            std.ascii.eqlIgnoreCase(fn_raw, "stddev_pop") or
-            std.ascii.eqlIgnoreCase(fn_raw, "stddev_samp") or
-            std.ascii.eqlIgnoreCase(fn_raw, "std") or
-            std.ascii.eqlIgnoreCase(fn_raw, "round") or
-            std.ascii.startsWithIgnoreCase(fn_raw, "case")) continue;
-        return true;
-    }
-    return false;
-}
-
 /// Execute a SQL query on a CSV file
 /// Confine file access to `roots` when `--root` is set. `path` must resolve
 /// (via realpath, which collapses `..` and follows symlinks) to a location inside
@@ -414,7 +355,7 @@ fn hasScalarSelectFunctions(query: parser.Query) bool {
 /// Returns error.PathOutsideAllowedRoot on violation (or if the path can't resolve).
 pub fn ensurePathAllowed(allocator: Allocator, path: []const u8, roots: []const []const u8) !void {
     if (roots.len == 0) return;
-    if (std.mem.eql(u8, path, "-") or std.mem.eql(u8, path, "stdin")) return;
+    if (parser.isStdin(path)) return;
     const real = std.fs.realpathAlloc(allocator, path) catch return error.PathOutsideAllowedRoot;
     defer allocator.free(real);
     for (roots) |root| {
@@ -516,8 +457,7 @@ fn allowedColumns(allocator: Allocator, path: []const u8, opts: options_mod.Opti
 /// read (--mcp), and under --root only regular files, since opening a named
 /// pipe or a device blocks the server forever.
 fn ensureReadable(allocator: Allocator, path: []const u8, opts: options_mod.Options) !void {
-    const is_stdin = std.mem.eql(u8, path, "-") or std.mem.eql(u8, path, "stdin");
-    if (is_stdin) {
+    if (parser.isStdin(path)) {
         if (!opts.allow_stdin) return error.PathOutsideAllowedRoot;
         return;
     }
@@ -534,7 +474,7 @@ fn ensureReadable(allocator: Allocator, path: []const u8, opts: options_mod.Opti
 /// directly to Comparison.in_values. Reuses the full `execute()` (so
 /// aggregates/GROUP BY/HAVING/ORDER BY/DISTINCT inside the subquery all just
 /// work) by materializing its output to a temp file and reading it back —
-/// the same stage-to-temp-file pattern executeJoinThenAggregate already uses
+/// the same stage-to-temp-file pattern executeStagedJoin already uses
 /// below, not a special case invented for this.
 // Explicit anyerror (not inferred): this function calls resolveQuery() (to
 // resolve a nested IN-subquery inside this subquery, if any) which calls
@@ -542,7 +482,7 @@ fn ensureReadable(allocator: Allocator, path: []const u8, opts: options_mod.Opti
 // recursive cycle for nested subqueries. An inferred error set on any one
 // of these closes a loop the compiler can't resolve; note this is a
 // DIFFERENT cycle from the one execute() used to be part of (see the
-// comment in executeJoinThenAggregate) — execute() itself no longer
+// comment in executeStagedJoin) — execute() itself no longer
 // participates in subquery resolution at all (see resolveInSubqueries).
 fn runSubqueryForInList(allocator: Allocator, sql: []const u8, opts: options_mod.Options) anyerror![][]u8 {
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -698,8 +638,8 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
     // --strict: a row whose field count differs from the header is an error,
     // not a silently padded or truncated row (#300).
     if (opts.strict) {
-        try checkFieldCounts(query.file_path, opts.delimiter);
-        for (query.joins) |j| try checkFieldCounts(j.right_file, opts.delimiter);
+        if (!parser.isStdin(query.file_path)) try checkFieldCountsAt(allocator, query.file_path, opts);
+        for (query.joins) |j| try checkFieldCountsAt(allocator, j.right_file, opts);
     }
 
     // --deny-columns: refuse a query that names a denied column anywhere, and
@@ -716,7 +656,7 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
         // Simple mode has no SQL text to check, so it is refused outright.
         if (query.sql.len == 0 or deniedColumnIn(query.sql, opts.deny_columns) != null) return error.DeniedColumn;
         if (query.all_columns) {
-            if (query.joins.len > 0 or std.mem.eql(u8, query.file_path, "-") or std.mem.eql(u8, query.file_path, "stdin"))
+            if (query.joins.len > 0 or parser.isStdin(query.file_path))
                 return error.DeniedColumnSelectStar;
             star_cols = try allowedColumns(allocator, query.file_path, opts);
             query.columns = star_cols.?;
@@ -731,51 +671,66 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
     try rewriteDateParts(allocator, query.columns);
     try rewriteDateParts(allocator, query.group_by);
 
-    // Check if reading from stdin
-    const is_stdin = std.mem.eql(u8, query.file_path, "-") or std.mem.eql(u8, query.file_path, "stdin");
-
-    if (is_stdin) {
-        // Aggregates/GROUP BY need the same mmap-backed dispatch every file
-        // query uses (executeScalarAgg/executeGroupBy) — executeFromStdin
-        // never implemented them (#175). Spool stdin into a memory-backed
-        // scratch file (memfd on Linux; an immediately-unlinked temp file
-        // elsewhere — see memfile.zig — so no named file is ever left behind
-        // even under SIGKILL, #177) and pass the open handle straight to the
-        // aggregate dispatch instead of a path: nothing downstream ever
-        // reopens by path for this case, so the unlink is safe. Plain
-        // SELECT/WHERE-only stdin queries keep streaming through
-        // executeFromStdin in constant memory — spooling those too would
-        // regress exactly the large-pipe case that path exists for.
-        // (Materializing the whole input here still isn't the end state —
-        // see #176 for genuinely streaming aggregation with no spool at all.)
-        if (hasAggregates(query) or query.group_by.len > 0 or query.order_by != null) {
-            // ORDER BY needs every row before the first write, and
-            // executeFromStdin streams; aggregates need the dispatch every
-            // file query uses (#175). Spool once: a run that finds a late
-            // text column reads the spool again.
-            const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
-            defer spool.close();
-            try spoolStdinTo(spool);
-            return executeRetryingLateText(allocator, query, output_file, opts, spool);
-        }
-        // ORDER BY needs every row before the first write, and
-        // executeFromStdin streams: it wrote rows in input order. Spool
-        // and sort on the sequential engine, as a file would.
-        if (query.order_by != null) {
-            const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
-            defer spool.close();
-            try spoolStdinTo(spool);
-            if (hasScalarSelectFunctions(query))
-                try executeSequential(allocator, query, spool, output_file, opts)
-            else
-                try executeOnFile(allocator, query, spool, output_file, opts);
-            return;
-        }
-        try executeFromStdin(allocator, query, output_file, opts);
-        return;
-    }
+    if (parser.isStdin(query.file_path)) return executeStdin(allocator, query, try stdinFile(), output_file, opts);
 
     try executeRetryingLateText(allocator, query, output_file, opts, null);
+}
+
+fn stdinFile() !std.fs.File {
+    return .{ .handle = if (builtin.os.tag == .windows)
+        try std.os.windows.GetStdHandle(std.os.windows.STD_INPUT_HANDLE)
+    else
+        std.posix.STDIN_FILENO };
+}
+
+/// Whether standard input is a file, read from its start (`csvql ... < file`).
+fn isWholeFile(file: std.fs.File) bool {
+    if (builtin.os.tag == .windows) return false;
+    const st = file.stat() catch return false;
+    return st.kind == .file and (file.getPos() catch return false) == 0;
+}
+
+/// A query on `stdin`, which may be a pipe.
+fn executeStdin(allocator: Allocator, parsed: parser.Query, stdin: std.fs.File, output_file: std.fs.File, opts: options_mod.Options) !void {
+    var query = parsed;
+    if (query.joins.len > 0) {
+        // A JOIN opens its files by path.
+        const spool = try memfile.createMemoryBackedFileWithPath(allocator, "stdin_spool");
+        defer spool.cleanup(allocator);
+        defer spool.file.close();
+        try spoolTo(stdin, spool.file);
+        if (opts.strict) try checkFieldCounts(allocator, spool.file, opts);
+        query.file_path = @constCast(spool.path);
+        return executeRetryingLateText(allocator, query, output_file, opts, null);
+    }
+    if (isWholeFile(stdin)) {
+        if (opts.strict) try checkFieldCounts(allocator, stdin, opts);
+        return executeRetryingLateText(allocator, query, output_file, opts, stdin);
+    }
+    if (hasAggregates(query) or query.group_by.len > 0 or query.order_by != null) {
+        // These read a mapped file (#175) and may read it again, for a late
+        // text column. Copy the pipe into a memory-backed scratch file (memfd on
+        // Linux; an immediately-unlinked temp file elsewhere, see memfile.zig, so
+        // no named file is ever left behind even under SIGKILL, #177), passed
+        // on as the open handle: nothing downstream opens it by path.
+        const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
+        defer spool.close();
+        try spoolTo(stdin, spool);
+        if (opts.strict) try checkFieldCounts(allocator, spool, opts);
+        return executeRetryingLateText(allocator, query, output_file, opts, spool);
+    }
+    // The rest streams, in the memory of its longest record.
+    var reader = try bulk_csv.BulkCsvReader.initStream(allocator, stdin);
+    defer reader.deinit();
+    reader.delimiter = opts.delimiter;
+    var bound = std.heap.ArenaAllocator.init(allocator);
+    defer bound.deinit();
+    if (query.where_expr) |we| if (parser.hasNamedValues(we)) {
+        // Two columns compare by their types, those of the rows a file is
+        // typed by.
+        query.where_expr = try bindToData(bound.allocator(), we, try reader.peek(1 + text_columns.sample_rows), opts);
+    };
+    try executeSequential(allocator, query, &reader, output_file, opts);
 }
 
 /// Run the query; when a path finds text in a column the first 20,480 rows
@@ -842,6 +797,10 @@ fn bindToFile(arena: Allocator, expr: parser.Expression, path: []const u8, opts:
     if (size == 0) return error.EmptyFile;
     const data = try file_map.map(file, size);
     defer file_map.unmap(data);
+    return bindToData(arena, expr, data, opts);
+}
+
+fn bindToData(arena: Allocator, expr: parser.Expression, data: []const u8, opts: options_mod.Options) !parser.Expression {
     const hinfo = csv.resolveMmapHeader(arena, data, opts) catch |err| switch (err) {
         error.NoHeader => return expr, // a header alone: no row to compare
         else => return err,
@@ -864,10 +823,6 @@ fn distinctAsGroupBy(query: parser.Query) bool {
     if (!query.distinct) return false;
     return !query.all_columns or query.order_by != null;
 }
-
-/// A LIMIT up to this many rows without ORDER BY reads on one thread and stops
-/// early; a larger one is a parallel scan.
-const stream_limit = 100_000;
 
 /// DISTINCT without GROUP BY is GROUP BY every select column: the hash-based
 /// GROUP BY engine dedups in O(n). For `*` the list stays empty and
@@ -897,16 +852,11 @@ fn executeSpooled(allocator: Allocator, query: parser.Query, output_file: std.fs
     return executeOnFile(allocator, query, spool, output_file, opts);
 }
 
-/// Copy all of stdin into `dest` (a memory-backed scratch file), unbuffered
-/// beyond a plain read/write loop — this is a byte copy, not CSV parsing.
-fn spoolStdinTo(dest: std.fs.File) !void {
-    const stdin = if (builtin.os.tag == .windows)
-        std.fs.File{ .handle = try std.os.windows.GetStdHandle(std.os.windows.STD_INPUT_HANDLE) }
-    else
-        std.fs.File{ .handle = std.posix.STDIN_FILENO };
+/// Copy the rest of `from` into `dest`, a scratch file.
+fn spoolTo(from: std.fs.File, dest: std.fs.File) !void {
     var buf: [1024 * 1024]u8 = undefined;
     while (true) {
-        const n = try stdin.read(&buf);
+        const n = try from.read(&buf);
         if (n == 0) break;
         try dest.writeAll(buf[0..n]);
     }
@@ -917,16 +867,13 @@ fn spoolStdinTo(dest: std.fs.File) !void {
 /// file on disk goes through here, whether it arrived via a normal FROM
 /// clause or was just spooled from stdin for aggregate support (#175).
 fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options) !void {
-    // JOIN query: load right table into hash map, probe with left table.
-    // If it also has an aggregate/GROUP BY/HAVING, that's not something
-    // executeJoin can do — materialize and delegate instead (#112).
+    // executeJoin has no aggregates and no GROUP BY, which a DISTINCT is one of:
+    // the joined rows are written out first and the query runs on those (#112).
     if (query.joins.len > 0) {
-        if (hasAggregates(query) or query.group_by.len > 0) {
-            try executeJoinThenAggregate(allocator, query, output_file, opts);
-        } else {
-            try executeJoin(allocator, query, output_file, opts);
+        if (hasAggregates(query) or query.group_by.len > 0 or joinDistinctIsStaged(query)) {
+            return executeStagedJoin(allocator, query, output_file, opts);
         }
-        return;
+        return executeJoin(allocator, query, output_file, opts);
     }
 
     // Scalar aggregate (no GROUP BY): SELECT COUNT(*)/SUM/AVG/MIN/MAX
@@ -952,64 +899,31 @@ fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.
     try executeOnFile(allocator, query, file, output_file, opts);
 }
 
-/// A SELECT with no aggregate or JOIN over an open file: the sequential, mmap
-/// or parallel engine by size. The parallel engine reopens the file by path
-/// only for a query without ORDER BY, so a spooled stdin with ORDER BY (no
-/// path) can come here too.
+/// A SELECT with no aggregate or JOIN over an open file: up to 1 MiB on the
+/// sequential engine, over it on the parallel one, whose workers are fewer than
+/// the cores up to 10 MiB (scanWorkers) and one with `--threads 1`.
 fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, output_file: std.fs.File, opts: options_mod.Options) !void {
-    const file_stat = try file.stat();
-
-    // mmap_engine does not resolve ORDER BY secondary keys — it sorts on the
-    // primary column only, which returned the wrong row order for
-    // `ORDER BY a, b` on any file over the 5 MB threshold (#223). The
-    // parallel path sorts on every key when they are all numbers, and hands
-    // any other multi-key query back here, before writing a row, as
-    // error.MultiKeyFallback. Those, and every multi-key query below the
-    // parallel threshold, run on executeSequential's MultiKeyCtx.
-    const multi_key_order = if (query.order_by) |ob| ob.secondary.len > 0 else false;
-
-    // Use parallel memory-mapped I/O for files over 1 MiB (2+ cores, no small
-    // LIMIT unless ORDER BY). Of the parallel paths only the sorts apply
-    // OFFSET. Up to 10 MiB the workers are fewer than the cores (scanWorkers).
-    const scan_workers = scanWorkers(options_mod.effectiveThreadCount(opts), file_stat.size);
-    if (scan_workers > 1 and (query.order_by != null or (query.offset == 0 and (query.limit < 0 or query.limit > stream_limit)))) {
+    const size = (try file.stat()).size;
+    if (size > parallel_min_bytes) {
         var worker_opts = opts;
-        worker_opts.threads = scan_workers;
-        if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.MultiKeyFallback => {
-                try file.seekTo(0);
-                try executeSequential(allocator, query, file, output_file, opts);
-                return;
-            },
-            else => return err,
-        }
+        worker_opts.threads = scanWorkers(options_mod.effectiveThreadCount(opts), size);
+        return parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts);
     }
-
-    // Use memory-mapped I/O for medium-large files
-    if (!multi_key_order and !hasScalarSelectFunctions(query) and query.offset == 0 and file_stat.size > 5 * 1024 * 1024) {
-        try mmap_engine.executeMapped(allocator, query, file, output_file, opts);
-        return;
-    }
-
-    // Sequential execution for smaller files
-    try executeSequential(allocator, query, file, output_file, opts);
+    var reader = try bulk_csv.BulkCsvReader.init(allocator, file);
+    defer reader.deinit();
+    reader.delimiter = opts.delimiter;
+    try executeSequential(allocator, query, &reader, output_file, opts);
 }
 
-/// Execute query sequentially
+/// Execute query sequentially, on the records of `reader`. With ORDER BY it
+/// reads a file: its key columns are typed first.
 fn executeSequential(
     allocator: Allocator,
     query: parser.Query,
-    input_file: std.fs.File,
+    reader: *bulk_csv.BulkCsvReader,
     output_file: std.fs.File,
     opts: options_mod.Options,
 ) !void {
-    // Use bulk CSV reader for much better performance
-    var reader = try bulk_csv.BulkCsvReader.init(allocator, input_file);
-    defer reader.deinit();
-    reader.delimiter = opts.delimiter;
-
     var writer = csv.RecordWriter.init(output_file, opts);
     defer writer.deinit();
 
@@ -1116,7 +1030,7 @@ fn executeSequential(
                 .scalar => break true,
             } else try key_cols.append(allocator, k.raw_idx);
         } else false;
-        const is_text = try text_columns.sampleFileColumns(allocator, input_file, opts, opts.text_scope, if (all_cols) null else key_cols.items);
+        const is_text = try text_columns.sampleFileColumns(allocator, reader.file, opts, opts.text_scope, if (all_cols) null else key_cols.items);
         defer allocator.free(is_text);
         for (order_keys.items) |*k| {
             const src: ?usize = if (k.out_idx) |oi| switch (output.specs[oi]) {
@@ -1135,7 +1049,6 @@ fn executeSequential(
     defer distinct.deinit();
 
     // Process rows
-    var row_count: i32 = 0;
     var rows_written: i32 = 0;
     var rows_skipped: i32 = 0;
 
@@ -1156,7 +1069,10 @@ fn executeSequential(
             break :blk p;
         } else (try reader.readRecordSlices()) orelse break;
         // Zero-copy: record slices point into reader buffer, no freeRecord needed
-        row_count += 1;
+        if (opts.strict and record.len != header.len) {
+            ragged_line = reader.line;
+            return error.RaggedRow;
+        }
 
         // OPTIMIZATION: Fast WHERE evaluation using direct index lookup
         if (query.where_expr) |expr| {
@@ -1671,22 +1587,41 @@ const JoinLineSource = struct {
     }
 };
 
-/// The output of a parallel JOIN with no ORDER BY. The base table is cut into
+/// The output of a JOIN with no ORDER BY. The base table is cut into
 /// more chunks than there are workers; each worker takes the next one, makes
 /// its rows, and writes them when every chunk before it is written.
 ///
-/// Where a chunk starts is a guess (csv.ChunkPlan), known to be right or wrong
+/// Where a chunk starts is a guess (csv.ChunkPlan.recordAfter), made when a
+/// worker takes the chunk: making them all at once would read a page of each,
+/// 64 MB for a 1 GB file. It is known to be right or wrong
 /// once the chunk before it is done. A worker whose guess was wrong has
 /// written nothing yet, and makes the chunk's rows again from the right place.
 const JoinStream = struct {
     turns: PartTurns = .{},
-    plan: *const csv.ChunkPlan,
+    /// The base table, whose first record is at `first`.
+    data: []const u8,
+    first: usize,
+    chunks: usize,
+    delimiter: u8,
     writer: *csv.RecordWriter,
     /// Where the chunk whose turn it is starts. Its worker sets the next.
     start: usize,
+    /// Rows to leave out, and then to write, of that chunk and those after it:
+    /// what is still to do of the query's OFFSET and LIMIT.
+    skip: usize = 0,
+    left: usize = std.math.maxInt(usize),
+    /// The rows of one chunk that can be needed, if there is an OFFSET or a LIMIT.
+    most: ?usize = null,
 
     /// Base table bytes to a chunk.
     const chunk_bytes = 1 << 20;
+
+    /// Where chunk `i` starts, or the last one ends.
+    fn startOf(self: *const JoinStream, i: usize) usize {
+        if (i == 0) return self.first;
+        if (i == self.chunks) return self.data.len;
+        return csv.ChunkPlan.recordAfter(self.data, self.first + (self.data.len - self.first) / self.chunks * i, self.delimiter);
+    }
 };
 
 /// The rows of the chunk a worker is at.
@@ -1700,6 +1635,10 @@ const JoinPart = struct {
     buf: std.ArrayList(u8) = .empty,
     /// Rows counted against --max-join-rows.
     counted: u64 = 0,
+    /// Rows made of the chunk, and where each one in `buf` ends: for an OFFSET
+    /// or a LIMIT.
+    rows: usize = 0,
+    ends: std.ArrayListUnmanaged(usize) = .empty,
 
     /// A chunk with this much to write waits for its turn, then writes as it
     /// goes: one base row may join any number of right rows.
@@ -1707,16 +1646,41 @@ const JoinPart = struct {
 
     fn add(self: *JoinPart, row: []const []const u8) !void {
         try self.stream.writer.appendRecord(&self.buf, self.gpa, row);
+        if (self.stream.most) |most| {
+            self.rows += 1;
+            try self.ends.append(self.gpa, self.buf.items.len);
+            if (self.rows == most) return self.flush();
+        }
         if (self.buf.items.len >= max_held) try self.flush();
+    }
+
+    /// Start the chunk's rows over.
+    fn clear(self: *JoinPart) void {
+        self.buf.clearRetainingCapacity();
+        self.ends.clearRetainingCapacity();
+        self.rows = 0;
+        self.counted = 0;
     }
 
     /// Write what is there, once it is this chunk's turn. error.WrongStart: the
     /// chunk starts elsewhere (JoinStream.start). error.Stopped: a chunk
-    /// before it failed.
+    /// before it failed or was the last. error.LimitReached: this one is.
     fn flush(self: *JoinPart) !void {
         try self.takeTurn();
-        try self.stream.writer.writeChunk(self.buf.items);
+        const s = self.stream;
+        var out = self.buf.items;
+        if (s.most != null) {
+            const ends = self.ends.items;
+            const skip = @min(s.skip, ends.len);
+            const end = skip + @min(s.left, ends.len - skip);
+            s.skip -= skip;
+            s.left -= end - skip;
+            out = if (end == skip) &.{} else out[if (skip == 0) 0 else ends[skip - 1]..ends[end - 1]];
+            self.ends.clearRetainingCapacity();
+        }
+        try s.writer.writeChunk(out);
         self.buf.clearRetainingCapacity();
+        if (s.left == 0) return error.LimitReached;
     }
 
     fn takeTurn(self: *JoinPart) error{ Stopped, WrongStart }!void {
@@ -1807,7 +1771,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
         .where_map = std.StringHashMap([]const u8).init(wa),
         .rows_written = 0,
         .rows_skipped = 0,
-        .limit = -1, // parallel path is gated to no-LIMIT queries
+        .limit = -1, // JoinStream applies them
         .offset = 0,
         .max_rows = w.opts.max_join_rows,
         .produced = w.produced,
@@ -1818,15 +1782,16 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     if (w.stream) |stream| {
         var part = JoinPart{ .gpa = w.parent_allocator, .stream = stream };
         defer part.buf.deinit(w.parent_allocator);
+        defer part.ends.deinit(w.parent_allocator);
         ctx.part = &part;
-        while (stream.turns.take(stream.plan.count())) |chunk| {
+        while (stream.turns.take(stream.chunks)) |chunk| {
             part.chunk = chunk;
-            part.start = stream.plan.start(chunk);
+            part.start = stream.startOf(chunk);
+            const to = stream.startOf(chunk + 1);
             part.turn = false;
             const stop = while (true) {
-                part.buf.clearRetainingCapacity();
-                part.counted = 0;
-                const end = probe.run(part.start, stream.plan.end(chunk), &ctx);
+                part.clear();
+                const end = probe.run(part.start, to, &ctx);
                 // An error too counts only if the chunk started where it should.
                 part.takeTurn() catch |e| switch (e) {
                     error.Stopped => return,
@@ -1839,12 +1804,12 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
                 }
                 break end catch |e| {
                     stream.turns.done(false);
-                    return e;
+                    return if (e != error.LimitReached) e;
                 };
             };
             part.flush() catch |e| {
                 stream.turns.done(false);
-                return e;
+                return if (e != error.LimitReached) e;
             };
             stream.start = stop;
             stream.turns.done(true);
@@ -1970,6 +1935,14 @@ fn dealiasText(aa: Allocator, text: []const u8, aliases: []const []const u8, dup
     var i: usize = 0;
     var after_as = false;
     outer: while (i < text.len) {
+        // A text literal is no name; what is quoted after AS is an alias.
+        if (text[i] == '\'' or (text[i] == '"' and after_as)) {
+            const end = std.mem.indexOfScalarPos(u8, text, i + 1, text[i]) orelse text.len - 1;
+            try out.appendSlice(aa, text[i .. end + 1]);
+            i = end + 1;
+            after_as = false;
+            continue;
+        }
         const at_boundary = i == 0 or !isIdentChar(text[i - 1]);
         if (at_boundary) {
             for (aliases) |al| {
@@ -2025,14 +1998,50 @@ fn dealiasText(aa: Allocator, text: []const u8, aliases: []const []const u8, dup
     return out.items;
 }
 
-/// JOIN + aggregate/GROUP BY/HAVING (issue #112). executeJoin itself has no
-/// aggregation logic — it only does row-by-row projection. Rather than
+/// Whether DISTINCT over a JOIN runs on the joined rows as it does on a file
+/// (executeStagedJoin): unless it is sorted by what it does not select, or by
+/// anything for `*`, which only executeJoin can do.
+fn joinDistinctIsStaged(query: parser.Query) bool {
+    if (!query.distinct) return false;
+    const ob = query.order_by orelse return true;
+    if (query.all_columns or !isSelected(query, ob.column)) return false;
+    for (ob.secondary) |k| if (!isSelected(query, k.column)) return false;
+    return true;
+}
+
+/// Whether an ORDER BY key is a SELECT item: its place, its alias, or its text
+/// with or without the table's alias.
+fn isSelected(query: parser.Query, key: []const u8) bool {
+    if (std.fmt.parseInt(usize, key, 10)) |n| return n >= 1 and n <= query.columns.len else |_| {}
+    for (query.columns) |c| {
+        const item = splitAlias(c);
+        if (item.alias) |a| if (std.ascii.eqlIgnoreCase(a, key)) return true;
+        if (std.ascii.eqlIgnoreCase(item.expr, key)) return true;
+        if (outputName(item.expr)) |name| if (std.ascii.eqlIgnoreCase(name, key)) return true;
+        // ORDER BY t.col of a bare `col`.
+        if (outputName(key)) |name| if (std.ascii.eqlIgnoreCase(item.expr, name)) return true;
+    }
+    return false;
+}
+
+/// The `col` of an expression that is only `table.col`.
+fn outputName(expr: []const u8) ?[]const u8 {
+    const dot = std.mem.indexOfScalar(u8, expr, '.') orelse return null;
+    for ([_][]const u8{ expr[0..dot], expr[dot + 1 ..] }) |name| {
+        if (name.len == 0 or !isIdentStartChar(name[0])) return null;
+        for (name) |c| if (!isIdentChar(c)) return null;
+    }
+    return expr[dot + 1 ..];
+}
+
+/// JOIN + aggregate/GROUP BY/HAVING (issue #112) or DISTINCT. executeJoin itself
+/// has no aggregation logic — it only does row-by-row projection. Rather than
 /// reimplementing accumulation a third time inside the join path, materialize
 /// the joined+filtered rows (WHERE already applied) to a temp CSV with a flat
 /// (bare-name) schema of the columns the query names, dealias the
 /// query's qualified column references to match, and delegate to the
 /// existing, already-hardened executeScalarAgg/executeGroupBy machinery.
-fn executeJoinThenAggregate(
+fn executeStagedJoin(
     allocator: Allocator,
     query: parser.Query,
     output_file: std.fs.File,
@@ -2076,7 +2085,9 @@ fn executeJoinThenAggregate(
     // Dealias SELECT columns and GROUP BY (raw expression text).
     var new_columns = try aa.alloc([]u8, query.columns.len);
     for (query.columns, 0..) |col, i| {
-        new_columns[i] = @constCast(try dealiasText(aa, col, aliases.items, &dup_names));
+        const text = try dealiasText(aa, col, aliases.items, &dup_names);
+        // Still "table.col": a name that both tables have. The output has `col`.
+        new_columns[i] = if (outputName(text)) |name| try std.fmt.allocPrint(aa, "{s} AS {s}", .{ text, name }) else @constCast(text);
     }
     var new_group_by = try aa.alloc([]u8, query.group_by.len);
     for (query.group_by, 0..) |col, i| {
@@ -2146,7 +2157,10 @@ fn executeJoinThenAggregate(
         stage1_query.distinct = false;
         var stage1_opts = opts;
         stage1_opts.no_header = false;
-        try executeJoinImpl(allocator, stage1_query, tmp_file, stage1_opts, .{ .read = if (read_all or query.all_columns) null else read_text.items });
+        stage1_opts.format = .csv;
+        // SELECT DISTINCT * keeps the names it would have without DISTINCT.
+        const staging: ?JoinStaging = if (query.all_columns) null else .{ .read = if (read_all) null else read_text.items };
+        try executeJoinImpl(allocator, stage1_query, tmp_file, stage1_opts, staging);
     }
 
     // ── Stage 2: run the (dealiased) aggregate/GROUP BY query against it ──
@@ -2166,11 +2180,10 @@ fn executeJoinThenAggregate(
     // execute() — avoids a self-recursive call in the middle of execute()'s
     // own dispatch, which forced an anyerror!void signature and caused a
     // severe compile-time blowup on at least one build configuration.
-    if (stage2_query.group_by.len == 0) {
-        try executeScalarAgg(allocator, stage2_query, output_file, stage2_opts, null);
-    } else {
-        try executeGroupBy(allocator, stage2_query, output_file, stage2_opts, null);
-    }
+    if (stage2_query.group_by.len > 0) return executeGroupBy(allocator, stage2_query, output_file, stage2_opts, null);
+    if (hasAggregates(stage2_query)) return executeScalarAgg(allocator, stage2_query, output_file, stage2_opts, null);
+    if (distinctAsGroupBy(stage2_query)) return executeDistinctAsGroupBy(allocator, stage2_query, output_file, stage2_opts, null);
+    try executeOnFile(allocator, stage2_query, staged.file, output_file, stage2_opts);
 }
 
 /// Execute a JOIN of two or more CSV files as a pipelined hash join.
@@ -2188,7 +2201,7 @@ fn executeJoin(
     return executeJoinImpl(allocator, query, output_file, opts, null);
 }
 
-/// How executeJoinThenAggregate stages a join.
+/// How executeStagedJoin stages a join.
 const JoinStaging = struct {
     /// The text of the expressions the next stage evaluates: only columns named
     /// in it are written, or all for null.
@@ -2464,11 +2477,9 @@ fn executeJoinImpl(
     try writer.writeHeader(output_header_names.items, opts.no_header);
 
     // ── Parallel probe ───────────────────────────────────────────────────────
-    // For a large base table with no LIMIT, split it into line-aligned chunks and
-    // run expandAndEmit on worker threads, which write each chunk's rows in turn
-    // (JoinStream), in the base table's order.
-    // Gated to CSV output (JSON/JSONL need a single wrapping writer) and to a real
-    // header (headerless base row 0 is handled by the sequential path).
+    // A base table over 1 MiB is split into line-aligned chunks, and one or more
+    // worker threads run expandAndEmit on them and write each chunk's rows in
+    // turn (JoinStream), in the base table's order.
     // ORDER BY and DISTINCT need every row before the first is written.
     const buffered = query.order_by != null or query.distinct;
 
@@ -2580,24 +2591,36 @@ fn executeJoinImpl(
     }
 
     parallel: {
-        if (buffered and !parallel_sort and !parallel_top) break :parallel;
-        if (opts.no_input_header) break :parallel;
-        if (!buffered and (query.limit >= 0 or query.offset > 0)) break :parallel;
+        if (query.distinct) break :parallel;
+        const cuts = !buffered and (query.limit >= 0 or query.offset > 0);
+        // --max-join-rows counts the rows made up to the LIMIT, no others.
+        if (cuts and (query.limit == 0 or opts.max_join_rows > 0)) break :parallel;
         const base_size = (base_file.stat() catch break :parallel).size;
-        // One thread for a base table of up to 1 MiB (scanWorkers).
-        const nthreads = scanWorkers(options_mod.effectiveThreadCount(opts), base_size);
-        if (nthreads <= 1) break :parallel;
-        if (nthreads > 256) break :parallel; // writeMergedJoinRuns merges up to 256 runs
+        if (base_size <= parallel_min_bytes) break :parallel;
+        // writeMergedJoinRuns merges up to 256 runs.
+        const nthreads = @min(256, scanWorkers(options_mod.effectiveThreadCount(opts), base_size));
 
         const base_data = file_map.map(base_file, base_size) catch break :parallel;
         defer file_map.unmap(base_data);
-        const header_nl = csv.findRecordEnd(base_data, 0, opts.delimiter) orelse break :parallel;
-        const n_chunks = if (buffered) nthreads else @max(nthreads, (base_data.len - header_nl) / JoinStream.chunk_bytes);
-        var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, n_chunks, opts.delimiter);
+        const hinfo = csv.resolveMmapHeader(aa, base_data, opts) catch break :parallel;
+        const first = hinfo.data_start;
+        var plan = try csv.ChunkPlan.init(aa, base_data, first, nthreads, opts.delimiter);
         // The header, before the workers' rows. Under ORDER BY it waits: a sort
         // may find a column to be text after all, and the query starts over.
         if (!buffered) try writer.flush();
-        var stream = JoinStream{ .plan = &plan, .writer = &writer, .start = plan.start(0) };
+        var stream = JoinStream{
+            .data = base_data,
+            .first = first,
+            .chunks = @max(nthreads, (base_data.len - first) / JoinStream.chunk_bytes),
+            .delimiter = opts.delimiter,
+            .writer = &writer,
+            .start = first,
+        };
+        if (cuts) {
+            stream.skip = @intCast(@max(query.offset, 0));
+            if (query.limit > 0) stream.left = @intCast(query.limit);
+            stream.most = stream.skip +| stream.left;
+        }
 
         // A full sort whose output values besides its keys are narrow keeps
         // them with each row (JoinCollect.rest_midx), not the row's record,
@@ -2614,7 +2637,7 @@ fn executeJoinImpl(
             }
         }
         const keep_values = parallel_sort and rest_midx.items.len <= max_kept_rest and
-            try parallel_mmap.narrowOutput(allocator, base_data, header_nl + 1, base_data.len, rest_base.items, opts.delimiter, null);
+            try parallel_mmap.narrowOutput(allocator, base_data, first, base_data.len, rest_base.items, opts.delimiter, null);
 
         const workers = try aa.alloc(JoinWorkerCtx, nthreads);
         const threads = try aa.alloc(std.Thread, nthreads);
@@ -2797,302 +2820,6 @@ fn executeJoinImpl(
             }
             try writer.writeRecord(row[0..n_out]);
             written += 1;
-        }
-    }
-
-    try writer.finish();
-    try writer.flush();
-}
-
-/// Execute query from stdin
-fn executeFromStdin(
-    allocator: Allocator,
-    parsed: parser.Query,
-    output_file: std.fs.File,
-    opts: options_mod.Options,
-) !void {
-    var query = parsed;
-    const stdin = if (builtin.os.tag == .windows)
-        std.fs.File{ .handle = try std.os.windows.GetStdHandle(std.os.windows.STD_INPUT_HANDLE) }
-    else
-        std.fs.File{ .handle = std.posix.STDIN_FILENO };
-    // c_allocator, not the GPA passed into this function: stdin reads one
-    // record at a time, each with its own per-field allocation (readRecord
-    // has no mmap'd buffer to slice zero-copy from, unlike every other
-    // reader in this file). At millions of rows the GPA's per-call safety
-    // bookkeeping dominates wall-clock time — 67x faster with c_allocator
-    // on a 345MB/2M-row stdin benchmark (75.6s -> 1.1s), same alloc/free
-    // pattern, nothing else about this reader's lifetime changed (#175).
-    var reader = csv.CsvReader.init(std.heap.c_allocator, stdin);
-    reader.delimiter = opts.delimiter;
-    var writer = csv.RecordWriter.init(output_file, opts);
-    defer writer.deinit();
-
-    // Read row 0. Normally it's the header; with --no-input-header we synthesize
-    // c1..cN names and keep this (owned) record as the first data row.
-    const first_owned = try reader.readRecord() orelse return error.EmptyFile;
-    var synth_names: ?[][]const u8 = null;
-    var first_data: ?[]const []const u8 = null;
-    defer {
-        if (synth_names) |sn| {
-            for (sn) |s| allocator.free(s);
-            allocator.free(sn);
-        }
-        reader.freeRecord(first_owned);
-    }
-    const header: []const []const u8 = if (opts.no_input_header) blk: {
-        const names = try allocator.alloc([]const u8, first_owned.len);
-        for (names, 0..) |*nm, i| nm.* = try std.fmt.allocPrint(allocator, "c{d}", .{i + 1});
-        synth_names = names;
-        first_data = first_owned;
-        break :blk names;
-    } else first_owned;
-    reader.skip_blank = !csv.blankLineIsRow(header.len);
-
-    // Build column index map (case-insensitive)
-    var column_map = std.StringHashMap(usize).init(allocator);
-    defer column_map.deinit();
-
-    // Build lowercase header once for WHERE clause evaluation
-    var lower_header = try allocator.alloc([]u8, header.len);
-    defer {
-        for (lower_header) |lower_name| {
-            allocator.free(lower_name);
-        }
-        allocator.free(lower_header);
-    }
-
-    for (header, 0..) |col_name_raw, idx| {
-        const col_name = std.mem.trim(u8, col_name_raw, " \t\r\n"); // trim header whitespace (#101)
-        const lower_name = try allocator.alloc(u8, col_name.len);
-        parser.normalizeHeaderName(lower_name, col_name);
-        lower_header[idx] = lower_name;
-        _ = try column_map.getOrPutValue(lower_name, idx); // first occurrence of a duplicate header name wins (#102)
-    }
-
-    // Determine output columns
-    var output_specs = std.ArrayListUnmanaged(scalar.OutputColSpec){};
-    defer {
-        for (output_specs.items) |*spec| spec.deinit(allocator);
-        output_specs.deinit(allocator);
-    }
-
-    var output_header = std.ArrayList([]const u8){};
-    defer output_header.deinit(allocator);
-
-    if (query.all_columns) {
-        for (header, 0..) |col_name, idx| {
-            try output_specs.append(allocator, .{ .column = idx });
-            try output_header.append(allocator, std.mem.trim(u8, col_name, " \t\r\n")); // trim header whitespace (#101)
-        }
-    } else {
-        for (query.columns) |col| {
-            const sa = splitAlias(col);
-            const expr = sa.expr;
-
-            // Try scalar function first (UPPER, LOWER, TRIM, etc.)
-            if (try scalar.tryParseScalarAt(expr, column_map, allocator, query.now_ts)) |parsed_spec| {
-                var sc_spec = parsed_spec;
-                {
-                    errdefer sc_spec.deinit(allocator);
-                    try output_header.append(allocator, if (sa.alias) |a| a else expr);
-                    try output_specs.append(allocator, .{ .scalar = sc_spec });
-                }
-                continue;
-            }
-
-            // Fall back to plain column lookup
-            const lower_col = try allocator.alloc(u8, expr.len);
-            defer allocator.free(lower_col);
-            _ = std.ascii.lowerString(lower_col, expr);
-
-            const idx = column_map.get(lower_col) orelse return columnLookupError(expr);
-            try output_specs.append(allocator, .{ .column = idx });
-            try output_header.append(allocator, if (sa.alias) |a| a else std.mem.trim(u8, header[idx], " \t\r\n")); // trim header whitespace (#101)
-        }
-    }
-
-    // Write output header
-    try writer.writeHeader(output_header.items, opts.no_header);
-
-    // Rows read ahead of the loop below.
-    var ahead = std.ArrayListUnmanaged([][]u8){};
-    var ahead_next: usize = 0;
-    defer {
-        for (ahead.items[ahead_next..]) |r| reader.freeRecord(r);
-        ahead.deinit(allocator);
-    }
-    var bound = std.heap.ArenaAllocator.init(allocator);
-    defer bound.deinit();
-    if (query.where_expr) |we| if (parser.hasNamedValues(we)) {
-        // Two columns compare by their types, and those take the rows a file
-        // is typed by: read them first and keep them.
-        const Ahead = struct {
-            header: []const []u8,
-            first: ?[]const []const u8,
-            reader: *csv.CsvReader,
-            rows: *std.ArrayListUnmanaged([][]u8),
-            gpa: Allocator,
-            failed: *?anyerror,
-
-            pub fn index(self: @This(), name: []const u8) ?usize {
-                for (self.header, 0..) |h, i| if (std.mem.eql(u8, h, name)) return i;
-                return null;
-            }
-
-            fn textIn(row: []const []const u8, col: usize) bool {
-                return col < row.len and row[col].len > 0 and !csv.sniffsAsNumber(row[col]);
-            }
-
-            pub fn isText(self: @This(), col: usize) bool {
-                while (self.rows.items.len < text_columns.sample_rows) {
-                    const r = self.reader.readRecord() catch |err| {
-                        self.failed.* = err;
-                        return false;
-                    } orelse break;
-                    self.rows.append(self.gpa, r) catch |err| {
-                        self.reader.freeRecord(r);
-                        self.failed.* = err;
-                        return false;
-                    };
-                }
-                if (self.first) |r| if (textIn(r, col)) return true;
-                for (self.rows.items) |r| if (textIn(r, col)) return true;
-                return false;
-            }
-        };
-        var failed: ?anyerror = null;
-        query.where_expr = try parser.bindColumns(bound.allocator(), we, Ahead{
-            .header = lower_header,
-            .first = first_data,
-            .reader = &reader,
-            .rows = &ahead,
-            .gpa = allocator,
-            .failed = &failed,
-        });
-        if (failed) |err| return err;
-    };
-
-    if (query.where_expr) |we| try parser.validateWhereExprColumns(we, lower_header);
-
-    // OPTIMIZATION: Find WHERE column index for fast lookup (avoid HashMap in hot path)
-    var where_column_idx_stdin: ?usize = null;
-    if (query.where_expr) |expr| {
-        if (expr == .comparison) {
-            const comp = expr.comparison;
-            // Find the column index using lowercase header
-            for (lower_header, 0..) |lower_name, idx| {
-                if (std.mem.eql(u8, lower_name, comp.column)) {
-                    where_column_idx_stdin = idx;
-                    break;
-                }
-            }
-            // Unresolved column: error, don't silently treat as zero matches (#138-class bug).
-            if (where_column_idx_stdin == null) return columnLookupError(comp.column);
-        }
-    }
-
-    var distinct = DistinctRows.init(allocator);
-    defer distinct.deinit();
-
-    // Arena for per-row scalar function allocations (UPPER/LOWER/numeric formatting).
-    var scalar_stdin_arena = std.heap.ArenaAllocator.init(allocator);
-    defer scalar_stdin_arena.deinit();
-
-    // Process rows
-    var rows_written: i32 = 0;
-    var rows_skipped: i32 = 0;
-
-    // Process the retained first data row (headerless), then stream the rest.
-    // The injected first row is freed by the outer defer, not here.
-    var pending_first = first_data;
-    while (true) {
-        var owned_rec: ?[][]u8 = null;
-        const record: []const []const u8 = if (pending_first) |p| blk: {
-            pending_first = null;
-            break :blk p;
-        } else blk: {
-            const r = if (ahead_next < ahead.items.len) next: {
-                ahead_next += 1;
-                break :next ahead.items[ahead_next - 1];
-            } else (try reader.readRecord()) orelse break;
-            owned_rec = r;
-            break :blk r;
-        };
-        defer if (owned_rec) |r| reader.freeRecord(r);
-
-        // OPTIMIZATION: Fast WHERE evaluation using direct index lookup
-        if (query.where_expr) |expr| {
-            if (expr == .comparison) {
-                const comp = expr.comparison;
-
-                // Use precomputed column index for direct access
-                if (where_column_idx_stdin) |col_idx| {
-                    if (col_idx < record.len) {
-                        const field_value = record[col_idx];
-
-                        // Fast evaluation without HashMap
-                        var matches = false;
-
-                        if (comp.numeric_value) |threshold| {
-                            // Numeric comparison
-                            const val = simd.parseFloatFast(field_value) catch {
-                                if (opts.strict) return error.StrictModeNonNumericValue;
-                                continue; // Skip invalid rows
-                            };
-                            matches = switch (comp.operator) {
-                                .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
-                                .like => parser.matchLike(field_value, comp.value),
-                                .ilike => parser.matchILike(field_value, comp.value),
-                                .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
-                            };
-                        } else {
-                            // String comparison
-                            matches = parser.compareValues(comp, field_value);
-                        }
-
-                        if (!matches) continue;
-                    } else {
-                        continue; // Column doesn't exist in this row
-                    }
-                } else {
-                    // WHERE references a column that isn't a plain header
-                    // name (typo, or an unsupported pattern like a scalar
-                    // function wrapping the column). Erroring is the correct
-                    // behavior here — silently treating this as "zero rows
-                    // match" would be indistinguishable from a genuine
-                    // negative result to the caller (#138).
-                    return columnLookupError(comp.column);
-                }
-            } else {
-                // Complex expressions (AND/OR/NOT): evaluate directly without per-row HashMap
-                if (!parser.evaluateDirect(expr, record, lower_header)) {
-                    continue;
-                }
-            }
-        }
-
-        // Project selected columns using scalar specs
-        var output_row = try allocator.alloc([]const u8, output_specs.items.len);
-        defer allocator.free(output_row);
-
-        _ = scalar_stdin_arena.reset(.retain_capacity);
-        for (output_specs.items, 0..) |spec, i| {
-            output_row[i] = scalar.evalOutputCol(spec, record, scalar_stdin_arena.allocator());
-        }
-
-        if (query.distinct and !try distinct.add(output_row)) continue;
-
-        if (query.limit == 0) break; // stop before the first write (#111)
-        if (rows_skipped < query.offset) {
-            rows_skipped += 1;
-            continue;
-        }
-        try writer.writeRecord(output_row);
-        rows_written += 1;
-
-        if (query.limit >= 0 and rows_written >= query.limit) {
-            break;
         }
     }
 
@@ -3486,78 +3213,126 @@ fn useTextMinMax(allocator: Allocator, specs: []AggSpec, data: []const u8, data_
 /// quoted, because it excludes delimiters found inside a quoted field. So a
 /// quoted row needs the same split as an unquoted one plus this per field, not
 /// a second full parse of the record.
-/// 1-based line of the first ragged row found by checkFieldCounts, for the
-/// error message. One query per process run on the CLI, sequential in MCP.
+/// 1-based line of the first ragged row found under --strict, for the error
+/// message. One query per process run on the CLI, sequential in MCP.
 pub var ragged_line: usize = 0;
 
-/// --strict pre-pass (#300): every record must have as many fields as the
-/// header. Quote aware, so a delimiter or newline inside quotes does not count.
-/// Blank lines are skipped, as the scan paths skip them. stdin is not checked.
-/// ponytail: separate full pass, only paid under --strict; fold into the scan
-/// paths if a default-on warning is wanted.
-fn checkFieldCounts(path: []const u8, delimiter: u8) !void {
-    if (std.mem.eql(u8, path, "-")) return;
+fn checkFieldCountsAt(allocator: Allocator, path: []const u8, opts: options_mod.Options) !void {
     const f = try std.fs.cwd().openFile(path, .{});
     defer f.close();
-    const data = try file_map.map(f, (try f.stat()).size);
+    return checkFieldCounts(allocator, f, opts);
+}
+
+/// --strict (#300): every record of `file` must have as many fields as the
+/// header. A pass of its own, before the query, so that no row is written of a
+/// file that fails; a pipe that streams is checked as it is read.
+fn checkFieldCounts(allocator: Allocator, file: std.fs.File, opts: options_mod.Options) !void {
+    const size = (try file.stat()).size;
+    const data = try file_map.map(file, size);
     defer file_map.unmap(data);
-    if (findRaggedLine(data, delimiter)) |line| {
+    const threads = scanWorkers(options_mod.effectiveThreadCount(opts), size);
+    if (try findRaggedLine(allocator, data, opts.delimiter, threads)) |line| {
         ragged_line = line;
         return error.RaggedRow;
     }
 }
 
+/// Counts the fields of the records of one chunk.
+const FieldCounter = struct {
+    data: []const u8,
+    from: usize,
+    to: usize,
+    delimiter: u8,
+    /// Fields a record must have, and where the first that has not starts.
+    fields: usize,
+    ragged: ?usize = null,
+    /// See csv.ChunkPlan.accept.
+    stop: usize = 0,
+
+    fn run(self: *FieldCounter) void {
+        var pages = file_map.Releaser.init(self.data, self.from);
+        var at = self.from;
+        while (at < self.to) {
+            pages.at(self.data.ptr + at);
+            const n, const next = count(self.data, at, self.delimiter);
+            if (n != 0 and n != self.fields and self.ragged == null) self.ragged = at;
+            at = next;
+        }
+        self.stop = @min(at, self.data.len);
+    }
+
+    /// The fields of the record at `at`, 0 for a blank line, and where the next
+    /// one starts.
+    fn count(data: []const u8, at: usize, delimiter: u8) struct { usize, usize } {
+        var delimiters: [256]usize = undefined;
+        const scan = simd.scanRecordFused(data, at, delimiter, &delimiters);
+        const end = scan.end orelse data.len;
+        const line = std.mem.trimRight(u8, data[at..end], "\r");
+        if (line.len == 0) return .{ 0, end + 1 };
+        if (scan.comma_count < delimiters.len) return .{ scan.comma_count + 1, end + 1 };
+        var n: usize = 0;
+        var it = simd.FieldIterator.init(line, delimiter);
+        while (it.next()) |_| n += 1;
+        return .{ n, end + 1 };
+    }
+};
+
 /// Returns the 1-based line where the first record with a field count
 /// different from the header starts, or null when every record matches.
-fn findRaggedLine(data: []const u8, delimiter: u8) ?usize {
-    var expected: ?usize = null;
-    var fields: usize = 1;
-    var line: usize = 1;
-    var rec_line: usize = 1;
-    var rec_len: usize = 0;
-    var in_quote = false;
-    var i: usize = 0;
-    while (i <= data.len) : (i += 1) {
-        const at_end = i == data.len;
-        const c: u8 = if (at_end) '\n' else data[i];
-        if (in_quote and !at_end) {
-            if (c == '"') {
-                if (i + 1 < data.len and data[i + 1] == '"') {
-                    i += 1;
-                } else in_quote = false;
-            } else if (c == '\n') line += 1;
-            rec_len += 1;
-            continue;
-        }
-        if (c == '\n') {
-            const blank = rec_len == 0 or (rec_len == 1 and data[i - 1] == '\r');
-            if (!blank) {
-                if (expected) |e| {
-                    if (fields != e) return rec_line;
-                } else expected = fields;
+/// Blank lines are skipped, as the scan paths skip them.
+fn findRaggedLine(allocator: Allocator, data: []const u8, delimiter: u8, num_threads: usize) !?usize {
+    var start: usize = if (std.mem.startsWith(u8, data, csv.bom)) csv.bom.len else 0;
+    const fields = while (start < data.len) {
+        const n, start = FieldCounter.count(data, start, delimiter);
+        if (n > 0) break n;
+    } else return null;
+    if (start >= data.len) return null;
+
+    var plan = try csv.ChunkPlan.init(allocator, data, start, @min(num_threads, data.len - start), delimiter);
+    defer plan.deinit();
+    const counters = try allocator.alloc(FieldCounter, plan.count());
+    defer allocator.free(counters);
+    const threads = try allocator.alloc(std.Thread, plan.count());
+    defer allocator.free(threads);
+    while (true) {
+        for (counters, 0..) |*c, i| c.* = .{ .data = data, .from = plan.start(i), .to = plan.end(i), .delimiter = delimiter, .fields = fields };
+        {
+            var spawned: usize = 0;
+            defer for (threads[0..spawned]) |t| t.join();
+            for (counters[1..]) |*c| {
+                threads[spawned] = try std.Thread.spawn(.{}, FieldCounter.run, .{c});
+                spawned += 1;
             }
-            fields = 1;
-            rec_len = 0;
-            line += 1;
-            rec_line = line;
-            in_quote = false;
-            continue;
+            counters[0].run();
         }
-        if (c == '"' and (rec_len == 0 or data[i - 1] == delimiter)) in_quote = true;
-        if (c == delimiter) fields += 1;
-        rec_len += 1;
+        if (try plan.acceptWorkers(counters)) break;
     }
+    for (counters) |c| if (c.ragged) |at| return 1 + std.mem.count(u8, data[0..at], "\n");
     return null;
 }
 
 test "findRaggedLine: short and long rows, quotes, CRLF, blank lines" {
-    try std.testing.expectEqual(@as(?usize, null), findRaggedLine("a,b\n1,2\n3,4\n", ','));
-    try std.testing.expectEqual(@as(?usize, null), findRaggedLine("a,b\r\n1,2\r\n\r\n3,4", ','));
-    try std.testing.expectEqual(@as(?usize, 3), findRaggedLine("a,b,c\n1,2,3\n4,5\n", ','));
-    try std.testing.expectEqual(@as(?usize, 2), findRaggedLine("a,b\n1,2,3\n", ','));
-    try std.testing.expectEqual(@as(?usize, null), findRaggedLine("a,b\n\"x,\ny\",2\n3,4\n", ','));
-    try std.testing.expectEqual(@as(?usize, 4), findRaggedLine("a,b\n\"x,\ny\",2\n3\n", ','));
-    try std.testing.expectEqual(@as(?usize, null), findRaggedLine("a\tb\n1\t2\n", '\t'));
+    const Case = struct { ?usize, []const u8, u8 };
+    for ([_]Case{
+        .{ null, "a,b\n1,2\n3,4\n", ',' },
+        .{ null, "a,b\r\n1,2\r\n\r\n3,4", ',' },
+        .{ 3, "a,b,c\n1,2,3\n4,5\n", ',' },
+        .{ 2, "a,b\n1,2,3\n", ',' },
+        .{ null, "a,b\n\"x,\ny\",2\n3,4\n", ',' },
+        .{ 4, "a,b\n\"x,\ny\",2\n3\n", ',' },
+        .{ null, "a\tb\n1\t2\n", '\t' },
+        .{ null, "", ',' },
+        .{ null, "a,b", ',' },
+        .{ null, "\n\n", ',' },
+        .{ 5, "\na,b\n1,2\n\n3", ',' },
+        .{ null, "\xEF\xBB\xBF\"a,b\",c\n1,2\n", ',' },
+        .{ 2, "a" ++ ",a" ** 299 ++ "\n1" ++ ",1" ** 298 ++ "\n", ',' },
+        .{ null, "a" ++ ",a" ** 299 ++ "\n1" ++ ",1" ** 299 ++ "\n", ',' },
+        // Every chunk boundary but the first falls inside the quotes.
+        .{ 41, "a,b\n1,\"" ++ "x,y,z\n" ** 38 ++ "\"\n1,2,3\n", ',' },
+    }) |c| for ([_]usize{ 1, 2, 3, 7 }) |threads| {
+        try std.testing.expectEqual(c[0], try findRaggedLine(std.testing.allocator, c[1], c[2], threads));
+    };
 }
 
 /// One plain sentence per error a query can hit, for the CLI and MCP (#302).
@@ -4668,12 +4443,8 @@ fn executeScalarAgg(
     const opt_slots = try OptionalSlots.forSpecs(ka.allocator(), agg_specs.items, n_aggs);
     var accum = try CompactAccum.init(ka.allocator(), empty_keys, n_aggs, opt_slots);
 
-    var splitter = simd.FieldSplitter.init(allocator);
-    defer splitter.deinit();
-
-    // -- Scan (parallel on large files, sequential on small) --
+    // -- Scan: a worker per chunk; one runs here, on the calling thread --
     const num_cores_sa = options_mod.effectiveThreadCount(opts);
-    const agg_workers = scanWorkers(num_cores_sa, file_size);
 
     // `SELECT COUNT(*)` with nothing to filter on needs record boundaries and
     // nothing else, so it does not have to split a single field. fast_count
@@ -4700,8 +4471,8 @@ fn executeScalarAgg(
     ) else null;
     if (fast_count_n) |n| {
         accum.count = @intCast(n);
-    } else if (agg_workers > 1) {
-        const n_threads = agg_workers;
+    } else {
+        const n_threads = scanWorkers(num_cores_sa, file_size);
         var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
         defer plan.deinit();
         retry: while (true) {
@@ -4719,7 +4490,7 @@ fn executeScalarAgg(
                 thread_ctxs[i] = .{
                     .file_path = query.file_path,
                     .preopened = preopened,
-                    .mapped = if (builtin.os.tag == .linux) data else null,
+                    .mapped = if (builtin.os.tag == .linux or n_threads == 1) data else null,
                     .chunk_start = plan.start(i),
                     .chunk_end = plan.end(i),
                     .lower_header = lower_header,
@@ -4735,9 +4506,17 @@ fn executeScalarAgg(
                     .distinct = distinct.worker(i),
                     .err = null,
                 };
-                threads[i] = try std.Thread.spawn(.{}, scalarAggWorkerThread, .{&thread_ctxs[i]});
             }
-            for (threads) |t| t.join();
+            if (n_threads == 1) {
+                scalarAggWorkerThread(&thread_ctxs[0]);
+            } else {
+                var spawned: usize = 0;
+                defer for (threads[0..spawned]) |t| t.join();
+                for (thread_ctxs, threads) |*c, *t| {
+                    t.* = try std.Thread.spawn(.{}, scalarAggWorkerThread, .{c});
+                    spawned += 1;
+                }
+            }
 
             for (thread_ctxs) |ctx| {
                 if (ctx.err) |e| {
@@ -4780,60 +4559,6 @@ fn executeScalarAgg(
                 }
             }
             break :retry;
-        }
-    } else {
-        // -- Sequential scan --
-        var distinct = try SharedDistinct.init(allocator, agg_specs.items, 0, 1);
-        defer distinct.deinit();
-        var scan_pos: usize = hinfo.data_start;
-        var unescape_arena = std.heap.ArenaAllocator.init(allocator);
-        defer unescape_arena.deinit();
-        while (scan_pos < data.len) {
-            const line_start = scan_pos;
-            const nl = csv.findRecordEnd(data, scan_pos, opts.delimiter);
-            var line_end = nl orelse data.len;
-            scan_pos = if (nl) |n| n + 1 else data.len;
-            if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
-            // A blank line splits into one empty field: the row it is in a
-            // one-column file (csv.blankLineIsRow); otherwise skip it.
-            if (line_end <= line_start and !csv.blankLineIsRow(lower_header.len)) continue;
-
-            const record = try splitter.split(data[line_start..line_end], opts.delimiter);
-            if (std.mem.indexOfScalar(u8, data[line_start..line_end], '"') != null) {
-                _ = unescape_arena.reset(.retain_capacity);
-                simd.unescapeSplitFields(unescape_arena.allocator(), data[line_start..line_end], record);
-            }
-
-            // WHERE filter
-            if (query.where_expr) |expr| {
-                if (expr == .comparison) {
-                    const comp = expr.comparison;
-                    const cidx = where_col_idx orelse continue;
-                    if (cidx >= record.len) continue;
-                    const fv = record[cidx];
-                    var matches = false;
-                    if (comp.numeric_value) |threshold| {
-                        const val = parseNumericFast(fv) catch {
-                            if (opts.strict) return error.StrictModeNonNumericValue;
-                            continue;
-                        };
-                        matches = switch (comp.operator) {
-                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
-                            .like => parser.matchLike(fv, comp.value),
-                            .ilike => parser.matchILike(fv, comp.value),
-                            .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
-                        };
-                    } else {
-                        matches = parser.compareValues(comp, fv);
-                    }
-                    if (!matches) continue;
-                } else {
-                    if (!parser.evaluateDirect(expr, record, lower_header)) continue;
-                }
-            }
-
-            // Accumulate
-            try scalarAdd(&accum, ka.allocator(), agg_specs.items, distinct.worker(0), opts, record);
         }
     }
 
@@ -11092,12 +10817,6 @@ test "NOW() in a GROUP BY query is the same value for every group" {
     try std.testing.expectEqualStrings("created_at,NOW(),COUNT(*)\na,2026-03-05 07:08:09,2\nb,2026-03-05 07:08:09,1\n", data);
 }
 
-test "bare CURRENT_DATE routes to the scalar path" {
-    var q = try parser.parseAt(std.testing.allocator, "SELECT id, CURRENT_DATE FROM 'f.csv'", 0);
-    defer q.deinit();
-    try std.testing.expect(hasScalarSelectFunctions(q));
-}
-
 test "REPEAT, POSITION and INSTR: SELECT list, nesting and GROUP BY" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -11294,10 +11013,9 @@ test "column names with spaces: quoted identifiers, deny list and SELECT * (#280
     try std.testing.expectEqualStrings("First Name,city\nAnn,New York\nBob,Boston\n", star);
 }
 
-test "ORDER BY on the 1-thread mmap path writes the same bytes as the parallel path" {
-    // Over 10 MiB, so threads = 1 takes mmap_engine and threads = 4 takes
-    // parallel_mmap. mmap_engine used to join fields with a bare "," and
-    // never quote them, so a field with a comma or quote broke the row.
+test "ORDER BY on one thread writes the same bytes as on four" {
+    // One thread had an engine of its own, which joined fields with a bare ","
+    // and never quoted them, so a field with a comma or quote broke the row.
     const allocator = std.testing.allocator;
     const n_rows: usize = 300_000;
     var tmp = std.testing.tmpDir(.{});
@@ -11523,7 +11241,6 @@ test "ORDER BY full sort on the parallel path: complete, ordered and quoted like
     const sql = try std.fmt.allocPrint(allocator, "SELECT score, name, id FROM '{s}' ORDER BY score DESC", .{in_path});
     defer allocator.free(sql);
 
-    // threads = 1 takes mmap_engine; the others take parallel_mmap.
     for ([_]usize{ 1, 2, 4 }) |threads| {
         var query = try parser.parse(allocator, sql);
         defer query.deinit();
@@ -11617,6 +11334,37 @@ fn runLargeQueryForTest(allocator: Allocator, tmp: *std.testing.TmpDir, sql_tmpl
     return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
 }
 
+/// What the other engines must write: for a plain SELECT the answer of the
+/// sequential engine, which otherwise takes files of up to 1 MiB, else that of
+/// one worker.
+fn runReferenceForTest(allocator: Allocator, tmp: *std.testing.TmpDir, sql_tmpl: []const u8, opts: options_mod.Options) ![]u8 {
+    var in_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const in_path = try tmp.dir.realpath("input.csv", &in_path_buf);
+    const sql = try std.mem.replaceOwned(u8, allocator, sql_tmpl, "{s}", in_path);
+    defer allocator.free(sql);
+    var parsed = try parser.parse(allocator, sql);
+    defer parsed.deinit();
+    var query = parsed;
+    if (query.joins.len > 0 or hasAggregates(query) or query.group_by.len > 0 or distinctAsGroupBy(query)) {
+        var one = opts;
+        one.threads = 1;
+        return runLargeQueryForTest(allocator, tmp, sql_tmpl, one);
+    }
+    var bound = std.heap.ArenaAllocator.init(allocator);
+    defer bound.deinit();
+    if (query.where_expr) |we| query.where_expr = try bindToFile(bound.allocator(), we, in_path, opts, null);
+    const in_file = try tmp.dir.openFile("input.csv", .{});
+    defer in_file.close();
+    var reader = try bulk_csv.BulkCsvReader.init(allocator, in_file);
+    defer reader.deinit();
+    reader.delimiter = opts.delimiter;
+    const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+    defer out_file.close();
+    try executeSequential(allocator, query, &reader, out_file, opts);
+    try out_file.seekTo(0);
+    return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
 test "MIN and MAX of a text column compare strings, as DuckDB does" {
     // A column whose values are not all numbers is text: MIN/MAX are the
     // smallest and largest strings in byte order ("10" before "9", "Z"
@@ -11664,11 +11412,11 @@ test "ORDER BY a text column compares strings even where values parse as numbers
     // DuckDB types a column from its first 20,480 rows: one with leading
     // zeros (z) or a word (m) there is text, and sorts as strings, so
     // "1000" < "14" < "7". csvql compared any two values that parse as
-    // numbers by value. Three sizes for the sequential, mmap and parallel
-    // engines; single-key, top-N, multi-key and GROUP BY ordering.
+    // numbers by value. Three sizes: the sequential engine, then
+    // fewer workers than cores, then one a core; single-key, top-N, multi-key and GROUP BY ordering.
     const allocator = std.testing.allocator;
     const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
-        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 20_000, .min = 0, .max = 1 << 20 },
         .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
         .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
     };
@@ -11769,11 +11517,11 @@ test "blank lines: skipped with several columns, an empty row with one, on every
     // DuckDB's rule (csv.blankLineIsRow). Paths disagreed: COUNT(*)'s fast
     // count and the sequential reader kept blank lines in a file with
     // several columns, and the mmap, parallel and GROUP BY scans dropped
-    // them from a file with one. Three sizes for the sequential, mmap and
-    // parallel engines; no quotes, so COUNT(*) takes the fast count.
+    // them from a file with one. Three sizes: the sequential engine, then
+    // fewer workers than cores, then one a core; no quotes, so COUNT(*) takes the fast count.
     const allocator = std.testing.allocator;
     const sizes = [_]struct { multi: usize, single: usize, min: u64, max: u64 }{
-        .{ .multi = 20_000, .single = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .multi = 20_000, .single = 20_000, .min = 0, .max = 1 << 20 },
         .{ .multi = 150_000, .single = 300_000, .min = 5 << 20, .max = 10 << 20 },
         .{ .multi = 300_000, .single = 600_000, .min = 10 << 20, .max = 1 << 30 },
     };
@@ -11930,10 +11678,11 @@ test "a quote inside an unquoted field stays literal on every path" {
     // (DuckDB agrees): only a quote at the start of a field opens a quoted
     // one. Paths that unescaped `""` anywhere turned ab""c into ab"c, and
     // COUNT(*)'s quote-parity count took x"y as opening a quoted field.
-    // Three sizes for the sequential, mmap and parallel engines.
+    // Three sizes: the sequential engine, then fewer workers than cores, then
+    // one a core.
     const allocator = std.testing.allocator;
     const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
-        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 20_000, .min = 0, .max = 1 << 20 },
         .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
         .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
     };
@@ -12299,11 +12048,11 @@ test "parallel paths split exactly when quoted fields hold newlines" {
         "SELECT id, g FROM '{s}' WHERE id > 5 LIMIT 100000",
     };
     for (queries) |sql| {
-        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        const want = try runReferenceForTest(allocator, &tmp, sql, .{});
         defer allocator.free(want);
         // The reference itself must not see the record-like text as rows.
         if (std.mem.startsWith(u8, sql, "SELECT g,")) try std.testing.expect(std.mem.indexOf(u8, want, "gX") == null);
-        for ([_]usize{ 2, 3, 8 }) |threads| {
+        for ([_]usize{ 1, 2, 3, 8 }) |threads| {
             const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
             defer allocator.free(got);
             try std.testing.expectEqualStrings(want, got);
@@ -12363,10 +12112,10 @@ test "a file of a few MiB: workers give the one-thread result" {
         "SELECT id, t FROM '{s}' ORDER BY id DESC LIMIT 5",
     };
     for (queries) |sql| {
-        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        const want = try runReferenceForTest(allocator, &tmp, sql, .{});
         defer allocator.free(want);
         if (std.mem.startsWith(u8, sql, "SELECT g,")) try std.testing.expect(std.mem.indexOf(u8, want, "gX") == null);
-        for ([_]usize{ 2, 3, 8, 64 }) |threads| {
+        for ([_]usize{ 1, 2, 3, 8, 64 }) |threads| {
             const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
             defer allocator.free(got);
             try std.testing.expectEqualStrings(want, got);
@@ -12398,12 +12147,12 @@ test "a file of a few MiB: workers give the one-thread result" {
 }
 
 test "multi-column ORDER BY on the parallel path writes what the sequential engine writes" {
-    // Over 10 MiB so threads > 1 takes parallel_mmap. Every key has few
+    // Every key has few
     // distinct values, so rows tie on one key and are ordered by the next,
     // and many rows tie on all of them and must keep file order. b holds -0
     // and 0, which compare equal. The sequential engine's MultiKeyCtx is
     // the reference. name is text, so a query sorting on it, like one with
-    // more keys than the parallel sort takes, runs on the sequential engine.
+    // more keys than a sort entry holds, sorts rows (rowSort).
     // A full sort of narrow columns carries each row's output in its sort
     // entry; some names are quoted with a comma, hold a doubled quote or
     // are too long for that, and those rows are read from the file.
@@ -12458,9 +12207,9 @@ test "multi-column ORDER BY on the parallel path writes what the sequential engi
         "SELECT id, name FROM '{s}' ORDER BY a, name LIMIT 5000",
     };
     for (queries) |sql| {
-        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1 });
+        const want = try runReferenceForTest(allocator, &tmp, sql, .{});
         defer allocator.free(want);
-        for ([_]usize{ 3, 4 }) |threads| {
+        for ([_]usize{ 1, 3, 4 }) |threads| {
             const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
             defer allocator.free(got);
             std.testing.expectEqualStrings(want, got) catch |err| {
@@ -12567,8 +12316,7 @@ test "ORDER BY on the parallel path: CRLF, empty fields, key in the last column,
 test "rows wider than 256 fields: every engine path gives the narrow file's answers" {
     // A 300-column file and a narrow file holding only the columns the
     // queries use must give the same output. Sizes pick the engine: small →
-    // sequential, over 5 MiB with one thread → mmap_engine, over 10 MiB with
-    // four → parallel_mmap. Every 7th row quotes c150 around a comma, so
+    // sequential, over 1 MiB → parallel_mmap. Every 7th row quotes c150 around a comma, so
     // wide rows take both the quote-free and the quote-aware splits.
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -12720,10 +12468,10 @@ test "a row wider than the header: extra fields are ignored on every engine path
 }
 
 test "quoted header names and --no-input-header read the same on every engine path" {
-    // Sizes pick the engine: small → sequential, over 5 MiB with one thread →
-    // mmap_engine, over 10 MiB with four → parallel_mmap. mmap_engine used to
-    // split the header on every delimiter, so a quoted name holding one
-    // shifted every later column, and it ignored --no-input-header.
+    // Sizes pick the engine: small → sequential, over 1 MiB → parallel_mmap.
+    // One thread had an engine of its own that split the header on every
+    // delimiter, so a quoted name holding one shifted every later column, and it
+    // ignored --no-input-header.
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12817,11 +12565,11 @@ test "0b binary and NaN values read as DuckDB does on every path" {
     // DuckDB reads `0b101` as 5 and orders NaN (`nan`, `NaN`, `-nan`) after
     // every number and equal to itself: MAX is NaN, `v > k` keeps NaN rows.
     // csvql skipped binary values, sorted `-nan` before every number and let
-    // NaN drop out of comparisons. Sizes for the sequential, mmap and
-    // parallel engines; full sorts, top-N, WHERE and aggregates.
+    // NaN drop out of comparisons. Three sizes: the sequential engine,
+    // then fewer workers than cores, then one a core; full sorts, top-N, WHERE and aggregates.
     const allocator = std.testing.allocator;
     const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
-        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 20_000, .min = 0, .max = 1 << 20 },
         .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
         .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
     };
@@ -12957,12 +12705,13 @@ test "0b binary and NaN values read as DuckDB does on every path" {
 test "empty values sort as NULL: last by default, first with NULLS FIRST, on every path" {
     // DuckDB reads an empty value (bare or "") as NULL and sorts NULLs last
     // for ASC and DESC alike; csvql sorted them as the smallest value. Three
-    // sizes for the sequential, mmap and parallel engines; full sorts, top-N
-    // (the heap), multi-key and GROUP BY. t also checks text top-N past the
-    // first 8 bytes, which the heap's radix key alone does not order.
+    // sizes: the sequential engine, then fewer workers than cores, then one a
+    // core; full sorts, top-N (the heap), multi-key and GROUP BY. t also checks
+    // text top-N past the first 8 bytes, which the heap's radix key alone does
+    // not order.
     const allocator = std.testing.allocator;
     const sizes = [_]struct { rows: usize, min: u64, max: u64 }{
-        .{ .rows = 20_000, .min = 0, .max = 5 << 20 },
+        .{ .rows = 12_000, .min = 0, .max = 1 << 20 },
         .{ .rows = 150_000, .min = 5 << 20, .max = 10 << 20 },
         .{ .rows = 300_000, .min = 10 << 20, .max = 1 << 30 },
     };
@@ -13072,7 +12821,7 @@ test "empty values sort as NULL: last by default, first with NULLS FIRST, on eve
 }
 
 test "NULLS FIRST survives the alias rewrite of a JOIN with GROUP BY" {
-    // executeJoinThenAggregate rewrites ORDER BY aliases into a new OrderBy;
+    // executeStagedJoin rewrites ORDER BY aliases into a new OrderBy;
     // each key's NULLS FIRST has to come along. Outputs checked in DuckDB.
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -13109,7 +12858,7 @@ test "JOIN: an empty key is NULL and matches nothing, not even another" {
         // Only the columns named are staged for the aggregate, by any of
         // SELECT, WHERE, GROUP BY, HAVING and ORDER BY.
         .{ .sql = "SELECT l.v, SUM(r.w) AS s FROM '{s}' l LEFT JOIN '{r}' r ON l.k = r.k WHERE l.id < 5 GROUP BY l.v ORDER BY s DESC, l.v", .want = "v,s\nx,70\nz,40\nw,\ny,\n" },
-        .{ .sql = "SELECT r.k FROM '{s}' l JOIN '{r}' r ON l.k = r.k GROUP BY r.k HAVING COUNT(*) > 1", .want = "r.k\na\n" },
+        .{ .sql = "SELECT r.k FROM '{s}' l JOIN '{r}' r ON l.k = r.k GROUP BY r.k HAVING COUNT(*) > 1", .want = "k\na\n" },
         .{ .sql = "SELECT l.id FROM '{s}' l JOIN '{r}' r ON l.k = r.k WHERE r.w > 10 AND (l.v = 'x' OR r.k = 'b')", .want = "id\n1\n3\n" },
     };
     for (cases) |c| {
@@ -13162,20 +12911,90 @@ test "JOIN writes each chunk's rows once, in the base table's order" {
     for ([_][]const u8{ "JOIN", "LEFT JOIN" }) |join| {
         const sql = try std.fmt.allocPrint(allocator, "SELECT a.id, b.tag FROM '{s}' a {s} '{s}' b ON a.k = b.k", .{ bp, join, rp });
         defer allocator.free(sql);
-        var hashes: [2]u64 = undefined;
-        for ([_]usize{ 1, 4 }, &hashes) |threads, *h| {
-            var query = try parser.parse(allocator, sql);
-            defer query.deinit();
-            const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
-            defer out_file.close();
-            try execute(allocator, query, out_file, .{ .threads = threads });
-            try out_file.seekTo(0);
-            const out = try out_file.readToEndAlloc(allocator, 1 << 30);
-            defer allocator.free(out);
-            try std.testing.expect(out.len > JoinPart.max_held * 3 / 2);
-            h.* = std.hash.Wyhash.hash(0, out);
+        // --max-join-rows with a LIMIT joins one base row after the other.
+        const limited = try std.fmt.allocPrint(allocator, "{s} LIMIT 2000000", .{sql});
+        defer allocator.free(limited);
+        const all = try runLargeQueryForTest(allocator, &tmp, limited, .{ .max_join_rows = 1 << 40 });
+        defer allocator.free(all);
+        try std.testing.expect(all.len > JoinPart.max_held * 3 / 2);
+        // Where each line of it ends: the header's, then the rows'.
+        var ends: std.ArrayListUnmanaged(usize) = .empty;
+        defer ends.deinit(allocator);
+        for (all, 1..) |c, i| if (c == '\n') try ends.append(allocator, i);
+        const n = ends.items.len - 1;
+        for ([_]usize{ 1, 4 }) |threads| {
+            const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+            defer allocator.free(got);
+            try std.testing.expect(std.mem.eql(u8, all, got));
+            // The same rows where the header is one of them.
+            const bare_sql = try std.fmt.allocPrint(allocator, "SELECT a.c1, b.c2 FROM '{s}' a {s} '{s}' b ON a.c2 = b.c1", .{ bp, join, rp });
+            defer allocator.free(bare_sql);
+            const bare = try runLargeQueryForTest(allocator, &tmp, bare_sql, .{ .threads = threads, .no_input_header = true });
+            defer allocator.free(bare);
+            try std.testing.expectStringStartsWith(bare, "c1,c2\n");
+            try std.testing.expect(std.mem.eql(u8, all, bare["c1,c2\n".len..]));
+            for ([_][2]usize{ .{ 0, 1 }, .{ 0, 9000 }, .{ 5000, 3 }, .{ 9000, 12_000 }, .{ n - 2, 5 }, .{ n, 1 }, .{ n - 7, 0 }, .{ 12_345, 0 } }) |c| {
+                const from, const most = c;
+                const cut_sql = if (most == 0)
+                    try std.fmt.allocPrint(allocator, "{s} OFFSET {d}", .{ sql, from })
+                else
+                    try std.fmt.allocPrint(allocator, "{s} LIMIT {d} OFFSET {d}", .{ sql, most, from });
+                defer allocator.free(cut_sql);
+                const cut = try runLargeQueryForTest(allocator, &tmp, cut_sql, .{ .threads = threads });
+                defer allocator.free(cut);
+                errdefer std.debug.print("{s} LIMIT {d} OFFSET {d}, {d} threads\n", .{ join, most, from, threads });
+                const head = ends.items[0];
+                try std.testing.expect(std.mem.eql(u8, all[0..head], cut[0..head]));
+                const to = if (most == 0) n else @min(n, from + most);
+                try std.testing.expect(std.mem.eql(u8, all[ends.items[from]..ends.items[to]], cut[head..]));
+            }
         }
-        try std.testing.expectEqual(hashes[0], hashes[1]);
+    }
+}
+
+test "DISTINCT and GROUP BY over a JOIN: names both tables have, JSON, text literals" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,label\nx,one\ny,two\nx,uno\n" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    for ([_]usize{ 1, 20_000 }) |times| {
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [64 * 1024]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,k,city,pad\n");
+            for (0..times) |_| try w.writeAll("2,y,Rome,p\n1,x,\"Oslo, NO\",p\n3,,Bern,p\n1,x,Rome,padding-to-make-it-over-a-megabyte\n");
+            try w.flush();
+        }
+        for ([_][2][]const u8{
+            .{ "SELECT DISTINCT a.k, b.k, b.label FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.label, a.k", "k,k,label\nx,x,one\ny,y,two\nx,x,uno\n" },
+            .{ "SELECT DISTINCT a.city FROM '{s}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY city DESC LIMIT 2 OFFSET 1", "city\n\"Oslo, NO\"\nBern\n" },
+            .{ "SELECT DISTINCT UPPER(a.city) AS c FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY c", "c\n\"OSLO, NO\"\nROME\n" },
+            // Sorted by what it does not select: the first row of each value counts.
+            .{ "SELECT DISTINCT a.city FROM '{s}' a JOIN '{r}' b ON a.k = b.k ORDER BY a.id DESC", "city\nRome\n\"Oslo, NO\"\n" },
+            .{ "SELECT DISTINCT * FROM '{s}' a JOIN '{r}' b ON a.k = b.k WHERE a.id = 1 LIMIT 3", "id,k,city,pad,k,label\n1,x,\"Oslo, NO\",p,x,one\n1,x,\"Oslo, NO\",p,x,uno\n1,x,Rome,padding-to-make-it-over-a-megabyte,x,one\n" },
+            .{ "SELECT DISTINCT a.k FROM '{s}' a JOIN '{r}' b ON a.k = b.k LIMIT 0", "k\n" },
+            .{ "SELECT a.k, b.k, MIN(a.id) AS m FROM '{s}' a JOIN '{r}' b ON a.k = b.k GROUP BY a.k, b.k ORDER BY a.k DESC", "k,k,m\ny,y,2\nx,x,1\n" },
+            .{ "SELECT CASE WHEN a.k = 'k' THEN 'label' ELSE 'k' END AS \"k\", MAX(b.label) AS m FROM '{s}' a JOIN '{r}' b ON a.k = b.k GROUP BY CASE WHEN a.k = 'k' THEN 'label' ELSE 'k' END", "k,m\nk,uno\n" },
+        }) |c| {
+            const sql = try std.mem.replaceOwned(u8, allocator, c[0], "{r}", rp);
+            defer allocator.free(sql);
+            errdefer std.debug.print("query: {s}\n", .{sql});
+            for ([_]usize{ 1, 3 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+                defer allocator.free(got);
+                try std.testing.expectEqualStrings(c[1], got);
+            }
+        }
+        const json_sql = try std.fmt.allocPrint(allocator, "SELECT a.city AS town, b.k, MAX(a.id) AS m FROM '{{s}}' a JOIN '{s}' b ON a.k = b.k GROUP BY a.city, b.k ORDER BY town, b.k", .{rp});
+        defer allocator.free(json_sql);
+        const json = try runLargeQueryForTest(allocator, &tmp, json_sql, .{ .format = .jsonl });
+        defer allocator.free(json);
+        try std.testing.expectEqualStrings("{\"town\":\"Oslo, NO\",\"k\":\"x\",\"m\":1}\n{\"town\":\"Rome\",\"k\":\"x\",\"m\":1}\n{\"town\":\"Rome\",\"k\":\"y\",\"m\":2}\n", json);
     }
 }
 
@@ -13660,7 +13479,7 @@ test "DISTINCT compares whole rows, however long" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // The key was cut at 8192 bytes everywhere but in mmap_engine (#97).
+    // The key was cut at 8192 bytes (#97).
     const long = "x" ** 8200;
     const data = "a,b\n" ++ long ++ "1,1\n" ++ long ++ "2,1\n" ++ long ++ "2,2\n" ++ long ++ "1,1\n";
     const cases = [_]struct { sql: []const u8, rows: usize }{
@@ -14000,11 +13819,13 @@ test "JSON holds the rows CSV does, on one thread and several: sorted, joined, n
         defer allocator.free(sql);
         errdefer std.debug.print("query: {s}\n", .{sql});
         for ([_]options_mod.OutputFormat{ .json, .jsonl }) |format| {
-            const one = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1, .format = format });
+            const one = try runReferenceForTest(allocator, &tmp, sql, .{ .format = format });
             defer allocator.free(one);
-            const several = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 3, .format = format });
-            defer allocator.free(several);
-            try std.testing.expectEqualStrings(one, several);
+            for ([_]usize{ 1, 3 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads, .format = format });
+                defer allocator.free(got);
+                try std.testing.expectEqualStrings(one, got);
+            }
             if (format == .jsonl) {
                 if (c.first.len > 2) try std.testing.expectStringStartsWith(one, c.first);
                 continue;
@@ -14017,5 +13838,219 @@ test "JSON holds the rows CSV does, on one thread and several: sorted, joined, n
             try std.testing.expectEqual(std.mem.count(u8, jsonl, "\n"), parsed.value.array.items.len);
             if (std.mem.eql(u8, c.first, "[]")) try std.testing.expectEqual(@as(usize, 0), parsed.value.array.items.len);
         }
+    }
+}
+
+test "LIMIT, OFFSET and DISTINCT cut a parallel scan where they cut a sequential one" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 260_000;
+    // The pieces of the second file start inside quotes: the scan starts over.
+    for ([_]bool{ false, true }) |newlines| {
+        {
+            const f = try tmp.dir.createFile("input.csv", .{});
+            defer f.close();
+            var buf: [64 * 1024]u8 = undefined;
+            var fw = f.writer(&buf);
+            const w = &fw.interface;
+            try w.writeAll("id,k,name,pad\n");
+            for (0..n) |i| {
+                try w.print("{d},{d},", .{ i, i % 1000 });
+                if (newlines) try w.print("\"a\n{d},b\n{d},c\"", .{ i % 10, i % 10 }) else try w.print("n{d}", .{i % 10});
+                try w.writeAll(",padding-to-make-it-over-sixteen-megabytes-long-enough\n");
+            }
+            try w.flush();
+        }
+        try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 2 * 8 << 20);
+        for ([_][]const u8{
+            "SELECT id FROM '{s}' LIMIT 0",
+            "SELECT id, name FROM '{s}' LIMIT 3",
+            "SELECT id FROM '{s}' LIMIT 1 OFFSET 259999",
+            "SELECT id FROM '{s}' LIMIT 5 OFFSET 260000",
+            "SELECT id FROM '{s}' OFFSET 259990",
+            "SELECT * FROM '{s}' LIMIT 100000 OFFSET 100000",
+            "SELECT id, name FROM '{s}' WHERE k = 999 LIMIT 100 OFFSET 101",
+            "SELECT id FROM '{s}' WHERE k = 999 AND id > 259000 LIMIT 5",
+            "SELECT id FROM '{s}' WHERE id < k OFFSET 3",
+            "SELECT id FROM '{s}' WHERE k > 1000 LIMIT 5",
+            "SELECT UPPER(name) AS u, id * 2 FROM '{s}' LIMIT 3 OFFSET 200000",
+            "SELECT DISTINCT * FROM '{s}' LIMIT 4 OFFSET 150000",
+            "SELECT DISTINCT * FROM '{s}' OFFSET 259999",
+        }) |sql| for ([_]options_mod.OutputFormat{ .csv, .json, .jsonl }) |format| {
+            const want = try runReferenceForTest(allocator, &tmp, sql, .{ .format = format });
+            defer allocator.free(want);
+            for ([_]usize{ 1, 3 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads, .format = format });
+                defer allocator.free(got);
+                if (std.mem.eql(u8, want, got)) continue;
+                std.debug.print("query: {s}, threads: {d}, {t}\n", .{ sql, threads, format });
+                return error.TestExpectedEqual;
+            }
+        };
+    }
+    // A LIMIT does not read on to a value that --strict refuses.
+    {
+        const f = try tmp.dir.createFile("input.csv", .{ .truncate = false });
+        defer f.close();
+        try f.seekFromEnd(0);
+        try f.writeAll("1,x,y,z\n");
+    }
+    const strict = options_mod.Options{ .strict = true, .threads = 3 };
+    const got = try runLargeQueryForTest(allocator, &tmp, "SELECT id FROM '{s}' WHERE k > 997 LIMIT 2", strict);
+    defer allocator.free(got);
+    try std.testing.expectEqualStrings("id\n998\n999\n", got);
+    try std.testing.expectError(error.StrictModeNonNumericValue, runLargeQueryForTest(allocator, &tmp, "SELECT id FROM '{s}' WHERE k > 997", strict));
+}
+
+/// `sql` on standard input: `data` through a pipe, or the file itself.
+fn runStdinForTest(allocator: Allocator, tmp: *std.testing.TmpDir, data: []const u8, piped: bool, sql: []const u8, opts: options_mod.Options) ![]u8 {
+    var query = try parser.parse(allocator, sql);
+    defer query.deinit();
+    const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+    defer out_file.close();
+    if (piped) {
+        const Feed = struct {
+            fn run(fd: std.posix.fd_t, bytes: []const u8) void {
+                const f = std.fs.File{ .handle = fd };
+                defer f.close();
+                f.writeAll(bytes) catch {}; // a LIMIT closes the pipe early
+            }
+        };
+        const fds = try std.posix.pipe();
+        const feeder = try std.Thread.spawn(.{}, Feed.run, .{ fds[1], data });
+        defer feeder.join();
+        const in = std.fs.File{ .handle = fds[0] };
+        defer in.close();
+        try executeStdin(allocator, query, in, out_file, opts);
+    } else {
+        const in = try tmp.dir.openFile("input.csv", .{});
+        defer in.close();
+        try executeStdin(allocator, query, in, out_file, opts);
+    }
+    try out_file.seekTo(0);
+    return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
+test "standard input answers as a file does, from a pipe and from a redirect" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // A LIMIT leaves the pipe before its writer is done.
+    var ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var before: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, &ignore, &before);
+    defer std.posix.sigaction(std.posix.SIG.PIPE, &before, null);
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "r.csv", .data = "g,label\ng1,one\n\"g,2\",two\n" });
+    var right_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const right = try tmp.dir.realpath("r.csv", &right_buf);
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(allocator);
+    for ([_]usize{ 3, 60_000 }) |rows| {
+        data.clearRetainingCapacity();
+        try data.appendSlice(allocator, "\xEF\xBB\xBFid,g,v,w\r\n");
+        for (0..rows) |i| {
+            const g = ([_][]const u8{ "g1", "\"g,2\"", "\"a\n\"\"b\"\"\"", "" })[i % 4];
+            // v is a number up to the rows a file is typed by, w is text.
+            try data.print(allocator, "{d},{s},{d},{s}{d}\r\n", .{ i, g, (i * 7919) % 1000, if (i % 100 == 2) "w" else "", (i * 104729) % 1000 });
+            if (i % 50 == 1) try data.appendSlice(allocator, "\r\n");
+        }
+        try tmp.dir.writeFile(.{ .sub_path = "input.csv", .data = data.items });
+        for ([_][]const u8{
+            "SELECT * FROM '-'",
+            "SELECT id, g FROM 'stdin' WHERE v > 990",
+            "SELECT id, UPPER(g) AS u FROM '-' WHERE g LIKE 'a%' LIMIT 7 OFFSET 2",
+            "SELECT id FROM '-' LIMIT 2",
+            "SELECT id FROM '-' WHERE v < w",
+            "SELECT id FROM '-' WHERE v < id AND id < 900",
+            "SELECT DISTINCT g FROM '-' ORDER BY g",
+            "SELECT DISTINCT * FROM '-'",
+            "SELECT id, v FROM '-' ORDER BY v DESC, id LIMIT 9",
+            "SELECT id, w FROM '-' ORDER BY w",
+            "SELECT g, COUNT(*), SUM(v) FROM '-' GROUP BY g ORDER BY g",
+            "SELECT COUNT(*), MAX(w) FROM '-'",
+            "SELECT a.id, b.label FROM '-' a JOIN '{r}' b ON a.g = b.g",
+            "SELECT a.id, b.label FROM '-' a LEFT JOIN '{r}' b ON a.g = b.g ORDER BY a.v, a.id LIMIT 5",
+            "SELECT b.label, COUNT(*) FROM '-' a JOIN '{r}' b ON a.g = b.g GROUP BY b.label ORDER BY b.label",
+        }) |tmpl| for ([_]bool{ false, true }) |no_header| {
+            if (no_header and std.mem.indexOf(u8, tmpl, "* FROM") == null) continue;
+            const sql = try std.mem.replaceOwned(u8, allocator, tmpl, "{r}", right);
+            defer allocator.free(sql);
+            errdefer std.debug.print("query: {s}\n", .{sql});
+            const from_file = try std.mem.replaceOwned(u8, allocator, sql, if (std.mem.indexOf(u8, sql, "'stdin'") != null) "'stdin'" else "'-'", "'{s}'");
+            defer allocator.free(from_file);
+            const opts = options_mod.Options{ .threads = 2, .no_input_header = no_header };
+            const want = try runLargeQueryForTest(allocator, &tmp, from_file, opts);
+            defer allocator.free(want);
+            for ([_]bool{ true, false }) |piped| {
+                const got = try runStdinForTest(allocator, &tmp, data.items, piped, sql, opts);
+                defer allocator.free(got);
+                try std.testing.expectEqualStrings(want, got);
+            }
+        };
+    }
+    try std.testing.expectError(error.EmptyFile, runStdinForTest(allocator, &tmp, "", true, "SELECT * FROM '-'", .{}));
+
+    // --strict checks a pipe too: its rows as they come, or all of them first.
+    const ragged = "a,b\n1,\"x\ny\"\n\n2\n";
+    try tmp.dir.writeFile(.{ .sub_path = "input.csv", .data = ragged });
+    for ([_][]const u8{ "SELECT a FROM '-'", "SELECT COUNT(*) FROM '-'", "SELECT a FROM '-' ORDER BY a" }) |sql| for ([_]bool{ true, false }) |piped| {
+        ragged_line = 0;
+        try std.testing.expectError(error.RaggedRow, runStdinForTest(allocator, &tmp, ragged, piped, sql, .{ .strict = true }));
+        try std.testing.expectEqual(@as(usize, 5), ragged_line);
+    };
+}
+
+test "a record longer than the read buffer does not end the file" {
+    // Whatever followed one was dropped, without an error, by every query that
+    // reads record by record.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        try f.writeAll("id,t\n1,a\n2,\"" ++ "x" ** (3 << 20) ++ "\"\n3,c\n4,d\n");
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "r.csv", .data = "id,label\n2,two\n4,four\n" });
+    var right_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const right = try tmp.dir.realpath("r.csv", &right_buf);
+    const join = try std.fmt.allocPrint(allocator, "SELECT a.id, b.label FROM '{{s}}' a JOIN '{s}' b ON a.id = b.id LIMIT 9", .{right});
+    defer allocator.free(join);
+    for ([_][2][]const u8{
+        .{ "SELECT id FROM '{s}'", "id\n1\n2\n3\n4\n" },
+        .{ "SELECT id FROM '{s}' LIMIT 10", "id\n1\n2\n3\n4\n" },
+        .{ "SELECT id, LENGTH(t) AS n FROM '{s}' OFFSET 1", "id,n\n2,3145728\n3,1\n4,1\n" },
+        .{ join, "id,label\n2,two\n4,four\n" },
+    }) |c| {
+        const want = try runReferenceForTest(allocator, &tmp, c[0], .{});
+        defer allocator.free(want);
+        try std.testing.expectEqualStrings(c[1], want);
+        for ([_]usize{ 1, 2 }) |threads| {
+            const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+            defer allocator.free(got);
+            try std.testing.expectEqualStrings(c[1], got);
+        }
+    }
+}
+
+test "CURRENT_DATE needs no parentheses in a file of any size" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]usize{ 2, 100_000 }) |rows| {
+        {
+            const f = try tmp.dir.createFile("clock.csv", .{});
+            defer f.close();
+            var buf: [4096]u8 = undefined;
+            var fw = f.writer(&buf);
+            try fw.interface.writeAll("id,pad\n");
+            for (0..rows) |i| try fw.interface.print("{d},padding-to-make-it-large\n", .{i});
+            try fw.interface.flush();
+        }
+        const got = try runAtInstant(allocator, &tmp, "SELECT id, CURRENT_DATE FROM '{f}' WHERE id < 2", "2026-03-05 07:08:09");
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings("id,CURRENT_DATE\n0,2026-03-05\n1,2026-03-05\n", got);
     }
 }

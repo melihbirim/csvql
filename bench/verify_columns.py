@@ -9,8 +9,9 @@ two outputs, and WHERE across a JOIN. The columns hold what is easy to get
 wrong: empty values, ids past 2^53, nan, dates, text that looks like numbers,
 quoted fields and a name with a space.
 
-Each query runs over one of three files (sequential, mmap and parallel
-engines by size) at the default threads, at 1 thread and through stdin, and
+Each query runs over one of three files (the smallest under the 1 MiB from
+which a file takes the parallel workers) at the default threads, at 1 thread
+and through a pipe, which plain SELECTs read record by record, and
 is compared with DuckDB's read_csv(..., sample_size=-1).
 
 usage: bench/verify_columns.py [--seed N] [--count N] [--csvql PATH] [--duckdb PATH] [--keep DIR]
@@ -178,10 +179,10 @@ def queries(r, count):
     for i in range(count):
         k = r.random()
         if k < 0.62:
-            q, modes = r.choice(SELECTS).replace("{c}", cond.tree(cond.table)), ("default", "1 thread", "stdin")
+            q, modes = r.choice(SELECTS).replace("{c}", cond.tree(cond.table)), ("default", "1 thread", "pipe")
         elif k < 0.75:
             a, b = r.choice([("x", "y"), ("t", "u"), ("d1", "d2"), ("f1", "x"), ("b1", "b2"), ("t", "'a'")])
-            q, modes = r.choice(AGGREGATES), ("default", "1 thread", "stdin")
+            q, modes = r.choice(AGGREGATES), ("default", "1 thread", "pipe")
             q = q.replace("{c}", f"{a} {r.choice(OPS)} {b}").replace("{h}", r.choice(HAVING))
         else:
             q, modes = r.choice(JOINS).replace("{c}", cond.tree(cond.join)), ("default", "1 thread")
@@ -212,6 +213,10 @@ def main():
     os.makedirs(d, exist_ok=True)
     r = random.Random(args.seed)
     files, right = write_files(d, r)
+    contents = {}
+    for size, path in files.items():
+        with open(path, encoding="utf-8", newline="") as f:
+            contents[size] = f.read()
 
     def check(work):
         q, size, modes = work
@@ -222,10 +227,9 @@ def main():
             return [f"DUCKDB FAILED {q}\n  {p.stderr.strip()[:200]}"]
         want, bad = rows(p.stdout, ordered), []
         for mode in modes:
-            sql = q.replace("{f}", "'-'" if mode == "stdin" else f"'{files[size]}'").replace("{r}", f"'{right}'")
+            sql = q.replace("{f}", "'-'" if mode == "pipe" else f"'{files[size]}'").replace("{r}", f"'{right}'")
             cmd = [args.csvql] + (["--threads", "1"] if mode == "1 thread" else []) + [sql]
-            with open(files[size] if mode == "stdin" else os.devnull) as fin:
-                p = subprocess.run(cmd, stdin=fin, capture_output=True, text=True, encoding="utf-8")
+            p = subprocess.run(cmd, input=contents[size] if mode == "pipe" else "", capture_output=True, text=True, encoding="utf-8")
             if p.returncode:
                 bad.append(f"FAILED {size}.csv {mode}: {q}\n  {p.stderr.strip()[:200]}")
                 continue

@@ -89,6 +89,7 @@ pub const JoinIndex = struct {
         var self = JoinIndex{ .gpa = gpa, .key_col = src.key_col, .kept = src.kept, .slots = undefined, .shift = @intCast(32 - bits), .stores = stores };
         self.slots = try std.heap.page_allocator.alloc(u64, @as(usize, 1) << @intCast(bits));
         errdefer std.heap.page_allocator.free(self.slots);
+        file_map.hugePages(std.mem.sliceAsBytes(self.slots));
 
         const linkers = try gpa.alloc(Linker, if (n < 1 << 16) 1 else stores.len);
         defer gpa.free(linkers);
@@ -179,7 +180,7 @@ const Store = struct {
     };
 
     const first_block = 16 << 10;
-    const max_block = 1 << 20;
+    const max_block = 4 << 20;
 
     fn deinit(self: *Store) void {
         for (self.blocks.items) |b| std.heap.page_allocator.free(b.mem);
@@ -206,6 +207,7 @@ const Store = struct {
             const size = @max(n, if (blocks.len == 0) first_block else @min(2 * blocks[blocks.len - 1].mem.len, max_block));
             const mem = try std.heap.page_allocator.alloc(u8, size);
             errdefer std.heap.page_allocator.free(mem);
+            file_map.hugePages(mem);
             try self.blocks.append(self.gpa, .{ .mem = mem, .at = size });
         }
         const b = &self.blocks.items[self.blocks.items.len - 1];

@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const options_mod = @import("options.zig");
 const simd = @import("simd.zig");
+const file_map = @import("file_map.zig");
 
 /// Re-export options so callers that only import csv can access Options/OutputFormat.
 pub const options = options_mod;
@@ -68,16 +69,31 @@ pub const ChunkPlan = struct {
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, data: []const u8, data_start: usize, n: usize, delimiter: u8) !ChunkPlan {
+        return plan(allocator, data, data_start, n, delimiter, false);
+    }
+
+    /// The same for many chunks of a mapped file (file_map.map). Each start is
+    /// looked up on pages of its own, 64 KB or so: these are given back.
+    pub fn initMapped(allocator: std.mem.Allocator, data: []const u8, data_start: usize, n: usize, delimiter: u8) !ChunkPlan {
+        return plan(allocator, data, data_start, n, delimiter, true);
+    }
+
+    fn plan(allocator: std.mem.Allocator, data: []const u8, data_start: usize, n: usize, delimiter: u8, mapped: bool) !ChunkPlan {
         const starts = try allocator.alloc(usize, n + 1);
         const body = data.len - data_start;
         starts[0] = data_start;
         for (1..n) |i| {
-            const guess = data_start + body / n * i;
-            starts[i] = if (findRecordEnd(data, guess, delimiter)) |nl| nl + 1 else data.len;
-            if (starts[i] < starts[i - 1]) starts[i] = starts[i - 1];
+            starts[i] = @max(starts[i - 1], recordAfter(data, data_start + body / n * i, delimiter));
+            if (mapped and i % 32 == 0) file_map.releaseRange(data, starts[i - 32], starts[i]);
         }
         starts[n] = data.len;
         return .{ .starts = starts, .data = data, .delimiter = delimiter, .allocator = allocator };
+    }
+
+    /// Where the first record that starts after `at` does, if `at` is in no
+    /// quoted field: a guess.
+    pub fn recordAfter(data: []const u8, at: usize, delimiter: u8) usize {
+        return if (findRecordEnd(data, at, delimiter)) |nl| nl + 1 else data.len;
     }
 
     pub fn deinit(self: *ChunkPlan) void {
@@ -329,7 +345,7 @@ pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Optio
     errdefer a.free(names);
     if (opts.no_input_header) {
         for (names, 0..) |*nm, i| nm.* = try std.fmt.allocPrint(a, "c{d}", .{i + 1});
-        return .{ .names = names, .data_start = 0, .owned = true };
+        return .{ .names = names, .data_start = bom_len, .owned = true };
     }
     var it = simd.FieldIterator.init(line, opts.delimiter);
     var doubled_quote = false;

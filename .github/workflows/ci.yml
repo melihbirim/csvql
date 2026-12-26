@@ -167,10 +167,9 @@ jobs:
       run: ./bench/verify_correctness.sh
 
     # The step above runs on the default fixture, which is 0.65 MB, and
-    # engine.zig dispatches on size: under 5 MB sequential, over 5 MB
-    # mmap_engine, over 10 MB with 2+ threads parallel_mmap. So every query
-    # above takes one of three paths and the other two were never executed in
-    # CI at all. #223 shipped for roughly sixteen releases that way: the same
+    # engine.zig dispatches on size: up to 1 MiB executeSequential, over it
+    # parallel_mmap, with a worker for each core from 10 MiB. So every query
+    # above takes one path and the others were never executed in CI at all. #223 shipped for roughly sixteen releases that way: the same
     # battery already contained multi-key ORDER BY queries that would have
     # caught it, but never on a file big enough to reach the broken code.
     # This re-runs the battery once per path and diffs the paths against each
