@@ -28,6 +28,7 @@ const writeMergedJoinRuns = row_sort.writeMergedRuns;
 const PartTurns = row_sort.PartTurns;
 const TextCode = @import("text_code.zig").TextCode;
 const join_index = @import("join_index.zig");
+const Chain = @import("chain.zig").Chain;
 const JoinIndex = join_index.JoinIndex;
 
 /// macOS libc sysctl accessor — resolved at link time via linkLibC().
@@ -3150,9 +3151,9 @@ const CaseWhenSpec = struct {
 /// the matching aggregate exists, in which case the array is allocated per group
 /// as before.
 const OptionalSlots = struct {
-    values: ?[]?std.ArrayList(f64) = null,
+    values: ?[]Chain(f64) = null,
     modes: ?[]?std.StringHashMap(u64) = null,
-    concat: ?[]?std.ArrayList([]const u8) = null,
+    concat: ?[]Chain(u8) = null,
     text_mins: ?[]?std.ArrayListUnmanaged(u8) = null,
     text_maxs: ?[]?std.ArrayListUnmanaged(u8) = null,
     means: ?[]f64 = null,
@@ -3179,8 +3180,8 @@ const OptionalSlots = struct {
         };
         var opt = OptionalSlots{};
         if (!needs_values) {
-            const v = try ka.alloc(?std.ArrayList(f64), n_aggs);
-            for (v) |*x| x.* = null;
+            const v = try ka.alloc(Chain(f64), n_aggs);
+            @memset(v, .{});
             opt.values = v;
         }
         if (!needs_modes) {
@@ -3189,8 +3190,8 @@ const OptionalSlots = struct {
             opt.modes = m;
         }
         if (!needs_concat) {
-            const c = try ka.alloc(?std.ArrayList([]const u8), n_aggs);
-            for (c) |*x| x.* = null;
+            const c = try ka.alloc(Chain(u8), n_aggs);
+            @memset(c, .{});
             opt.concat = c;
         }
         if (!needs_text_mins) opt.text_mins = try nullTexts(ka, n_aggs);
@@ -3219,9 +3220,9 @@ const CompactAccum = struct {
     sum_counts: []i64, // non-null input count per agg (for AVG), arena-alloc
     mins: []f64, // min[i], arena-alloc, init to +inf
     maxs: []f64, // max[i], arena-alloc, init to -inf
-    value_lists: []?std.ArrayList(f64), // per-slot numeric values for MEDIAN and QUANTILE (buffers all values)
+    value_lists: []Chain(f64), // per-slot numeric values for MEDIAN and QUANTILE (buffers all values)
     mode_counts: []?std.StringHashMap(u64), // per-slot value -> occurrences for MODE (O(distinct) per group)
-    concat_lists: []?std.ArrayList([]const u8), // per-slot string values for GROUP_CONCAT
+    concat_lists: []Chain(u8), // per-slot result so far of GROUP_CONCAT
     text_mins: []?std.ArrayListUnmanaged(u8), // smallest string so far for MIN over a text column
     text_maxs: []?std.ArrayListUnmanaged(u8), // largest string so far for MAX over a text column
 
@@ -3235,8 +3236,8 @@ const CompactAccum = struct {
         // query unless some aggregate actually uses them, so every group can
         // share one all-null array instead of allocating three of its own.
         const value_lists = opt.values orelse blk: {
-            const v = try ka.alloc(?std.ArrayList(f64), n_aggs);
-            for (v) |*vl| vl.* = null;
+            const v = try ka.alloc(Chain(f64), n_aggs);
+            @memset(v, .{});
             break :blk v;
         };
         const mode_counts = opt.modes orelse blk: {
@@ -3255,8 +3256,8 @@ const CompactAccum = struct {
             break :blk c;
         };
         const concat_lists = opt.concat orelse blk: {
-            const c = try ka.alloc(?std.ArrayList([]const u8), n_aggs);
-            for (c) |*cl| cl.* = null;
+            const c = try ka.alloc(Chain(u8), n_aggs);
+            @memset(c, .{});
             break :blk c;
         };
         const text_mins = opt.text_mins orelse try nullTexts(ka, n_aggs);
@@ -3927,9 +3928,7 @@ fn quickselectF64(a: []f64, k: usize) f64 {
     return a[k];
 }
 
-fn fmtMedian(allocator: Allocator, vl: ?std.ArrayList(f64), round_digits: ?u8) ![]u8 {
-    const list = vl orelse return allocator.dupe(u8, "");
-    const items = list.items;
+fn fmtMedian(allocator: Allocator, items: []f64, round_digits: ?u8) ![]u8 {
     if (items.len == 0) return allocator.dupe(u8, "");
     const n = items.len;
     const med = if (n % 2 == 1)
@@ -3948,9 +3947,7 @@ fn fmtMedian(allocator: Allocator, vl: ?std.ArrayList(f64), round_digits: ?u8) !
 /// Format the QUANTILE(p) of a per-group value list, interpolating linearly
 /// between the two neighbouring order statistics (DuckDB `quantile_cont`).
 /// Empty/absent list gives "". Reorders the list in place.
-fn fmtQuantile(allocator: Allocator, vl: ?std.ArrayList(f64), p: f64, round_digits: ?u8) ![]u8 {
-    const list = vl orelse return allocator.dupe(u8, "");
-    const items = list.items;
+fn fmtQuantile(allocator: Allocator, items: []f64, p: f64, round_digits: ?u8) ![]u8 {
     if (items.len == 0) return allocator.dupe(u8, "");
     const pos = p * @as(f64, @floatFromInt(items.len - 1));
     const lo_idx: usize = @intFromFloat(@floor(pos));
@@ -4030,11 +4027,19 @@ fn mergeModeCounts(ka: Allocator, dst: *?std.StringHashMap(u64), src: std.String
     }
 }
 
-/// Join a per-group string list with `sep` for GROUP_CONCAT. Empty/absent → "".
-fn fmtGroupConcat(allocator: Allocator, cl: ?std.ArrayList([]const u8), sep: []const u8) ![]u8 {
-    const list = cl orelse return allocator.dupe(u8, "");
-    if (list.items.len == 0) return allocator.dupe(u8, "");
-    return std.mem.join(allocator, sep, list.items);
+/// Add a value to what GROUP_CONCAT has so far. An empty one is NULL and left
+/// out, so an empty result has no values yet.
+inline fn concatAdd(a: Allocator, so_far: *Chain(u8), value: []const u8, sep: []const u8) !void {
+    if (value.len == 0) return;
+    if (so_far.len > 0) try so_far.appendSlice(a, sep);
+    try so_far.appendSlice(a, value);
+}
+
+/// The same for the values of another part of the file.
+fn concatMerge(a: Allocator, so_far: *Chain(u8), more: *const Chain(u8), sep: []const u8) !void {
+    if (more.len == 0) return;
+    if (so_far.len > 0) try so_far.appendSlice(a, sep);
+    try so_far.appendChain(a, more);
 }
 
 /// True for the aggregates that need Welford state rather than a plain sum.
@@ -4647,6 +4652,21 @@ fn executeScalarAgg(
                 return e;
             };
 
+            // The lists' final sizes, so that each is copied once.
+            for (0..n_aggs) |i| {
+                var values: usize = 0;
+                var text: usize = 0;
+                for (thread_ctxs) |*ctx| {
+                    values += ctx.partial_accum.value_lists[i].len;
+                    text += ctx.partial_accum.concat_lists[i].len + agg_specs.items[i].sep.len;
+                }
+                switch (agg_specs.items[i].func_type) {
+                    .median, .quantile => try accum.value_lists[i].reserve(ka.allocator(), values),
+                    .group_concat => try accum.concat_lists[i].reserve(ka.allocator(), text),
+                    else => {},
+                }
+            }
+
             // Merge partial accumulators into the single `accum`
             for (thread_ctxs) |*ctx| {
                 defer ctx.arena.deinit();
@@ -4660,16 +4680,9 @@ fn executeScalarAgg(
                     numMax(&accum.maxs[i], partial.maxs[i]);
                     try textMerge(ka.allocator(), &accum, partial, i);
                     // Concatenate MEDIAN value lists
-                    if (partial.value_lists[i]) |pl| {
-                        if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
-                        try accum.value_lists[i].?.appendSlice(ka.allocator(), pl.items);
-                    }
+                    if (partial.value_lists[i].len > 0) try accum.value_lists[i].appendChain(ka.allocator(), &partial.value_lists[i]);
                     if (partial.mode_counts[i]) |pm| try mergeModeCounts(ka.allocator(), &accum.mode_counts[i], pm);
-                    // GROUP_CONCAT string lists — re-dupe (partial arena is freed after merge)
-                    if (partial.concat_lists[i]) |pl| {
-                        if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
-                        for (pl.items) |s| try accum.concat_lists[i].?.append(ka.allocator(), try ka.allocator().dupe(u8, s));
-                    }
+                    try concatMerge(ka.allocator(), &accum.concat_lists[i], &partial.concat_lists[i], agg_specs.items[i].sep);
                 }
             }
             break :retry;
@@ -4677,89 +4690,71 @@ fn executeScalarAgg(
     }
 
     // -- Emit one result row --
-    var agg_allocs = std.ArrayListUnmanaged([]u8){};
-    defer {
-        for (agg_allocs.items) |s| allocator.free(s);
-        agg_allocs.deinit(allocator);
-    }
-    var agg_results = try allocator.alloc([]const u8, n_aggs);
-    defer allocator.free(agg_results);
-
+    const a = ka.allocator();
+    const agg_results = try a.alloc([]const u8, n_aggs);
     for (agg_specs.items, 0..) |spec, i| {
-        const s: []u8 = switch (spec.func_type) {
-            .min_text => try allocator.dupe(u8, if (accum.text_mins[i]) |t| t.items else ""),
-            .max_text => try allocator.dupe(u8, if (accum.text_maxs[i]) |t| t.items else ""),
+        agg_results[i] = switch (spec.func_type) {
+            .min_text => if (accum.text_mins[i]) |t| t.items else "",
+            .max_text => if (accum.text_maxs[i]) |t| t.items else "",
             .count => if (spec.col_idx != null or spec.case_when != null)
                 // COUNT(col): only non-empty values were counted into sum_counts[i]
-                try std.fmt.allocPrint(allocator, "{d}", .{accum.sum_counts[i]})
+                try std.fmt.allocPrint(a, "{d}", .{accum.sum_counts[i]})
             else
                 // COUNT(*): all rows
-                try std.fmt.allocPrint(allocator, "{d}", .{accum.count}),
+                try std.fmt.allocPrint(a, "{d}", .{accum.count}),
             // The values each worker was the first to see.
-            .count_distinct => try formatInt(allocator, accum.sum_counts[i]),
+            .count_distinct => try formatInt(a, accum.sum_counts[i]),
             .sum => blk: {
                 // SQL semantics: SUM over zero matching rows is NULL, not 0 (issue #104).
                 // COUNT is the only aggregate where "no rows" and "0" coincide.
                 break :blk if (accum.sum_counts[i] > 0)
-                    try fmtAggrF64(allocator, sumTotal(accum.sums, accum.sum_comps, i), spec.round_digits)
+                    try fmtAggrF64(a, sumTotal(accum.sums, accum.sum_comps, i), spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
             .avg => blk: {
                 const cnt = accum.sum_counts[i];
                 break :blk if (cnt > 0)
-                    try fmtAggrF64(allocator, sumTotal(accum.sums, accum.sum_comps, i) / @as(f64, @floatFromInt(cnt)), spec.round_digits)
+                    try fmtAggrF64(a, sumTotal(accum.sums, accum.sum_comps, i) / @as(f64, @floatFromInt(cnt)), spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
             .min => blk: {
                 const v = accum.mins[i];
                 break :blk if (v < std.math.inf(f64) or std.math.isNan(v))
-                    try fmtAggrF64(allocator, v, spec.round_digits)
+                    try fmtAggrF64(a, v, spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
             .max => blk: {
                 const v = accum.maxs[i];
                 break :blk if (v > -std.math.inf(f64) or std.math.isNan(v))
-                    try fmtAggrF64(allocator, v, spec.round_digits)
+                    try fmtAggrF64(a, v, spec.round_digits)
                 else
-                    try allocator.dupe(u8, "");
+                    "";
             },
-            .variance => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], false, false, spec.round_digits),
-            .stddev => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], true, false, spec.round_digits),
-            .variance_samp => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], false, true, spec.round_digits),
-            .stddev_samp => try fmtVarStd(allocator, accum.sum_sqs[i], accum.sum_counts[i], true, true, spec.round_digits),
-            .median => try fmtMedian(allocator, accum.value_lists[i], spec.round_digits),
-            .quantile => try fmtQuantile(allocator, accum.value_lists[i], spec.quantile, spec.round_digits),
-            .mode => try fmtMode(allocator, accum.mode_counts[i]),
+            .variance => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], false, false, spec.round_digits),
+            .stddev => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], true, false, spec.round_digits),
+            .variance_samp => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], false, true, spec.round_digits),
+            .stddev_samp => try fmtVarStd(a, accum.sum_sqs[i], accum.sum_counts[i], true, true, spec.round_digits),
+            .median => try fmtMedian(a, try accum.value_lists[i].together(a), spec.round_digits),
+            .quantile => try fmtQuantile(a, try accum.value_lists[i].together(a), spec.quantile, spec.round_digits),
+            .mode => try fmtMode(a, accum.mode_counts[i]),
 
-            .group_concat => try fmtGroupConcat(allocator, accum.concat_lists[i], spec.sep),
+            .group_concat => try accum.concat_lists[i].together(a),
         };
-        try agg_allocs.append(allocator, s);
-        agg_results[i] = s;
     }
 
-    var output_row = try allocator.alloc([]const u8, col_kinds.items.len);
-    defer allocator.free(output_row);
+    const output_row = try a.alloc([]const u8, col_kinds.items.len);
     for (col_kinds.items, 0..) |kind, i| {
         output_row[i] = switch (kind) {
             .regular => "",
             .group_key => "",
             .group_key_scalar => "",
             .aggregate => |agg_idx| agg_results[agg_idx],
-            .agg_arith => |aa| blk: {
-                const out = try formatAggArith(allocator, aa.expr.eval(agg_results), aa.digits);
-                try agg_allocs.append(allocator, out);
-                break :blk out;
-            },
-            .agg_case => |ac| blk: {
-                // CASE WHEN with an aggregate in its condition (#113). Only
-                // one output row ever exists here, so a dedicated arena for
-                // this one allocation would be overkill — plain allocator.
-                const rec: [1][]const u8 = .{agg_results[ac.agg_idx]};
-                break :blk scalar.eval(ac.spec, &rec, allocator);
-            },
+            .agg_arith => |aa| try formatAggArith(a, aa.expr.eval(agg_results), aa.digits),
+            // CASE WHEN with an aggregate in its condition (#113).
+            .agg_case => |ac| scalar.eval(ac.spec, &.{agg_results[ac.agg_idx]}, a),
         };
     }
     if (query.limit != 0 and query.offset == 0) {
@@ -5050,9 +5045,9 @@ const GroupState = struct {
             }
         };
     }
-    const Values = Ref(std.ArrayList(f64)); // MEDIAN, QUANTILE
+    const Values = Ref(Chain(f64)); // MEDIAN, QUANTILE
     const Tally = Ref(std.StringHashMap(u64)); // MODE
-    const Strings = Ref(std.ArrayList([]const u8)); // GROUP_CONCAT
+    const Joined = Ref(Chain(u8)); // GROUP_CONCAT: the result so far
     const Text = Ref(?std.ArrayListUnmanaged(u8)); // MIN and MAX of a text column
 };
 
@@ -5111,8 +5106,7 @@ inline fn scalarAdd(
                 accum.sum_counts[i] += try distinct[i].?.addValue(field);
             },
             .median, .quantile => if (spec.col_idx != null) if (parseNumericFast(field)) |val| {
-                if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
-                try accum.value_lists[i].?.append(a, val);
+                try accum.value_lists[i].append(a, val);
             } else |_| {},
             .mode => if (field.len > 0) {
                 if (accum.mode_counts[i] == null) accum.mode_counts[i] = std.StringHashMap(u64).init(a);
@@ -5123,10 +5117,7 @@ inline fn scalarAdd(
                 }
                 gop.value_ptr.* += 1;
             },
-            .group_concat => if (field.len > 0) {
-                if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
-                try accum.concat_lists[i].?.append(a, try a.dupe(u8, field));
-            },
+            .group_concat => try concatAdd(a, &accum.concat_lists[i], field, spec.sep),
             .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => if (aggNumber(spec, record)) |val| {
                 accum.sum_counts[i] += 1;
                 if (needsVariance(spec.func_type))
@@ -5203,7 +5194,7 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []
             .max_text => try textKeep(a, try L.at(GroupState.Text, row, i).get(a, null), field, .gt),
             .count_distinct => L.at(GroupState.Count, row, i).n += try ctx.distinct[i].?.addInGroup(L.table, row, field),
             .median, .quantile => if (aggNumber(spec, record)) |v| {
-                try (try L.at(GroupState.Values, row, i).get(a, .empty)).append(a, v);
+                try (try L.at(GroupState.Values, row, i).get(a, .{})).append(a, v);
             },
             .mode => if (field.len > 0) {
                 const tally = try L.at(GroupState.Tally, row, i).get(a, .init(a));
@@ -5215,7 +5206,7 @@ fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []
                 gop.value_ptr.* += 1;
             },
             .group_concat => if (field.len > 0) {
-                try (try L.at(GroupState.Strings, row, i).get(a, .empty)).append(a, try a.dupe(u8, field));
+                try concatAdd(a, try L.at(GroupState.Joined, row, i).get(a, .{}), field, spec.sep);
             },
         }
     }
@@ -5263,17 +5254,15 @@ const GroupFold = struct {
                 if (spec.func_type == .min_text) try textKeep(a, slot, s.items, .lt) else try textKeep(a, slot, s.items, .gt);
             },
             .median, .quantile => if (L.at(GroupState.Values, src, i).p) |s| {
-                try (try L.at(GroupState.Values, dst, i).get(a, .empty)).appendSlice(a, s.items);
+                try (try L.at(GroupState.Values, dst, i).get(a, .{})).appendChain(a, s);
             },
             .mode => if (L.at(GroupState.Tally, src, i).p) |s| {
                 var tally: ?std.StringHashMap(u64) = (try L.at(GroupState.Tally, dst, i).get(a, .init(a))).*;
                 try mergeModeCounts(a, &tally, s.*);
                 L.at(GroupState.Tally, dst, i).p.?.* = tally.?;
             },
-            .group_concat => if (L.at(GroupState.Strings, src, i).p) |s| {
-                const list = try L.at(GroupState.Strings, dst, i).get(a, .empty);
-                try list.ensureUnusedCapacity(a, s.items.len);
-                for (s.items) |v| list.appendAssumeCapacity(try a.dupe(u8, v));
+            .group_concat => if (L.at(GroupState.Joined, src, i).p) |s| {
+                try concatMerge(a, try L.at(GroupState.Joined, dst, i).get(a, .{}), s, spec.sep);
             },
         };
     }
@@ -5942,6 +5931,8 @@ const GroupRowMaker = struct {
     out: *const GroupOutput align(std.atomic.cache_line),
     scratch: std.heap.ArenaAllocator,
     made: usize = 0,
+    /// Whether an aggregate puts a group's values together in `scratch`.
+    lists: bool = false,
     arena: std.heap.ArenaAllocator,
     aggs: [][]const u8,
     row: [][]const u8,
@@ -5967,6 +5958,10 @@ const GroupRowMaker = struct {
         errdefer self.deinit();
         const a = self.arena.allocator();
         self.having = .init(a);
+        self.lists = for (out.agg_specs) |s| switch (s.func_type) {
+            .median, .quantile, .group_concat => break true,
+            else => {},
+        } else false;
         self.aggs = try a.alloc([]const u8, out.agg_specs.len);
         self.row = try a.alloc([]const u8, out.kinds.len);
         if (out.query.having_expr == null) return self;
@@ -6068,7 +6063,8 @@ const GroupRowMaker = struct {
     /// than most rows take.
     inline fn nextRow(self: *GroupRowMaker) void {
         self.made +%= 1;
-        if (self.made % 64 == 0) _ = self.scratch.reset(.retain_capacity);
+        const kept = 1024 * 1024;
+        if (self.made % 64 == 0 or (self.lists and self.scratch.queryCapacity() > kept)) _ = self.scratch.reset(.{ .retain_with_limit = kept });
     }
 
     /// The output row of a group, valid until the next call; null when HAVING
@@ -6135,10 +6131,10 @@ fn aggText(a: Allocator, L: *const GroupLayout, spec: *const AggSpec, row: group
         },
         .min_text, .max_text => if (L.at(GroupState.Text, row, i).value() orelse null) |t| t.items else "",
 
-        .median => fmtMedian(a, L.at(GroupState.Values, row, i).value(), digits),
-        .quantile => fmtQuantile(a, L.at(GroupState.Values, row, i).value(), spec.quantile, digits),
+        .median => fmtMedian(a, if (L.at(GroupState.Values, row, i).p) |l| try l.together(a) else &.{}, digits),
+        .quantile => fmtQuantile(a, if (L.at(GroupState.Values, row, i).p) |l| try l.together(a) else &.{}, spec.quantile, digits),
         .mode => fmtMode(a, L.at(GroupState.Tally, row, i).value()),
-        .group_concat => fmtGroupConcat(a, L.at(GroupState.Strings, row, i).value(), spec.sep),
+        .group_concat => if (L.at(GroupState.Joined, row, i).p) |l| try l.together(a) else "",
     };
 }
 
