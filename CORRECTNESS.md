@@ -77,6 +77,13 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   #334, #338, #339, #342, #343, #344, #345, #346, #349 and the stdin `ORDER BY` fix it fails on
   each of those bugs.
   `python3 bench/verify_messy.py --seed N --keep DIR` keeps the files to reproduce.
+- **Column-comparison differential** (`bench/verify_columns.py`, per PR): conditions with a
+  column on the right (`x > y`, `BETWEEN lo AND hi`, `IN (y, z)`, `LIKE u`, `x + 1 > y`,
+  `HAVING a > b`, `CASE WHEN x > y`, `a.x > b.x` in a `JOIN`). Until this script every
+  generated value was a literal, and csvql up to 3.3.1 compared `x` with the *text* `y`:
+  no error, wrong rows. 210 random queries per seed over three file sizes, at 1 thread, at
+  the default and from stdin; the columns hold empty fields, ids past 2^53, `nan`, dates,
+  numbers as text and quoted fields.
 
 ## Oracle methodology
 
@@ -128,23 +135,19 @@ because only some of them are automatic and the others silently stop holding if 
   (`ci.yml`, before either engine is even invoked) on every PR.
 - **Query-space size, honestly.** Two numbers, because deduping on SQL *text* and deduping
   on query *shape* answer different questions, and only the second one is a coverage
-  signal. Text: **~82% distinct** at `--count 50000`, consistent run to run — but that
-  number is dominated by the randomly-drawn literals (`WHERE salary != 90483` vs `WHERE
-  salary != 4122` are two distinct queries exercising one code path), and it never
-  saturates: still 66.3% distinct at `--count 400000`, climbing near-linearly throughout.
-  It reads ~82% at `--count 50000` whether the templates are narrow or wide, so it cannot
-  signal saturation — an earlier version of this section claimed it could, and read that
-  ~82% as evidence of a rich query space when it was really measuring the randomness of
-  the literals. Shape (literals normalized, columns collapsed to their type class):
-  **~8,900 templates total**, a property of the generator rather than the seed
-  (8424 / 8434 / 8466 at `--count 200000` for seeds 99 / 12345 / 7), and it does plateau —
-  `--count 50000` reaches ~6,300 of them (~71%), `--count 200000` reaches ~8,400 (~95%),
-  and another 200,000 queries past that buys only ~450 more. Both are reported per run in
+  signal. Text: **~95% distinct** at `--count 50000` and 88% at `--count 400000` — but
+  that number is dominated by the randomly-drawn literals (`WHERE salary != 90483` vs
+  `WHERE salary != 4122` are two distinct queries exercising one code path), so it cannot
+  signal saturation. Shape (literals normalized, columns collapsed to their type class):
+  **68,375 / 68,646 / 68,423 templates** at `--count 200000` for seeds 99 / 12345 / 7, a
+  property of the generator rather than the seed. It no longer plateaus at the volumes
+  run here: `--count 50000` reaches about 23,500 and `--count 400000` 111,545, so a
+  nightly run sees a small part of the space. Both are reported per run in
   `VERIFICATION-LOG.md` (`Distinct` and `Templates`); `Templates` is the one to watch
   against the SQL surface csvql actually supports — see that file for the list of
   supported shapes this generator still emits zero of.
 - **See it without reading awk.** `bench/sample-queries.sql` is 50 real generated queries
-  (`./bench/query_fuzz.sh --seed 1 --count 50 --dump-queries bench/sample-queries.sql`,
+  (`./bench/query_fuzz.sh --seed 1 --count 50 --csv large_test.csv --dump-queries bench/sample-queries.sql`,
   committed) — regenerate it after any change to the generator's template logic so it
   stays representative. `--dump-queries` writes the generated SQL and exits without
   touching either engine.

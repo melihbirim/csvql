@@ -138,15 +138,16 @@ pub const ArithComparison = struct {
         return e.evalNamed(fields, header);
     }
 
-    pub fn evalDirect(self: ArithComparison, fields: []const []const u8, header: []const []const u8) bool {
-        const l = side(self.lhs, self.lhs_text, fields, header) orelse return false;
-        const r = side(self.rhs, self.rhs_text, fields, header) orelse return false;
+    /// Null when a side is (an empty or non-numeric operand, x / 0).
+    pub fn evalDirect(self: ArithComparison, fields: []const []const u8, header: []const []const u8) ?bool {
+        const l = side(self.lhs, self.lhs_text, fields, header) orelse return null;
+        const r = side(self.rhs, self.rhs_text, fields, header) orelse return null;
         return compareNums(self.operator, l, r);
     }
 
-    pub fn evalRow(self: ArithComparison, row: std.StringHashMap([]const u8)) bool {
-        const l = (if (row.get(self.lhs_text)) |v| simd.parseFloatFast(std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.lhs.evalRow(row)) orelse return false;
-        const r = (if (row.get(self.rhs_text)) |v| simd.parseFloatFast(std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.rhs.evalRow(row)) orelse return false;
+    pub fn evalRow(self: ArithComparison, row: std.StringHashMap([]const u8)) ?bool {
+        const l = (if (row.get(self.lhs_text)) |v| simd.parseFloatFast(std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.lhs.evalRow(row)) orelse return null;
+        const r = (if (row.get(self.rhs_text)) |v| simd.parseFloatFast(std.mem.trim(u8, v, &std.ascii.whitespace)) catch null else self.rhs.evalRow(row)) orelse return null;
         return compareNums(self.operator, l, r);
     }
 
@@ -157,13 +158,63 @@ pub const ArithComparison = struct {
     }
 };
 
+/// `x > y`: two columns of the same row. bindColumns makes it from a
+/// Comparison whose value names a column.
+pub const ColumnComparison = struct {
+    /// Lowercase names, for a row read by name (evalRow).
+    left: []const u8,
+    right: []const u8,
+    /// Where they are in a row read by position (evalDirect).
+    left_idx: usize,
+    right_idx: usize,
+    operator: Operator,
+    /// Both columns are text (text_columns): compare bytes even where two
+    /// values look like numbers.
+    as_text: bool,
+
+    /// `right_idx` of the literal NULL.
+    pub const null_idx = std.math.maxInt(usize);
+
+    pub fn evalDirect(self: ColumnComparison, fields: []const []const u8) ?bool {
+        if (self.left_idx >= fields.len or self.right_idx >= fields.len) return null;
+        return self.compare(fields[self.left_idx], fields[self.right_idx]);
+    }
+
+    pub fn evalRow(self: ColumnComparison, row: std.StringHashMap([]const u8)) ?bool {
+        if (self.right_idx == null_idx) return null;
+        return self.compare(row.get(self.left) orelse return null, row.get(self.right) orelse return null);
+    }
+
+    fn compare(self: ColumnComparison, l: []const u8, r: []const u8) ?bool {
+        if (l.len == 0 or r.len == 0) return null;
+        switch (self.operator) {
+            .like => return matchLike(l, r),
+            .ilike => return matchILike(l, r),
+            else => {},
+        }
+        if (!self.as_text) number: {
+            // Whole numbers as such: a double holds only 53 bits of an id.
+            if (simd.parseIntFast(l)) |a| {
+                if (simd.parseIntFast(r)) |b| return orderMatch(self.operator, std.math.order(a, b)) else |_| {}
+            } else |_| {}
+            const a = simd.parseFloatFast(l) catch break :number;
+            const b = simd.parseFloatFast(r) catch break :number;
+            return numMatch(self.operator, a, b);
+        }
+        return orderMatch(self.operator, std.mem.order(u8, l, r));
+    }
+};
+
 /// A numeric comparison as DuckDB makes it: NaN equals NaN and is larger
 /// than every number. Plain IEEE comparisons are false against NaN, which
 /// dropped `nan` rows from `v > 100` and kept them out of `v = 'nan'`.
 pub fn numMatch(op: Operator, a: f64, b: f64) bool {
-    const o: std.math.Order = if (std.math.isNan(a))
+    return orderMatch(op, if (std.math.isNan(a))
         (if (std.math.isNan(b)) .eq else .gt)
-    else if (std.math.isNan(b)) .lt else std.math.order(a, b);
+    else if (std.math.isNan(b)) .lt else std.math.order(a, b));
+}
+
+fn orderMatch(op: Operator, o: std.math.Order) bool {
     return switch (op) {
         .equal => o == .eq,
         .not_equal => o != .eq,
@@ -186,6 +237,8 @@ pub const Expression = union(enum) {
     comparison: Comparison,
     scalar_comparison: ScalarWhereComparison,
     arith_comparison: ArithComparison,
+    /// Never parsed: made by bindColumns, in its caller's arena.
+    column_comparison: ColumnComparison,
     binary: *BinaryExpr,
     unary: *UnaryExpr,
 
@@ -194,6 +247,7 @@ pub const Expression = union(enum) {
             .comparison => |c| c.deinit(allocator),
             .scalar_comparison => |sc| sc.deinit(allocator),
             .arith_comparison => |ac| ac.deinit(allocator),
+            .column_comparison => {},
             .binary => |b| {
                 b.left.deinit(allocator);
                 b.right.deinit(allocator);
@@ -204,6 +258,26 @@ pub const Expression = union(enum) {
                 allocator.destroy(u);
             },
         }
+    }
+};
+
+/// How a value on the right of a comparison is written.
+pub const ValueKind = enum {
+    /// A number or a single-quoted text.
+    literal,
+    /// A bare word or a double-quoted one: the column of that name, else text.
+    name,
+    /// `UPPER(city)`: the column of that name, else an error.
+    call,
+
+    fn of(text: []const u8) ValueKind {
+        if (text.len == 0 or text[0] == '\'') return .literal;
+        if (text[0] == '"') return if (text.len > 2) .name else .literal;
+        if (!(std.ascii.isAlphabetic(text[0]) or text[0] == '_' or text[0] >= 0x80)) return .literal;
+        if (std.mem.indexOfScalar(u8, text, '(') != null) return .call;
+        // nan, inf
+        _ = std.fmt.parseFloat(f64, text) catch return .name;
+        return .literal;
     }
 };
 
@@ -240,8 +314,19 @@ pub const Comparison = struct {
     between_high_num: ?f64 = null,
     /// Non-null for "col % divisor op value" — candidate is taken mod this before comparing.
     mod_divisor: ?f64 = null,
+    /// How `value`, `between_high` and each of `in_values` were written. One
+    /// that may name a column is text until bindColumns has seen the header.
+    value_kind: ValueKind = .literal,
+    high_kind: ValueKind = .literal,
+    /// Null when every value is a literal.
+    in_kinds: ?[]ValueKind = null,
+
+    fn hasNames(self: Comparison) bool {
+        return self.value_kind != .literal or self.high_kind != .literal or self.in_kinds != null;
+    }
 
     pub fn deinit(self: Comparison, allocator: Allocator) void {
+        if (self.in_kinds) |k| allocator.free(k);
         allocator.free(self.column);
         allocator.free(self.value);
         if (self.in_values) |vals| {
@@ -1614,12 +1699,25 @@ pub fn parseExpression(allocator: Allocator, input: []const u8) !Expression {
 
 fn parseBetween(allocator: Allocator, input: []const u8, between_idx: usize) !Expression {
     // " BETWEEN " is 9 bytes
-    const col_part = std.mem.trim(u8, input[0..between_idx], &std.ascii.whitespace);
+    var col_part = std.mem.trim(u8, input[0..between_idx], &std.ascii.whitespace);
+    // "x NOT BETWEEN 1 AND 5" is "NOT x BETWEEN 1 AND 5".
+    if (endsWithWord(col_part, "not") and col_part.len > 3) {
+        const un = try allocator.create(UnaryExpr);
+        errdefer allocator.destroy(un);
+        col_part = std.mem.trimRight(u8, col_part[0 .. col_part.len - 3], &std.ascii.whitespace);
+        const positive = try std.mem.concat(allocator, u8, &.{ col_part, input[between_idx..] });
+        defer allocator.free(positive);
+        un.* = .{ .expr = try parseBetween(allocator, positive, col_part.len) };
+        return Expression{ .unary = un };
+    }
     const rest = std.mem.trim(u8, input[between_idx + 9 ..], &std.ascii.whitespace);
     // rest = "low AND high" — split on " AND "
     const and_idx = std.ascii.indexOfIgnoreCase(rest, " AND ") orelse return error.InvalidExpression;
-    const low_str = std.mem.trim(u8, rest[0..and_idx], &std.ascii.whitespace);
-    const high_str = std.mem.trim(u8, rest[and_idx + 5 ..], &std.ascii.whitespace);
+    const low_str = stripTypeName(std.mem.trim(u8, rest[0..and_idx], &std.ascii.whitespace));
+    const high_str = stripTypeName(std.mem.trim(u8, rest[and_idx + 5 ..], &std.ascii.whitespace));
+    // ponytail: bounds are literals or columns; "x BETWEEN y + 1 AND 9" would
+    // need the two comparisons parsed apart.
+    if (isArithSide(low_str) or isArithSide(high_str)) return error.ArithmeticExpressionsNotSupported;
     const low_clean = trimQuotes(low_str);
     const high_clean = trimQuotes(high_str);
 
@@ -1632,6 +1730,8 @@ fn parseBetween(allocator: Allocator, input: []const u8, between_idx: usize) !Ex
         .numeric_value = std.fmt.parseFloat(f64, low_clean) catch null,
         .between_high = try dupeLiteral(allocator, high_str),
         .between_high_num = std.fmt.parseFloat(f64, high_clean) catch null,
+        .value_kind = .of(low_str),
+        .high_kind = .of(high_str),
     } };
 }
 
@@ -1669,6 +1769,8 @@ fn parseInComparison(allocator: Allocator, input: []const u8, in_idx: usize, neg
         for (values.items) |v| allocator.free(v);
         values.deinit(allocator);
     }
+    var kinds = std.ArrayListUnmanaged(ValueKind){};
+    defer kinds.deinit(allocator);
     var in_quote = false;
     var start: usize = 0;
     var i: usize = 0;
@@ -1682,12 +1784,18 @@ fn parseInComparison(allocator: Allocator, input: []const u8, in_idx: usize, neg
             in_quote = true;
         } else if (c == ',') {
             const t = std.mem.trim(u8, inner[start..i], &std.ascii.whitespace);
+            // ponytail: as for BETWEEN, a value is a literal or a column.
+            if (isArithSide(t)) return error.ArithmeticExpressionsNotSupported;
             try values.append(allocator, try dupeLiteral(allocator, t));
+            try kinds.append(allocator, .of(t));
             start = i + 1;
         }
     }
     const last = std.mem.trim(u8, inner[start..], &std.ascii.whitespace);
+    if (isArithSide(last)) return error.ArithmeticExpressionsNotSupported;
     try values.append(allocator, try dupeLiteral(allocator, last));
+    try kinds.append(allocator, .of(last));
+    const all_literal = std.mem.allEqual(ValueKind, kinds.items, .literal);
 
     const column_lower = try allocator.alloc(u8, column_part.len);
     errdefer allocator.free(column_lower);
@@ -1699,6 +1807,7 @@ fn parseInComparison(allocator: Allocator, input: []const u8, in_idx: usize, neg
             .operator = .equal,
             .value = try allocator.dupe(u8, ""),
             .numeric_value = null,
+            .in_kinds = if (all_literal) null else try kinds.toOwnedSlice(allocator),
             .in_values = try values.toOwnedSlice(allocator),
             .in_negate = negate,
         },
@@ -1720,6 +1829,7 @@ fn parseLikeComparison(allocator: Allocator, input: []const u8, kw_idx: usize, k
             .operator = op,
             .value = try dupeLiteral(allocator, value_part),
             .numeric_value = null, // LIKE is always a string pattern match
+            .value_kind = .of(value_part),
         },
     };
     if (!negate) return cmp;
@@ -1872,10 +1982,29 @@ fn parseScalarWhereComparison(allocator: Allocator, input: []const u8) !?Express
     } };
 }
 
+/// `(y)` and `((5))` without the parens around the whole.
+fn stripParens(text: []const u8) []const u8 {
+    if (text.len < 3 or text[0] != '(' or arith.matchParen(text, 0) != text.len - 1) return text;
+    return stripParens(std.mem.trim(u8, text[1 .. text.len - 1], &std.ascii.whitespace));
+}
+
+/// `DATE '2024-01-01'` and `TIMESTAMP '...'` without the type: dates compare
+/// as their text.
+fn stripTypeName(text: []const u8) []const u8 {
+    for ([_][]const u8{ "date", "timestamp" }) |t| {
+        if (!startsWithWord(text, t)) continue;
+        const rest = std.mem.trimLeft(u8, text[t.len..], &std.ascii.whitespace);
+        if (rest.len >= 2 and rest[0] == '\'') return rest;
+    }
+    return text;
+}
+
 /// An unquoted side with an operator outside parens that names a column.
 /// A bare date like 2024-01-01 has no letters and stays a literal.
 fn isArithSide(text: []const u8) bool {
     if (text.len == 0 or text[0] == '\'' or text[0] == '"') return false;
+    // "-qty" reads a column; "-5" and "-inf" are numbers.
+    if (text[0] == '-' and ValueKind.of(std.mem.trimLeft(u8, text[1..], &std.ascii.whitespace)) == .name) return true;
     if (!arith.hasTopLevelOp(text)) return false;
     for (text) |c| if (std.ascii.isAlphabetic(c) or c == '_') return true;
     return false;
@@ -1894,7 +2023,7 @@ fn parseArithComparison(allocator: Allocator, lhs: []const u8, rhs: []const u8, 
 
 fn parseComparison(allocator: Allocator, input: []const u8, op_str: []const u8, op_idx: usize) !Expression {
     const column_part = std.mem.trim(u8, input[0..op_idx], &std.ascii.whitespace);
-    const value_part = std.mem.trim(u8, input[op_idx + op_str.len ..], &std.ascii.whitespace);
+    const value_part = stripTypeName(stripParens(std.mem.trim(u8, input[op_idx + op_str.len ..], &std.ascii.whitespace)));
 
     const operator = Operator.fromString(op_str) orelse return error.InvalidOperator;
     // "v == 1", "v => 1": what is left of the operator would be read as the
@@ -1934,6 +2063,7 @@ fn parseComparison(allocator: Allocator, input: []const u8, op_str: []const u8, 
             .operator = operator,
             .value = try dupeLiteral(allocator, value_part),
             .numeric_value = numeric_value,
+            .value_kind = .of(value_part),
         },
     };
 }
@@ -2035,6 +2165,7 @@ pub fn evaluate(expr: Expression, row: std.StringHashMap([]const u8)) bool {
 fn evaluate3(expr: Expression, row: std.StringHashMap([]const u8)) ?bool {
     switch (expr) {
         .arith_comparison => |ac| return ac.evalRow(row),
+        .column_comparison => |cc| return cc.evalRow(row),
         .comparison => |comp| {
             const value = row.get(comp.column) orelse return false;
             if (isUnknown(comp, value)) return null;
@@ -2103,6 +2234,7 @@ pub fn evaluateDirect(expr: Expression, fields: []const []const u8, lower_header
 fn evaluateDirect3(expr: Expression, fields: []const []const u8, lower_header: []const []const u8) ?bool {
     switch (expr) {
         .arith_comparison => |ac| return ac.evalDirect(fields, lower_header),
+        .column_comparison => |cc| return cc.evalDirect(fields),
         .comparison => |comp| {
             for (lower_header, 0..) |col, i| {
                 if (std.mem.eql(u8, col, comp.column)) {
@@ -2196,6 +2328,7 @@ pub fn validateWhereExprColumns(expr: Expression, lower_header: []const []const 
                 return false;
             }
         }{ .h = lower_header }),
+        .column_comparison => {}, // bindColumns looked both up
         .comparison => |c| {
             for (lower_header) |lh| {
                 if (std.mem.eql(u8, lh, c.column)) return;
@@ -2231,6 +2364,7 @@ pub fn validateWhereExprColumnsMap(expr: Expression, col_map: std.StringHashMap(
                 return c.m.get(n) != null;
             }
         }{ .m = col_map }),
+        .column_comparison => {}, // bindColumns looked both up
         .comparison => |c| {
             if (col_map.get(c.column) == null) return error.ColumnNotFound;
         },
@@ -2270,6 +2404,10 @@ pub fn whereExprColumns(a: Allocator, expr: Expression, col_map: std.StringHashM
     const sink = Sink{ .a = a, .m = col_map, .names = names, .failed = &failed };
     switch (expr) {
         .arith_comparison => |ac| try ac.validate(sink),
+        .column_comparison => |cc| {
+            if (!sink.has(cc.left)) return error.ColumnNotFound;
+            if (cc.right_idx != ColumnComparison.null_idx and !sink.has(cc.right)) return error.ColumnNotFound;
+        },
         .comparison => |c| if (!sink.has(c.column)) return error.ColumnNotFound,
         .scalar_comparison => |sc| {
             if (!sink.has(sc.col1_name)) return error.ColumnNotFound;
@@ -2282,6 +2420,107 @@ pub fn whereExprColumns(a: Allocator, expr: Expression, col_map: std.StringHashM
         .unary => |u| try whereExprColumns(a, u.expr, col_map, names),
     }
     if (failed) return error.OutOfMemory;
+}
+
+/// Whether `expr` has a value that may name a column, for bindColumns.
+pub fn hasNamedValues(expr: Expression) bool {
+    return switch (expr) {
+        .comparison => |c| c.hasNames(),
+        .binary => |b| hasNamedValues(b.left) or hasNamedValues(b.right),
+        .unary => |u| hasNamedValues(u.expr),
+        .scalar_comparison, .arith_comparison, .column_comparison => false,
+    };
+}
+
+/// `expr` with each value that names a column made a comparison with that
+/// column; a bare word that names none stays text. The parser cannot tell: it
+/// runs before the header is read. `cols` has `index(name) ?usize`, by
+/// lowercase name, and `isText(index) bool`. New nodes are made in `arena`
+/// and share the rest with `expr`, which must outlive them.
+pub fn bindColumns(arena: Allocator, expr: Expression, cols: anytype) !Expression {
+    return switch (expr) {
+        .comparison => |c| if (c.hasNames()) bindComparison(arena, c, cols) else expr,
+        .binary => |b| bindJoin(arena, b.op, try bindColumns(arena, b.left, cols), try bindColumns(arena, b.right, cols)),
+        .unary => |u| bindNot(arena, try bindColumns(arena, u.expr, cols)),
+        .scalar_comparison, .arith_comparison, .column_comparison => expr,
+    };
+}
+
+fn bindJoin(arena: Allocator, op: @FieldType(BinaryExpr, "op"), left: Expression, right: Expression) !Expression {
+    const b = try arena.create(BinaryExpr);
+    b.* = .{ .op = op, .left = left, .right = right };
+    return .{ .binary = b };
+}
+
+fn bindNot(arena: Allocator, expr: Expression) !Expression {
+    const u = try arena.create(UnaryExpr);
+    u.* = .{ .expr = expr };
+    return .{ .unary = u };
+}
+
+fn bindComparison(arena: Allocator, c: Comparison, cols: anytype) !Expression {
+    if (c.in_values) |values| {
+        // x IN ('a', y) is x IN ('a') OR x = y.
+        var literals = std.ArrayListUnmanaged([]u8){};
+        var named: ?Expression = null;
+        for (values, c.in_kinds.?) |v, kind| {
+            if (try bindValue(arena, c.column, .equal, v, kind, cols)) |e| {
+                named = if (named) |n| try bindJoin(arena, .@"or", n, e) else e;
+            } else try literals.append(arena, v);
+        }
+        var any = named orelse return .{ .comparison = c };
+        if (literals.items.len > 0) {
+            var rest = c;
+            rest.in_values = literals.items;
+            rest.in_kinds = null;
+            rest.in_negate = false;
+            any = try bindJoin(arena, .@"or", .{ .comparison = rest }, any);
+        }
+        return if (c.in_negate) bindNot(arena, any) else any;
+    }
+    if (c.operator == .between) {
+        // x BETWEEN y AND 5 is x >= y AND x <= 5.
+        const low = try bindValue(arena, c.column, .greater_equal, c.value, c.value_kind, cols);
+        const high = try bindValue(arena, c.column, .less_equal, c.between_high.?, c.high_kind, cols);
+        if (low == null and high == null) return .{ .comparison = c };
+        return bindJoin(
+            arena,
+            .@"and",
+            low orelse .{ .comparison = .{ .column = c.column, .operator = .greater_equal, .value = c.value, .numeric_value = c.numeric_value } },
+            high orelse .{ .comparison = .{ .column = c.column, .operator = .less_equal, .value = c.between_high.?, .numeric_value = c.between_high_num } },
+        );
+    }
+    return try bindValue(arena, c.column, c.operator, c.value, c.value_kind, cols) orelse .{ .comparison = c };
+}
+
+/// `column op value` when `value` names a column or is NULL, else null.
+fn bindValue(arena: Allocator, column: []const u8, op: Operator, value: []const u8, kind: ValueKind, cols: anytype) !?Expression {
+    if (kind == .literal) return null;
+    const name = try arena.alloc(u8, value.len);
+    normalizeHeaderName(name, value);
+    const right = cols.index(name) orelse {
+        if (std.mem.eql(u8, name, "null")) return .{ .column_comparison = .{
+            .left = column,
+            .right = name,
+            .left_idx = 0,
+            .right_idx = ColumnComparison.null_idx,
+            .operator = op,
+            .as_text = false,
+        } };
+        if (kind == .call) return error.UnsupportedWhereFunction;
+        // A space there means it was written `First Name` or [First Name].
+        if (std.mem.indexOfScalar(u8, value, ident_space) != null) return error.ColumnNotFound;
+        return null;
+    };
+    const left = cols.index(column) orelse return error.ColumnNotFound;
+    return .{ .column_comparison = .{
+        .left = column,
+        .right = name,
+        .left_idx = left,
+        .right_idx = right,
+        .operator = op,
+        .as_text = cols.isText(left) and cols.isText(right),
+    } };
 }
 
 pub fn compareValues(comp: Comparison, candidate: []const u8) bool {
