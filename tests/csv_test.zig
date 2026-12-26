@@ -101,10 +101,10 @@ test "JsonWriter writeRecord outputs JSON array" {
         std.fs.cwd().deleteFile("test_json_array.json") catch {};
     }
 
-    var writer = csv.JsonWriter.init(tmp_file, .json);
+    var writer = csv.RecordWriter.init(tmp_file, .{ .format = .json });
     defer writer.deinit();
     const header = &[_][]const u8{ "name", "age" };
-    try writer.setHeader(header);
+    try writer.writeHeader(header, false);
 
     try writer.writeRecord(&[_][]const u8{ "Alice", "35" });
     try writer.writeRecord(&[_][]const u8{ "Bob", "42" });
@@ -135,10 +135,10 @@ test "JsonWriter writeRecord outputs JSONL" {
         std.fs.cwd().deleteFile("test_jsonl.jsonl") catch {};
     }
 
-    var writer = csv.JsonWriter.init(tmp_file, .jsonl);
+    var writer = csv.RecordWriter.init(tmp_file, .{ .format = .jsonl });
     defer writer.deinit();
     const header = &[_][]const u8{ "name", "age" };
-    try writer.setHeader(header);
+    try writer.writeHeader(header, false);
 
     try writer.writeRecord(&[_][]const u8{ "Alice", "35" });
     try writer.writeRecord(&[_][]const u8{ "Bob", "42" });
@@ -163,10 +163,10 @@ test "JsonWriter escapes special characters" {
         std.fs.cwd().deleteFile("test_json_escape.json") catch {};
     }
 
-    var writer = csv.JsonWriter.init(tmp_file, .jsonl);
+    var writer = csv.RecordWriter.init(tmp_file, .{ .format = .jsonl });
     defer writer.deinit();
     const header = &[_][]const u8{"value"};
-    try writer.setHeader(header);
+    try writer.writeHeader(header, false);
 
     // Value with quotes, backslash, tab, newline
     try writer.writeRecord(&[_][]const u8{"say \"hello\"\nworld\t\\"});
@@ -190,10 +190,10 @@ test "JsonWriter empty JSON array" {
         std.fs.cwd().deleteFile("test_json_empty.json") catch {};
     }
 
-    var writer = csv.JsonWriter.init(tmp_file, .json);
+    var writer = csv.RecordWriter.init(tmp_file, .{ .format = .json });
     defer writer.deinit();
     const header = &[_][]const u8{ "name", "age" };
-    try writer.setHeader(header);
+    try writer.writeHeader(header, false);
     try writer.finish();
     try writer.flush();
 
