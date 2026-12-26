@@ -19,6 +19,7 @@ const datetime = @import("datetime.zig");
 const arith = @import("arith.zig");
 const csv_mod = @import("csv.zig");
 const sql_text = @import("sql_text.zig");
+const parser = @import("parser.zig");
 const Literal = sql_text.Literal;
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -384,6 +385,52 @@ pub const OutputColSpec = union(enum) {
         }
     }
 };
+
+/// What a SELECT list without aggregates puts out.
+pub const OutputColumns = struct {
+    /// A column of the file or a function of the row.
+    specs: []const OutputColSpec,
+    names: []const []const u8,
+
+    /// `header` as the file has it, `column_map` its names in lower case.
+    /// A column without an alias keeps the name it has in the file, however
+    /// the query spells it, as in DuckDB. Allocated from `a`, an arena.
+    pub fn init(a: Allocator, query: parser.Query, header: []const []const u8, column_map: std.StringHashMap(usize)) !OutputColumns {
+        const n = if (query.all_columns) header.len else query.columns.len;
+        const specs = try a.alloc(OutputColSpec, n);
+        const names = try a.alloc([]const u8, n);
+        if (query.all_columns) {
+            for (specs, names, header, 0..) |*spec, *name, h, i| {
+                spec.* = .{ .column = i };
+                name.* = std.mem.trim(u8, h, " \t\r\n"); // trim header whitespace (#101)
+            }
+            return .{ .specs = specs, .names = names };
+        }
+        for (query.columns, specs, names) |col, *spec, *name| {
+            const item = sql_text.splitAlias(col);
+            if (try tryParseScalarAt(item.expr, column_map, a, query.now_ts)) |function| {
+                spec.* = .{ .scalar = function };
+                name.* = item.alias orelse item.expr;
+                continue;
+            }
+            const idx = column_map.get(try std.ascii.allocLowerString(a, item.expr)) orelse return columnLookupError(item.expr);
+            spec.* = .{ .column = idx };
+            name.* = item.alias orelse std.mem.trim(u8, header[idx], " \t\r\n");
+        }
+        return .{ .specs = specs, .names = names };
+    }
+};
+
+/// A bare column lookup failed. If `expr` looks like an arithmetic expression
+/// (`amt*2`, `price/100`) rather than a real column name, say so instead of
+/// the misleading ColumnNotFound — csvql doesn't evaluate SELECT-list
+/// arithmetic today, and "column not found" reads like a typo in the schema.
+pub fn columnLookupError(expr: []const u8) anyerror {
+    for (expr) |c| {
+        if (c == '*' or c == '/') return error.ArithmeticExpressionsNotSupported;
+    }
+    return error.ColumnNotFound;
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Parsing

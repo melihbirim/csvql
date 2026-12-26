@@ -25,7 +25,7 @@ yellow,967553</pre>
     <div class="grid">
       <div class="card"><h3>Not a database</h3><p>No UNION, no window functions, inner and left joins only, and the only subquery is <code>col IN (SELECT ...)</code>. Unsupported SQL errors rather than returning wrong data. If you need full SQL, use DuckDB.</p></div>
       <div class="card"><h3>Not for every file</h3><p>Input is CSV, TSV or the first sheet of an <code>.xlsx</code>. No Parquet and no JSON input.</p></div>
-      <div class="card"><h3>Not fast everywhere</h3><p>Quoted CSV is about 3&times; slower than unquoted, and <code>MEDIAN</code> and <code>GROUP BY</code> with millions of groups are slower than DuckDB.</p></div>
+      <div class="card"><h3>Not fast everywhere</h3><p>Quoted CSV takes 2 to 3 times as long as unquoted, and a <code>GROUP BY</code> with ten million groups or more takes about as long as in DuckDB.</p></div>
     </div>
     <p>Every limitation, with its tracking issue: <a href="https://github.com/melihbirim/csvql/blob/main/SQL_REFERENCE.md#known-limitations">known limitations</a>.</p>
   </div>

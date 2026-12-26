@@ -57,13 +57,9 @@ engine.execute(query)
 ├─ stdin?                    → executeFromStdin (streaming, no mmap)
 ├─ JOIN?                     → executeJoin (index of the right table, parallel probe)
 ├─ scalar agg only?          → executeScalarAgg (single-pass reduction)
-├─ GROUP BY?                 → executeGroupBy (hash-table aggregation)
-├─ DISTINCT (no scalar fns)? → executeGroupBy (DISTINCT ≡ GROUP BY all cols)
-│
-├─ has scalar SELECT fns?    (UPPER/LOWER/TRIM/etc.)
-│   ├─ file > 10 MB AND no ORDER BY, DISTINCT, LIMIT AND cores > 1
-│   │   └─→ executeParallelScalar   (parallel mmap + per-row scalar eval)
-│   └─→ executeSequential           (BulkCsvReader, single-threaded)
+├─ GROUP BY?                 → executeGroupBy (hash-table aggregation; a key is a
+│                               column or any function of the row)
+├─ DISTINCT?                 → executeGroupBy (DISTINCT ≡ GROUP BY all output cols)
 │
 ├─ file > 1 MB AND (no LIMIT or LIMIT > 100 000 or has ORDER BY)
 │   └─ cores > 1
@@ -93,7 +89,7 @@ CSV file  ──read()──►  2 MB ring buffer  ──slices──►  WHERE 
 **Why no mmap here:**  
 For files under a few MB the kernel already has the pages in page-cache after the first read. The extra `mmap` setup syscall and virtual-address mapping overhead are not justified.
 
-**Scalar SELECT functions** (`UPPER`, `LOWER`, `TRIM`, etc.) always go through `executeSequential` when the file is ≤ 10 MB or when `ORDER BY`/`DISTINCT`/`LIMIT` are present — even for larger files — because the per-row scalar eval needs the per-record allocator that the sequential path provides.
+**Scalar SELECT functions** (`UPPER`, `LOWER`, `price * 2`, etc.) run on every tier. The parallel engine numbers them as columns after the file's own, computes each only where a row needs it, and keeps the values it needs to sort by; a key can be a function.
 
 ### Tier 2 — One thread, over 5 MB: `executeMapped`
 
@@ -142,7 +138,7 @@ Each worker serialises its matching rows into a private `std.ArrayList(u8)` byte
 Workers collect `[][]const u8` row slices into a private `std.ArrayList`. The main thread iterates them in order, applies `DISTINCT` dedup (via `std.StringHashMap`) and `LIMIT` counting, then writes via the shared `RecordWriter`.
 
 **ORDER BY path:**  
-Workers build `SortLine{numeric_key, sort_key, line}` entries instead of output rows. After all workers finish, entries are merged into a single `fast_sort.SortKey` array and sorted with `fast_sort.sortEntries` (radix sort or top-K heap, depending on whether `LIMIT` is set). Only the top-K lines are re-parsed for SELECT column extraction.
+A `LIMIT` keeps the best rows in a heap per worker. A full sort keeps a fixed-size entry per row where every key is a number (`multiKeySortK`), else a row of key values (`rowSort`, `src/row_sort.zig`); each worker sorts its own and the runs are merged on all threads, part by part, straight into the output. Where the output is narrow, or `WHERE` leaves few rows, their output is kept too, so the scan gives the file's pages back. CSV and JSON take the same path (`csv.RecordWriter.appendRecord`).
 
 **LIMIT guard:**  
 If `LIMIT ≤ 100 000` and there is no `ORDER BY`, the parallel engine is **skipped** and the sequential tier is used instead. Reading 100 000 rows sequentially is faster than the thread-spawn overhead plus the full-file mmap.
@@ -155,7 +151,6 @@ If `LIMIT ≤ 100 000` and there is no `ORDER BY`, the parallel engine is **skip
 | any | GROUP BY / DISTINCT | `executeGroupBy` | `src/engine.zig` |
 | any | scalar agg only | `executeScalarAgg` | `src/engine.zig` |
 | any (stdin) | any | `executeFromStdin` | `src/engine.zig` |
-| > 10 MB | scalar SELECT fns, no ORDER BY/DISTINCT/LIMIT, cores > 1 | `executeParallelScalar` | `src/engine.zig` |
 | ≤ 1 MB, or one thread and ≤ 5 MB | plain SELECT | `executeSequential` | `src/engine.zig` |
 | > 5 MB, one thread | plain SELECT | `executeMapped` | `src/mmap_engine.zig` |
 | > 10 MB, LIMIT ≤ 100 000 (no ORDER BY) | plain SELECT | `executeSequential` | `src/engine.zig` |

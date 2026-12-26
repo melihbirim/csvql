@@ -94,6 +94,38 @@ pub const Row = struct {
         return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
     }
 
+    /// Codes for a sort by several keys (group_table.Parts): `codes[i]` is
+    /// fastKey's prefix of key i's value, or a place after every number for a
+    /// value of a number key that is not one. Rows whose codes are all equal
+    /// are compared by value.
+    ///
+    /// Values with equal codes that are not exact can differ, and then the next
+    /// key's codes must not decide. Such a value goes after the exact one with
+    /// its code, if there is one (TextCode), so the next codes are the last
+    /// there are, or the first if key i is descending.
+    pub const Codes = struct {
+        /// What the codes after an inexact one are.
+        rest: ?u64 = null,
+
+        pub fn next(self: *Codes, k: Key, v: []const u8) u64 {
+            if (self.rest) |r| return r;
+            const f = fastKey(k, v);
+            if (!f.ok or !f.exact) self.rest = if (k.order == .desc) 0 else std.math.maxInt(u64);
+            if (f.ok) return f.v;
+            return if (k.order == .desc) 1 else std.math.maxInt(u64) - 1;
+        }
+
+        /// next, for a value whose text is that of the number `v`.
+        pub fn nextNumber(self: *Codes, k: Key, v: f64) u64 {
+            return self.rest orelse numberCode(k, v);
+        }
+    };
+
+    /// fastKey's prefix of a value whose text is that of the number `v`.
+    fn numberCode(k: Key, v: f64) u64 {
+        return fast_sort.multiKeyValue(if (std.math.isNan(v)) std.math.inf(f64) else v, k.order == .desc);
+    }
+
     /// Bytes of the blob's prefix part for `n` keys.
     fn headLen(n: usize) usize {
         return 9 * (@as(usize, @min(n, fast_keys)) -| inline_keys);
@@ -209,6 +241,18 @@ pub const Row = struct {
         return .{ .v = std.mem.readInt(u64, p[0..8], .little), .ok = p[8] & 1 != 0, .exact = p[8] & 2 != 0 };
     }
 
+    /// Whether a row whose first key is the value `v` surely sorts after this one.
+    pub fn firstKeyBefore(self: Row, keys: []const Key, v: []const u8) bool {
+        const f = fastKey(keys[0], v);
+        return f.ok and self.prefix(0).ok and f.v > self.prefix(0).v;
+    }
+
+    /// firstKeyBefore for a value whose text is that of the number `v`.
+    pub fn firstKeyBeforeNumber(self: Row, keys: []const Key, v: f64) bool {
+        if (keys[0].text or !self.prefix(0).ok) return false;
+        return numberCode(keys[0], v) > self.prefix(0).v;
+    }
+
     /// Key `i`'s value, written to `buf` if only its code holds it.
     pub fn key(self: Row, keys: []const Key, i: usize, buf: *KeyText) []const u8 {
         if (i < fast_keys) {
@@ -263,7 +307,7 @@ pub const Row = struct {
         return valueOrder(keys[i], a.key(keys, i, &at), b.key(keys, i, &bt));
     }
 
-    fn valueOrder(k: Key, av: []const u8, bv: []const u8) std.math.Order {
+    pub fn valueOrder(k: Key, av: []const u8, bv: []const u8) std.math.Order {
         if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
         if (av.len == 0) return .eq;
         const an = if (k.text) std.math.nan(f64) else simd.sortNumber(av);
@@ -478,7 +522,7 @@ pub const Scratch = struct {
 /// Rows whose word 0 points to their `n` output values.
 pub const ValuesSource = struct {
     n: usize,
-    delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     pub fn source(self: *const ValuesSource) Source {
         return .{ .ctx = self, .write = write };
@@ -486,7 +530,7 @@ pub const ValuesSource = struct {
 
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const ValuesSource = @ptrCast(@alignCast(ctx));
-        try csv.appendCsvRecord(buf, s.gpa, row.values(self.n), self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, row.values(self.n));
     }
 };
 
@@ -499,7 +543,7 @@ pub const Slot = union(enum) { key: usize, rest };
 pub const KeptSource = struct {
     slots: []const Slot,
     keys: []const Key,
-    delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     pub fn source(self: *const KeptSource) Source {
         return .{ .ctx = self, .write = write };
@@ -509,7 +553,7 @@ pub const KeptSource = struct {
         const self: *const KeptSource = @ptrCast(@alignCast(ctx));
         try s.out.resize(s.gpa, self.slots.len);
         self.values(row, s.out.items, &s.key_text);
-        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, s.out.items);
     }
 
     /// The row's output values, one per slot, some of them in `key_text`.
@@ -528,6 +572,7 @@ pub const LineSource = struct {
     data: []const u8,
     output_indices: []const usize,
     delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     pub fn source(self: *const LineSource) Source {
         return .{ .ctx = self, .write = write, .lines = true };
@@ -538,7 +583,7 @@ pub const LineSource = struct {
         const rec = try s.split(row.record(self.data, self.delimiter), self.delimiter);
         try s.out.resize(s.gpa, self.output_indices.len);
         for (self.output_indices, s.out.items) |c, *v| v.* = if (c < rec.len) rec[c] else "";
-        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, s.out.items);
     }
 };
 
@@ -548,6 +593,8 @@ pub const PartTurns = struct {
     mutex: std.Thread.Mutex = .{},
     moved: std.Thread.Condition = .{},
     writing: usize = 0,
+    /// Output rows of the parts written, for whoever has the turn.
+    rows: usize = 0,
     failed: bool = false,
 
     pub fn take(self: *PartTurns, parts: usize) ?usize {
@@ -556,7 +603,7 @@ pub const PartTurns = struct {
     }
 
     /// Wait until part `p` is the one to write. False if an earlier part
-    /// failed: nothing more is written.
+    /// failed or was the last to write: nothing more is written.
     pub fn wait(self: *PartTurns, p: usize) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -595,6 +642,18 @@ pub const Keeper = struct {
         self.rows.deinit(self.gpa);
         self.arena.deinit();
         self.trial.deinit();
+    }
+
+    /// Whether a row whose first key is `v` is surely not among the first `k`.
+    pub fn past(self: *const Keeper, v: []const u8) bool {
+        const w = self.worst orelse return false;
+        return w.firstKeyBefore(self.keys, v);
+    }
+
+    /// past, for a value whose text is that of the number `v`.
+    pub fn pastNumber(self: *const Keeper, v: f64) bool {
+        const w = self.worst orelse return false;
+        return w.firstKeyBeforeNumber(self.keys, v);
     }
 
     /// Row.initRest's arguments.
@@ -692,7 +751,31 @@ test "Keeper keeps the first k rows of the whole sort, ties in input order" {
 const blob_ahead = 4;
 const line_ahead = 2;
 
-/// Write sorted runs of rows in merged order, as CSV. The merge is cut
+/// The rows of a sorted result to write: `start` skipped, none from `end` on.
+pub const Window = struct {
+    start: usize = 0,
+    end: usize = std.math.maxInt(usize),
+
+    pub const all = Window{};
+
+    pub fn init(offset: i64, limit: i64) Window {
+        const start: usize = @intCast(@max(offset, 0));
+        return .{ .start = start, .end = if (limit < 0) std.math.maxInt(usize) else start +| @as(usize, @intCast(limit)) };
+    }
+
+    pub fn isAll(w: Window) bool {
+        return w.start == 0 and w.end == all.end;
+    }
+
+    /// The part of `n` rows, the first of them row `at` of the result, that
+    /// is in the window: from, to.
+    pub fn within(w: Window, at: usize, n: usize) [2]usize {
+        const to = @min(w.end -| at, n);
+        return .{ @min(w.start -| at, to), to };
+    }
+};
+
+/// Write the `window` of sorted runs of rows in merged order, as CSV. The merge is cut
 /// into parts at rows sampled from the runs (as fast_sort.planMergeMulti);
 /// `threads` parts at a time are merged and formatted in parallel, then
 /// written in order. A lower run goes first on ties, so rows equal on every
@@ -703,8 +786,9 @@ pub fn writeMergedRuns(
     runs: []const []const Row,
     keys: []const Key,
     src: Source,
+    window: Window,
     threads: usize,
-    output_file: std.fs.File,
+    writer: *csv.RecordWriter,
 ) !void {
     var total: usize = 0;
     for (runs) |r| total += r.len;
@@ -767,6 +851,7 @@ pub fn writeMergedRuns(
         runs: []const []const Row align(std.atomic.cache_line),
         keys: []const Key,
         cuts: []const usize,
+        window: Window,
         p: usize = 0,
         src: Source,
         scratch: Scratch,
@@ -776,7 +861,7 @@ pub fn writeMergedRuns(
 
         /// Merge the next part nobody has, write it when all before it are
         /// written, and again.
-        fn run(self: *@This(), turns: *PartTurns, parts_n: usize, file: std.fs.File) void {
+        fn run(self: *@This(), turns: *PartTurns, parts_n: usize, writer_: *csv.RecordWriter) void {
             while (turns.take(parts_n)) |p| {
                 self.p = p;
                 self.buf.clearRetainingCapacity();
@@ -784,7 +869,7 @@ pub fn writeMergedRuns(
                     self.err = e;
                 };
                 if (!turns.wait(p)) return;
-                if (self.err == null) file.writeAll(self.buf.items) catch |e| {
+                if (self.err == null) writer_.writeChunk(self.buf.items) catch |e| {
                     self.err = e;
                 };
                 turns.done(self.err == null);
@@ -799,7 +884,16 @@ pub fn writeMergedRuns(
                 heads[r] = self.cuts[self.p * k + r];
                 ends[r] = self.cuts[(self.p + 1) * k + r];
             }
-            while (true) {
+            var at: usize = 0; // the part's first row in the merged order
+            var n: usize = 0;
+            for (0..k) |r| {
+                at += heads[r];
+                n += ends[r] - heads[r];
+            }
+            const from, const to = self.window.within(at, n);
+            if (from == to) return;
+            n = 0;
+            while (n < to) : (n += 1) {
                 // Smallest head; on a tie the earlier run wins (strict lt).
                 var best: usize = k;
                 for (0..k) |r| {
@@ -822,14 +916,14 @@ pub fn writeMergedRuns(
                     @prefetch(l, .{});
                     @prefetch(l + 64, .{});
                 }
-                try self.src.write(self.src.ctx, &self.scratch, self.runs[best][heads[best]], &self.buf);
+                if (n >= from) try self.src.write(self.src.ctx, &self.scratch, self.runs[best][heads[best]], &self.buf);
                 heads[best] += 1;
             }
         }
     };
     const workers = try allocator.alloc(Part, threads);
     defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .src = src, .scratch = Scratch.init(allocator), .allocator = allocator };
+    for (workers) |*w| w.* = .{ .runs = runs, .keys = keys, .cuts = cuts, .window = window, .src = src, .scratch = Scratch.init(allocator), .allocator = allocator };
     defer for (workers) |*w| {
         w.buf.deinit(allocator);
         w.scratch.deinit();
@@ -842,7 +936,7 @@ pub fn writeMergedRuns(
         defer for (handles[0..spawned]) |t| t.join();
         errdefer turns.done(false); // the threads there are stop
         for (workers, handles) |*w, *h| {
-            h.* = try std.Thread.spawn(.{}, Part.run, .{ w, &turns, parts, output_file });
+            h.* = try std.Thread.spawn(.{}, Part.run, .{ w, &turns, parts, writer });
             spawned += 1;
         }
     }
@@ -985,8 +1079,11 @@ test "writeMergedRuns keeps rows tied on every key in run order" {
     defer tmp.cleanup();
     const f = try tmp.dir.createFile("out.csv", .{ .read = true });
     defer f.close();
-    const vs = ValuesSource{ .n = 2, .delimiter = ',' };
-    try writeMergedRuns(gpa, &runs, &keys, vs.source(), 4, f);
+    var writer = csv.RecordWriter.init(f, .{});
+    defer writer.deinit();
+    const vs = ValuesSource{ .n = 2, .writer = &writer };
+    try writeMergedRuns(gpa, &runs, &keys, vs.source(), .all, 4, &writer);
+    try writer.flush();
     try f.seekTo(0);
     const got = try f.readToEndAlloc(gpa, 64 << 20);
     defer gpa.free(got);

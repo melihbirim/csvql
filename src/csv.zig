@@ -554,6 +554,10 @@ pub const CsvWriter = struct {
     }
 
     pub fn writeToBuffer(self: *CsvWriter, data: []const u8) !void {
+        if (data.len >= self.buffer.len) {
+            try self.flush();
+            return self.file.writeAll(data);
+        }
         var remaining = data;
         while (remaining.len > 0) {
             const space_left = self.buffer.len - self.buffer_pos;
@@ -975,20 +979,20 @@ pub fn appendJsonEscapedToList(out: *std.ArrayList(u8), allocator: Allocator, s:
     if (segment_start < s.len) try out.appendSlice(allocator, s[segment_start..]);
 }
 
+/// Append `v` as a JSON value: a number as it is, anything else a string.
+pub fn appendJsonValue(out: *std.ArrayList(u8), allocator: Allocator, v: []const u8) !void {
+    if (isJsonNumber(v)) return out.appendSlice(allocator, v);
+    try out.append(allocator, '"');
+    try appendJsonEscapedToList(out, allocator, v);
+    try out.append(allocator, '"');
+}
+
 /// Allocate a JSON key fragment like `"colname":` (caller must free with `allocator`).
 pub fn allocJsonKeyFragment(allocator: Allocator, key: []const u8) ![]const u8 {
     var out = std.ArrayList(u8){};
     defer out.deinit(allocator);
     try out.append(allocator, '"');
-    const start = out.items.len;
     try appendJsonEscapedToList(&out, allocator, key);
-    // A quoted identifier's spaces travel as 0x1F, escaped as \u001f; show spaces.
-    if (std.mem.indexOfScalar(u8, key, 0x1F) != null) {
-        const esc = try std.mem.replaceOwned(u8, allocator, out.items[start..], "\\u001f", " ");
-        defer allocator.free(esc);
-        out.shrinkRetainingCapacity(start);
-        try out.appendSlice(allocator, esc);
-    }
     try out.appendSlice(allocator, "\":");
     return try out.toOwnedSlice(allocator);
 }
@@ -1209,10 +1213,40 @@ pub const RecordWriter = struct {
         if (!no_header) try self.csv.writeRecord(shown);
     }
 
+    /// The columns' `"name":` for a JSON format, once writeHeader has them.
+    pub fn jsonKeys(self: *const RecordWriter) []const []const u8 {
+        return if (self.json) |*j| j.header_key_fragments else &.{};
+    }
+
     /// Write a data row.
     pub fn writeRecord(self: *RecordWriter, fields: []const []const u8) !void {
         if (self.json) |*j| return j.writeRecord(&self.csv, fields);
         try self.csv.writeRecord(fields);
+    }
+
+    /// writeRecord into `out`, for writeChunk: the same bytes, by a thread that
+    /// does not have the writer.
+    pub fn appendRecord(self: *const RecordWriter, out: *std.ArrayList(u8), allocator: Allocator, fields: []const []const u8) !void {
+        const j = if (self.json) |*j| j else return appendCsvRecord(out, allocator, fields, self.csv.delimiter);
+        try out.appendSlice(allocator, if (j.mode == .json) ",\n{" else "{");
+        for (j.header_key_fragments, fields, 0..) |key, v, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, key);
+            try appendJsonValue(out, allocator, v);
+        }
+        try out.appendSlice(allocator, if (j.mode == .json) "}" else "}\n");
+    }
+
+    /// Write whole records made by appendRecord.
+    pub fn writeChunk(self: *RecordWriter, records: []const u8) !void {
+        if (records.len == 0) return;
+        var rest = records;
+        if (self.json) |*j| if (j.mode == .json and j.first_record) {
+            j.first_record = false;
+            try self.csv.writeToBuffer("[");
+            rest = records[1..]; // no comma before the first
+        };
+        try self.csv.writeToBuffer(rest);
     }
 
     /// Write a pre-formatted line directly.

@@ -158,3 +158,120 @@ test "CaseParts: keywords inside quotes are text" {
     try std.testing.expect(CaseParts.parse("CASE WHEN a = 1 THEN weekEND") == null);
     try std.testing.expect(CaseParts.parse("case_id") == null);
 }
+
+/// Whether two expressions are the same but for letter case and spaces, which
+/// count only inside quotes.
+pub fn sameExpr(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    var quote: ?u8 = null;
+    while (true) {
+        if (quote == null) {
+            while (i < a.len and std.ascii.isWhitespace(a[i])) i += 1;
+            while (j < b.len and std.ascii.isWhitespace(b[j])) j += 1;
+        }
+        if (i == a.len or j == b.len) return i == a.len and j == b.len;
+        const c = a[i];
+        if (quote) |q| {
+            if (c != b[j]) return false;
+            if (c == q) quote = null;
+        } else {
+            if (std.ascii.toLower(c) != std.ascii.toLower(b[j])) return false;
+            if (c == '\'' or c == '"') quote = c;
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
+test "sameExpr ignores case and spaces outside quotes only" {
+    try std.testing.expect(sameExpr("UPPER( city )", "upper(City)"));
+    try std.testing.expect(sameExpr("STRFTIME('%Y', d)", "strftime('%Y',D)"));
+    try std.testing.expect(!sameExpr("STRFTIME('%Y', d)", "STRFTIME('%y', d)"));
+    try std.testing.expect(!sameExpr("REPLACE(a, ' ', '')", "REPLACE(a, '', '')"));
+    try std.testing.expect(!sameExpr("price*2", "price*20"));
+}
+
+/// A SELECT item's expression and its AS alias, if it has one. An AS inside
+/// parentheses or a text literal is part of the expression.
+pub fn splitAlias(expr: []const u8) struct { expr: []const u8, alias: ?[]const u8 } {
+    var depth: usize = 0;
+    var i: usize = 0;
+    var last_as: ?usize = null;
+    var last_top_space: ?usize = null;
+    while (i < expr.len) {
+        if (expr[i] == '\'') {
+            i += 1;
+            while (i < expr.len and expr[i] != '\'') : (i += 1) {}
+            if (i < expr.len) i += 1;
+            continue;
+        }
+        if (expr[i] == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (expr[i] == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        // Check for " AS " (space-insensitive keyword) at nesting depth 0
+        if (depth == 0 and i + 4 <= expr.len and
+            std.ascii.eqlIgnoreCase(expr[i .. i + 4], " as "))
+        {
+            last_as = i;
+        }
+        if (depth == 0 and expr[i] == ' ') last_top_space = i;
+        i += 1;
+    }
+    if (last_as) |idx| {
+        const alias = std.mem.trim(u8, expr[idx + 4 ..], &std.ascii.whitespace);
+        // Alias must be a single bare identifier — no spaces, no parens
+        if (alias.len > 0 and
+            std.mem.indexOfScalar(u8, alias, ' ') == null and
+            std.mem.indexOfScalar(u8, alias, '(') == null)
+        {
+            return .{
+                .expr = std.mem.trim(u8, expr[0..idx], &std.ascii.whitespace),
+                .alias = alias,
+            };
+        }
+    }
+    // Implicit alias: "expr alias" with no AS keyword, e.g. "COUNT(*) c".
+    if (last_top_space) |idx| {
+        const head = std.mem.trim(u8, expr[0..idx], &std.ascii.whitespace);
+        const tail = std.mem.trim(u8, expr[idx + 1 ..], &std.ascii.whitespace);
+        // "price + qty" is arithmetic, not "price +" aliased as qty.
+        const ends_in_op = head.len > 0 and std.mem.indexOfScalar(u8, "+-*/", head[head.len - 1]) != null;
+        if (head.len > 0 and !ends_in_op and isBareIdent(tail) and !isImplicitAliasStopword(tail)) {
+            return .{ .expr = head, .alias = tail };
+        }
+    }
+    return .{ .expr = expr, .alias = null };
+}
+
+fn isBareIdent(tok: []const u8) bool {
+    if (tok.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(tok[0]) or tok[0] == '_')) return false;
+    for (tok[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn isImplicitAliasStopword(tok: []const u8) bool {
+    for (implicit_alias_stopwords) |kw| {
+        if (std.ascii.eqlIgnoreCase(tok, kw)) return true;
+    }
+    return false;
+}
+
+/// Reserved words that must never be mistaken for an implicit (no-AS) alias
+/// trailing a SELECT expression, e.g. "CASE WHEN x THEN 1 ELSE 0 END" must
+/// not be read as expr="...END" alias missing / expr="..." alias="END".
+const implicit_alias_stopwords = [_][]const u8{
+    "end",  "then", "else",     "when", "case", "from", "and",
+    "or",   "not",  "is",       "null", "in",   "like", "asc",
+    "desc", "as",   "distinct",
+};

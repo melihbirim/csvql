@@ -48,7 +48,7 @@ Every flag is in `csvql --help`.
 
 - **Not a database.** No `UNION`, no window functions, inner and left joins only, and the only subquery is `col IN (SELECT ...)`. Unsupported SQL errors rather than returning wrong data. If you need full SQL, use DuckDB.
 - **Not for every file.** Input is CSV, TSV or the first sheet of an `.xlsx`. No Parquet and no JSON input.
-- **Not fast everywhere.** Quoted CSV is about 3x slower than unquoted, and `MEDIAN` and `GROUP BY` with millions of groups are slower than DuckDB.
+- **Not fast everywhere.** Quoted CSV takes 2 to 3 times as long as unquoted, and a `GROUP BY` with ten million groups or more takes about as long as in DuckDB.
 
 Every limitation, with its tracking issue: [SQL_REFERENCE.md#known-limitations](SQL_REFERENCE.md#known-limitations).
 
