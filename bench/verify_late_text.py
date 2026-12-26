@@ -61,6 +61,10 @@ def gen(path, n, r):
             z = str(r.randint(1, 99999))
             if i > 25000 and r.random() < 0.001:
                 z = "0" + z  # zero-padded: text to the sniffer
+            # One of each in a row the JOIN keeps (r.csv has every 7th id):
+            # csvql types a column by the rows a query keeps (CORRECTNESS.md).
+            if i == 35000:
+                v, z = "zeta", "0" + z.lstrip("0")
             w = str(r.randint(0, 50))
             f.write(f"{i},g{r.randint(0, 6)},{v},{z},{w},{'p' * 40}\n")
 

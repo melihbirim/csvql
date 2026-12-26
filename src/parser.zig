@@ -2248,6 +2248,42 @@ pub fn validateWhereExprColumnsMap(expr: Expression, col_map: std.StringHashMap(
     }
 }
 
+/// Add the columns of `col_map` that `expr` reads to `names`, as it names them.
+pub fn whereExprColumns(a: Allocator, expr: Expression, col_map: std.StringHashMap(usize), names: *std.StringArrayHashMapUnmanaged(void)) !void {
+    // Says which names are columns, as validateWhereExprColumnsMap does, and
+    // notes them.
+    const Sink = struct {
+        a: Allocator,
+        m: std.StringHashMap(usize),
+        names: *std.StringArrayHashMapUnmanaged(void),
+        failed: *bool,
+
+        pub fn has(c: @This(), n: []const u8) bool {
+            if (!c.m.contains(n)) return false;
+            c.names.put(c.a, n, {}) catch {
+                c.failed.* = true;
+            };
+            return true;
+        }
+    };
+    var failed = false;
+    const sink = Sink{ .a = a, .m = col_map, .names = names, .failed = &failed };
+    switch (expr) {
+        .arith_comparison => |ac| try ac.validate(sink),
+        .comparison => |c| if (!sink.has(c.column)) return error.ColumnNotFound,
+        .scalar_comparison => |sc| {
+            if (!sink.has(sc.col1_name)) return error.ColumnNotFound;
+            if (sc.col2_name) |c2| if (!sink.has(c2)) return error.ColumnNotFound;
+        },
+        .binary => |b| {
+            try whereExprColumns(a, b.left, col_map, names);
+            try whereExprColumns(a, b.right, col_map, names);
+        },
+        .unary => |u| try whereExprColumns(a, u.expr, col_map, names),
+    }
+    if (failed) return error.OutOfMemory;
+}
+
 pub fn compareValues(comp: Comparison, candidate: []const u8) bool {
     // IS NULL / IS NOT NULL
     if (comp.operator == .is_null) return candidate.len == 0;

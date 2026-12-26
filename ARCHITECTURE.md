@@ -55,7 +55,7 @@ csvql is built on seven fundamental optimizations:
 engine.execute(query)
 │
 ├─ stdin?                    → executeFromStdin (streaming, no mmap)
-├─ JOIN?                     → executeJoin (hash-join, sequential)
+├─ JOIN?                     → executeJoin (index of the right table, parallel probe)
 ├─ scalar agg only?          → executeScalarAgg (single-pass reduction)
 ├─ GROUP BY?                 → executeGroupBy (hash-table aggregation)
 ├─ DISTINCT (no scalar fns)? → executeGroupBy (DISTINCT ≡ GROUP BY all cols)

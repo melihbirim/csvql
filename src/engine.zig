@@ -26,6 +26,8 @@ const ResolvedOrderKey = row_sort.Key;
 const JoinSortRow = row_sort.Row;
 const writeMergedJoinRuns = row_sort.writeMergedRuns;
 const PartTurns = row_sort.PartTurns;
+const join_index = @import("join_index.zig");
+const JoinIndex = join_index.JoinIndex;
 
 /// macOS libc sysctl accessor — resolved at link time via linkLibC().
 extern fn sysctlbyname(
@@ -1731,145 +1733,29 @@ fn executeParallelScalar(
     }
 }
 
-/// A fully-materialised in-memory table produced by hash-join steps.
-/// Rows are owned by the arena passed to joinOneStep().
-const JoinTable = struct {
-    /// Lowercased column names in order (owned by arena).
-    headers: [][]const u8,
-    /// All matched rows; each row slice and each field slice owned by arena.
-    rows: std.ArrayList([][]const u8),
-};
-
-/// Perform one hash-join step: probe `left` rows against the CSV file named
-/// in `join.right_file`, returning all matched merged rows.
-/// All output strings are allocated from `arena`.
-fn joinOneStep(
-    allocator: Allocator,
-    arena: Allocator,
-    left_headers: []const []const u8,
-    left_rows: []const []const u8,
-    join: parser.JoinClause,
-    delimiter: u8,
-) !JoinTable {
-    const lw = left_headers.len;
-
-    // --- Open and read the right (build-side) file ---
-    const right_file_h = try std.fs.cwd().openFile(join.right_file, .{});
-    defer right_file_h.close();
-
-    var right_reader = try bulk_csv.BulkCsvReader.init(allocator, right_file_h);
-    defer right_reader.deinit();
-    right_reader.delimiter = delimiter;
-
-    const rh_raw = try right_reader.readRecord() orelse return error.EmptyFile;
-    defer right_reader.freeRecord(rh_raw);
-    const rw = rh_raw.len;
-
-    // Build lowercase right header array (in arena)
-    var right_lh = try arena.alloc([]const u8, rw);
-    var right_col_map = std.StringHashMap(usize).init(arena);
-    for (rh_raw, 0..) |col, i| {
-        const lower = try arena.alloc(u8, col.len);
-        parser.normalizeHeaderName(lower, col);
-        right_lh[i] = lower;
-        try right_col_map.put(lower, i);
-        if (join.right_alias.len > 0) {
-            const qname = try std.fmt.allocPrint(arena, "{s}.{s}", .{ join.right_alias, lower });
-            try right_col_map.put(qname, i);
-        }
-    }
-
-    // Find left join-key index using left_col_map
-    var left_col_map = std.StringHashMap(usize).init(arena);
-    for (left_headers, 0..) |h, i| {
-        try left_col_map.put(h, i);
-        // Also register qualified name if the header already encodes an alias prefix
-        // (headers from previous join steps may be plain lowercase names)
-    }
-    // Register left alias mappings if present
-    if (join.left_alias.len > 0) {
-        for (left_headers, 0..) |h, i| {
-            // Strip any existing alias prefix before re-qualifying
-            const bare = if (std.mem.indexOf(u8, h, ".")) |d| h[d + 1 ..] else h;
-            const qname = try std.fmt.allocPrint(arena, "{s}.{s}", .{ join.left_alias, bare });
-            try left_col_map.put(qname, i);
-        }
-    }
-
-    const ljidx = left_col_map.get(join.left_col) orelse return error.JoinColumnNotFound;
-    const rjidx = right_col_map.get(join.right_col) orelse return error.JoinColumnNotFound;
-
-    // --- Load right table into hash map ---
-    var right_index = std.StringHashMap(std.ArrayList([][]const u8)).init(allocator);
-    defer {
-        var it = right_index.iterator();
-        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
-        right_index.deinit();
-    }
-
-    while (try right_reader.readRecordSlices()) |rrow| {
-        if (rjidx >= rrow.len) continue;
-        const key = try arena.dupe(u8, rrow[rjidx]);
-        const gop = try right_index.getOrPut(key);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = std.ArrayList([][]const u8){};
-        }
-        const rcopy = try arena.alloc([]const u8, rrow.len);
-        for (rrow, 0..) |f, fi| rcopy[fi] = try arena.dupe(u8, f);
-        try gop.value_ptr.append(allocator, rcopy);
-    }
-
-    // --- Build merged headers for this step ---
-    var merged_headers = try arena.alloc([]const u8, lw + rw);
-    for (left_headers, 0..) |h, i| merged_headers[i] = h;
-    for (right_lh, 0..) |h, i| merged_headers[lw + i] = h;
-
-    // --- Probe: build output rows ---
-    var out_rows = std.ArrayList([][]const u8){};
-
-    // left_rows is a flat slice of lw fields per logical row
-    const n_left_rows = left_rows.len / lw;
-    var ri: usize = 0;
-    while (ri < n_left_rows) : (ri += 1) {
-        const lrow = left_rows[ri * lw .. ri * lw + lw];
-        if (ljidx >= lrow.len) continue;
-        const lkey = lrow[ljidx];
-        const matches = right_index.get(lkey) orelse continue;
-        for (matches.items) |rrow| {
-            var merged = try arena.alloc([]const u8, lw + rw);
-            for (0..lw) |ci| merged[ci] = lrow[ci];
-            for (0..rw) |ci| merged[lw + ci] = if (ci < rrow.len) rrow[ci] else "";
-            try out_rows.append(allocator, merged);
-        }
-    }
-
-    return JoinTable{
-        .headers = merged_headers,
-        .rows = out_rows,
-    };
-}
-
 /// Pipelined context threaded through the recursive expand-and-emit helper.
 const JoinCtx = struct {
-    right_maps: []const std.StringHashMap(std.ArrayList([][]const u8)),
+    right: []const JoinIndex,
     left_key_idxs: []const usize,
     right_ws: []const usize,
     left_outer: []const bool,
     n_steps: usize,
-    final_headers: []const []const u8,
     output_indices: []const usize,
     output_row: [][]const u8,
     where_merged_idx: ?usize,
     where_expr: ?parser.Expression,
-    /// bare and alias.col names → merged-row index; the complex WHERE path
-    /// builds its row map from this so qualified references resolve (#48-class bug).
-    col_map: *const std.StringHashMap(usize),
-    writer: *csv.RecordWriter,
+    /// The columns a WHERE that is not one comparison names, and the map it
+    /// is evaluated on, filled again for each row.
+    where_cols: []const JoinWhereCol,
+    where_map: std.StringHashMap([]const u8),
+    /// Where rows go when they are not collected: the output, or the part of
+    /// it a worker writes in its turn.
+    writer: ?*csv.RecordWriter = null,
+    part: ?*JoinPart = null,
     rows_written: i32,
     rows_skipped: i32,
     limit: i32,
     offset: i32,
-    allocator: Allocator, // for complex WHERE row_map only
     /// --max-join-rows (#310): joined rows past WHERE, counted across all
     /// workers. 0 = no cap; then `produced` is never touched.
     max_rows: u64 = 0,
@@ -1881,8 +1767,12 @@ const JoinCtx = struct {
     /// right row each step put in the merged row (null: a LEFT JOIN step
     /// with no match), for rows kept by their record (JoinCollect.lines).
     base_line: []const u8 = "",
-    right_sel: []?*const [][]const u8 = &.{},
+    right_sel: []?join_index.Row = &.{},
 };
+
+/// A column a JOIN's WHERE names, as it names it (`col` or `alias.col`), and
+/// its place in the merged row.
+const JoinWhereCol = struct { name: []const u8, midx: usize };
 
 /// The rows of a JOIN with ORDER BY or DISTINCT: each a copy of its ORDER BY
 /// key values, and either its output values (`ext`, row_sort.ValuesSource)
@@ -2032,8 +1922,9 @@ const JoinTopRows = struct {
 /// Recursively fill `merged[filled_w..]` from right-table matches for `step_idx`,
 /// then emit the fully-merged row when all steps are satisfied.
 /// Base-row slices in `merged[0..base_w]` are zero-copy (valid for this base row's
-/// expansion) and right-table slices are arena-duped (valid for the whole query).
-fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *JoinCtx) !void {
+/// expansion) and right-table slices point into the indexes (valid for the whole
+/// query). A right column the query does not read stays empty.
+fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *JoinCtx) anyerror!void {
     if (step_idx == ctx.n_steps) {
         // All join steps satisfied — apply WHERE then project and write.
         if (ctx.where_expr) |expr| {
@@ -2052,12 +1943,9 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                 } else parser.compareValues(comp, fv);
                 if (!ok) return;
             } else {
-                // Complex WHERE (AND/OR/NOT): build a temporary row map.
-                var row_map = std.StringHashMap([]const u8).init(ctx.allocator);
-                defer row_map.deinit();
-                var it = ctx.col_map.iterator();
-                while (it.next()) |e| try row_map.put(e.key_ptr.*, merged[e.value_ptr.*]);
-                if (!parser.evaluate(expr, row_map)) return;
+                // Complex WHERE (AND/OR/NOT): on a map of the columns it names.
+                for (ctx.where_cols) |c| try ctx.where_map.put(c.name, merged[c.midx]);
+                if (!parser.evaluate(expr, ctx.where_map)) return;
             }
         }
         if (ctx.collect) |c| {
@@ -2088,7 +1976,7 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             const sr = try JoinSortRow.init(c.arena, if (c.lines) 2 else 1, c.keys, key_vals, c.rows.items.len);
             if (c.lines) {
                 sr.setWord(0, ctx.base_line.ptr);
-                sr.setWord(1, if (ctx.n_steps > 1) @ptrCast((try c.arena.dupe(?*const [][]const u8, ctx.right_sel)).ptr) else if (ctx.right_sel[0]) |r| @ptrCast(r) else null);
+                sr.setWord(1, if (ctx.n_steps > 1) @ptrCast((try c.arena.dupe(?join_index.Row, ctx.right_sel)).ptr) else if (ctx.right_sel[0]) |r| @ptrCast(r) else null);
             } else {
                 const row = try c.arena.alloc([]const u8, n_out);
                 for (ctx.output_indices, row) |midx, *v| v.* = try c.keep(midx, merged[midx]);
@@ -2099,6 +1987,7 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
         }
         if (ctx.limit == 0) return error.LimitReached; // stop before the first write (#111)
         if (ctx.max_rows > 0) {
+            if (ctx.part) |p| p.counted += 1;
             if (ctx.produced.?.fetchAdd(1, .monotonic) >= ctx.max_rows) return error.JoinRowLimit;
         }
         if (ctx.rows_skipped < ctx.offset) {
@@ -2106,28 +1995,32 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
             return;
         }
         for (ctx.output_indices, 0..) |midx, oi| ctx.output_row[oi] = merged[midx];
-        try ctx.writer.writeRecord(ctx.output_row);
+        if (ctx.part) |p| return p.add(ctx.output_row);
+        try ctx.writer.?.writeRecord(ctx.output_row);
         ctx.rows_written += 1;
         if (ctx.limit >= 0 and ctx.rows_written >= ctx.limit) return error.LimitReached;
         return;
     }
 
-    // Probe the right hash map for this step using the left key from the merged row.
     const lkey = merged[ctx.left_key_idxs[step_idx]];
+    return expandMatches(merged, filled_w, step_idx, join_index.hashOf(lkey), ctx);
+}
+
+/// expandAndEmit for a step whose left key has the hash `hash`.
+fn expandMatches(merged: [][]const u8, filled_w: usize, step_idx: usize, hash: u32, ctx: *JoinCtx) anyerror!void {
+    const index = &ctx.right[step_idx];
     const rw = ctx.right_ws[step_idx];
-    const matches = ctx.right_maps[step_idx].get(lkey) orelse {
-        if (!ctx.left_outer[step_idx]) return; // INNER: no match → discard
-        // LEFT: keep the row, right columns empty (csvql's NULL).
-        for (0..rw) |ci| merged[filled_w + ci] = "";
-        if (ctx.right_sel.len > 0) ctx.right_sel[step_idx] = null;
-        return expandAndEmit(merged, filled_w + rw, step_idx + 1, ctx);
-    };
-    for (matches.items) |*rrow_ptr| {
-        const rrow = rrow_ptr.*;
-        if (ctx.right_sel.len > 0) ctx.right_sel[step_idx] = rrow_ptr;
-        // Fill right fields in-place; the next recursion level handles the next step.
-        for (0..rw) |ci| merged[filled_w + ci] = if (ci < rrow.len) rrow[ci] else "";
+    const right = merged[filled_w..][0..rw];
+    var matches = index.find(merged[ctx.left_key_idxs[step_idx]], hash);
+    var row = matches.next();
+    // INNER: no match, no row. LEFT: one with the right columns empty (NULL).
+    if (row == null and !ctx.left_outer[step_idx]) return;
+    while (true) {
+        if (ctx.right_sel.len > 0) ctx.right_sel[step_idx] = row;
+        index.read(row, right);
         try expandAndEmit(merged, filled_w + rw, step_idx + 1, ctx);
+        if (row == null) return;
+        row = matches.next() orelse return;
     }
 }
 
@@ -2139,6 +2032,7 @@ const JoinLineSource = struct {
     data: []const u8,
     base_w: usize,
     total_w: usize,
+    right: []const JoinIndex,
     right_ws: []const usize,
     output_indices: []const usize,
     delimiter: u8,
@@ -2154,11 +2048,11 @@ const JoinLineSource = struct {
         const merged = s.vals.items;
         for (0..self.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
         const ext = row.word(1);
-        const one: [1]?*const [][]const u8 = .{@ptrCast(@alignCast(ext))};
-        const sel: []const ?*const [][]const u8 = if (self.right_ws.len == 1) &one else @as([*]const ?*const [][]const u8, @ptrCast(@alignCast(ext.?)))[0..self.right_ws.len];
+        const one: [1]?join_index.Row = .{@ptrCast(ext)};
+        const sel: []const ?join_index.Row = if (self.right_ws.len == 1) &one else @as([*]const ?join_index.Row, @ptrCast(@alignCast(ext.?)))[0..self.right_ws.len];
         var at = self.base_w;
-        for (self.right_ws, sel) |rw, r| {
-            for (0..rw) |ci| merged[at + ci] = if (r) |rr| (if (ci < rr.len) rr.*[ci] else "") else "";
+        for (self.right, self.right_ws, sel) |*index, rw, r| {
+            index.read(r, merged[at..][0..rw]);
             at += rw;
         }
         try s.out.resize(s.gpa, self.output_indices.len);
@@ -2167,36 +2061,93 @@ const JoinLineSource = struct {
     }
 };
 
+/// The output of a parallel JOIN with no ORDER BY. The base table is cut into
+/// more chunks than there are workers; each worker takes the next one, makes
+/// its rows, and writes them when every chunk before it is written.
+///
+/// Where a chunk starts is a guess (csv.ChunkPlan), known to be right or wrong
+/// once the chunk before it is done. A worker whose guess was wrong has
+/// written nothing yet, and makes the chunk's rows again from the right place.
+const JoinStream = struct {
+    turns: PartTurns = .{},
+    plan: *const csv.ChunkPlan,
+    file: std.fs.File,
+    /// Where the chunk whose turn it is starts. Its worker sets the next.
+    start: usize,
+
+    /// Base table bytes to a chunk.
+    const chunk_bytes = 1 << 20;
+};
+
+/// The rows of the chunk a worker is at.
+const JoinPart = struct {
+    gpa: Allocator,
+    stream: *JoinStream,
+    delimiter: u8,
+    chunk: usize = 0,
+    start: usize = 0,
+    /// It is this chunk's turn to write.
+    turn: bool = false,
+    buf: std.ArrayList(u8) = .empty,
+    /// Rows counted against --max-join-rows.
+    counted: u64 = 0,
+
+    /// A chunk with this much to write waits for its turn, then writes as it
+    /// goes: one base row may join any number of right rows.
+    const max_held = 8 << 20;
+
+    fn add(self: *JoinPart, row: []const []const u8) !void {
+        try csv.appendCsvRecord(&self.buf, self.gpa, row, self.delimiter);
+        if (self.buf.items.len >= max_held) try self.flush();
+    }
+
+    /// Write what is there, once it is this chunk's turn. error.WrongStart: the
+    /// chunk starts elsewhere (JoinStream.start). error.Stopped: a chunk
+    /// before it failed.
+    fn flush(self: *JoinPart) !void {
+        try self.takeTurn();
+        try self.stream.file.writeAll(self.buf.items);
+        self.buf.clearRetainingCapacity();
+    }
+
+    fn takeTurn(self: *JoinPart) error{ Stopped, WrongStart }!void {
+        if (self.turn) return;
+        if (!self.stream.turns.wait(self.chunk)) return error.Stopped;
+        self.turn = true;
+        if (self.stream.start != self.start) return error.WrongStart;
+    }
+};
+
 /// Per-thread context for a parallel JOIN probe. All the join-shape fields are
-/// shared read-only (the right hash maps are only read during probing, which is
-/// thread-safe); each worker owns its own temp-file writer + row workspaces.
+/// shared read-only.
 const JoinWorkerCtx = struct {
     data: []const u8,
+    /// The worker's part of the base table; unused with `stream`.
     chunk_start: usize,
     chunk_end: usize,
     delimiter: u8,
     base_w: usize,
     total_w: usize,
-    right_maps: []const std.StringHashMap(std.ArrayList([][]const u8)),
+    right: []const JoinIndex,
     left_key_idxs: []const usize,
     right_ws: []const usize,
     left_outer: []const bool,
     n_steps: usize,
-    final_headers: []const []const u8,
     output_indices: []const usize,
     where_merged_idx: ?usize,
     where_expr: ?parser.Expression,
-    col_map: *const std.StringHashMap(usize),
-    file: std.fs.File,
+    where_cols: []const JoinWhereCol,
     opts: options_mod.Options,
     parent_allocator: Allocator,
     produced: *std.atomic.Value(u64),
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// No ORDER BY: write the rows.
+    stream: ?*JoinStream = null,
     /// ORDER BY without LIMIT: keep this chunk's rows (output columns, then
     /// the merged-row values at `hidden`) in `rows`, sorted by `sort_keys`,
-    /// for the main thread to merge. Nothing is written to `file`.
+    /// for the main thread to merge.
     sort_keys: ?[]const ResolvedOrderKey = null,
     key_midx: []const usize = &.{},
     late: []const JoinLateKey = &.{},
@@ -2229,101 +2180,168 @@ fn joinWorker(w: *JoinWorkerCtx) void {
 }
 
 fn joinWorkerRun(w: *JoinWorkerCtx) !void {
-    // Owned and closed by the main thread after it reads this worker's rows
-    // back (seekTo(0) + read on this same handle) — not here, and not by
-    // path, since w.file may be an anonymous memfd with no real path.
-    const out = w.file;
-    var writer = csv.RecordWriter.init(out, w.opts);
-    defer writer.deinit();
-
-    // Thread-local arena: only used for the complex-WHERE row map per leaf; keeps
-    // allocation off the shared allocator (which is not thread-safe).
     var arena = std.heap.ArenaAllocator.init(w.parent_allocator);
     defer arena.deinit();
     const wa = arena.allocator();
-    const merged = try wa.alloc([]const u8, w.total_w);
-    const output_row = try wa.alloc([]const u8, w.output_indices.len);
 
     var ctx = JoinCtx{
-        .right_maps = w.right_maps,
+        .right = w.right,
         .left_key_idxs = w.left_key_idxs,
         .right_ws = w.right_ws,
         .left_outer = w.left_outer,
         .n_steps = w.n_steps,
-        .final_headers = w.final_headers,
         .output_indices = w.output_indices,
-        .output_row = output_row,
+        .output_row = try wa.alloc([]const u8, w.output_indices.len),
         .where_merged_idx = w.where_merged_idx,
         .where_expr = w.where_expr,
-        .col_map = w.col_map,
-        .writer = &writer,
+        .where_cols = w.where_cols,
+        .where_map = std.StringHashMap([]const u8).init(wa),
         .rows_written = 0,
         .rows_skipped = 0,
         .limit = -1, // parallel path is gated to no-LIMIT queries
         .offset = 0,
-        .allocator = wa,
         .max_rows = w.opts.max_join_rows,
         .produced = w.produced,
     };
+    var probe = try JoinProbe.init(w, wa);
+    defer probe.deinit();
+
+    if (w.stream) |stream| {
+        var part = JoinPart{ .gpa = w.parent_allocator, .stream = stream, .delimiter = w.delimiter };
+        defer part.buf.deinit(w.parent_allocator);
+        ctx.part = &part;
+        while (stream.turns.take(stream.plan.count())) |chunk| {
+            part.chunk = chunk;
+            part.start = stream.plan.start(chunk);
+            part.turn = false;
+            const stop = while (true) {
+                part.buf.clearRetainingCapacity();
+                part.counted = 0;
+                const end = probe.run(part.start, stream.plan.end(chunk), &ctx);
+                // An error too counts only if the chunk started where it should.
+                part.takeTurn() catch |e| switch (e) {
+                    error.Stopped => return,
+                    error.WrongStart => {},
+                };
+                if (stream.start != part.start) {
+                    if (part.counted > 0) _ = w.produced.fetchSub(part.counted, .monotonic);
+                    part.start = stream.start;
+                    continue;
+                }
+                break end catch |e| {
+                    stream.turns.done(false);
+                    return e;
+                };
+            };
+            part.flush() catch |e| {
+                stream.turns.done(false);
+                return e;
+            };
+            stream.start = stop;
+            stream.turns.done(true);
+        }
+        return;
+    }
+
     var collect: JoinCollect = undefined;
     if (w.top_cap) |cap| {
         w.top = .{ .cap = cap, .keys = w.sort_keys.?, .view = try wa.alloc([]const u8, w.output_indices.len + w.hidden.len) };
         collect = .{ .arena = wa, .gpa = w.parent_allocator, .hidden = w.hidden, .keys = w.sort_keys.?, .top = &w.top.?, .late = w.late, .text_opts = w.opts, .base_w = w.base_w };
-        ctx.collect = &collect;
-    } else if (w.sort_keys != null) {
+    } else {
         w.rows_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
         collect = .{ .arena = w.rows_arena.?.allocator(), .gpa = w.parent_allocator, .hidden = &.{}, .keys = w.sort_keys.?, .key_midx = w.key_midx, .lines = true, .rest_midx = w.rest_midx, .late = w.late, .text_opts = w.opts, .base_w = w.base_w, .base_data = w.data };
-        ctx.collect = &collect;
-        ctx.right_sel = try wa.alloc(?*const [][]const u8, w.n_steps);
+        ctx.right_sel = try wa.alloc(?join_index.Row, w.n_steps);
         // One allocation for about the chunk's rows, sized from the lines in
         // its first MB, so the list is not copied as it grows.
         const chunk = w.data[w.chunk_start..w.chunk_end];
-        const probe = chunk[0..@min(chunk.len, 1 << 20)];
-        const lines = std.mem.count(u8, probe, "\n") + 1;
-        collect.rows.ensureTotalCapacity(w.parent_allocator, chunk.len / @max(1, probe.len / lines) * 9 / 8 + 64) catch {};
+        const first = chunk[0..@min(chunk.len, 1 << 20)];
+        const lines = std.mem.count(u8, first, "\n") + 1;
+        collect.rows.ensureTotalCapacity(w.parent_allocator, chunk.len / @max(1, first.len / lines) * 9 / 8 + 64) catch {};
     }
-
-    var splitter = simd.FieldSplitter.init(w.parent_allocator);
-    defer splitter.deinit();
-    // Scratch arena for the rare field containing an escaped "" quote pair
-    // (issue #89). Reset every row — `wa` is the whole-worker scratch buffer
-    // and deliberately not reset per row (no-per-row-alloc hot loop).
-    var unescape_arena = std.heap.ArenaAllocator.init(w.parent_allocator);
-    defer unescape_arena.deinit();
-    // Pages go back as the scan passes them, unless the full sort keeps
-    // rows by their record in the file (JoinCollect.lines): written rows,
-    // the top-K heap's copies and kept output values do not read it again.
-    var release = file_map.Releaser.init(if (w.sort_keys == null or w.top_cap != null or w.rest_midx != null) w.data else &.{}, w.chunk_start);
-    var pos = w.chunk_start;
-    while (pos < w.chunk_end) {
-        release.at(w.data.ptr + pos);
-        const nl = csv.findRecordEnd(w.data, pos, w.delimiter) orelse w.data.len;
-        var end = nl;
-        if (end > pos and w.data[end - 1] == '\r') end -= 1;
-        const line = w.data[pos..end];
-        pos = nl + 1;
-        // A blank line splits into one empty field: the row it is in a
-        // one-column file (csv.blankLineIsRow); otherwise skip it.
-        if (line.len == 0 and !csv.blankLineIsRow(w.base_w)) continue;
-        const rec = try splitter.split(line, w.delimiter);
-        _ = unescape_arena.reset(.retain_capacity);
-        simd.unescapeSplitFields(unescape_arena.allocator(), line, rec);
-        for (0..w.base_w) |ci| merged[ci] = if (ci < rec.len) rec[ci] else "";
-        ctx.base_line = line;
-        try expandAndEmit(merged, w.base_w, 0, &ctx);
-    }
-    // This loop reads past chunk_end to finish its last record.
-    w.stop = @min(pos, w.data.len);
+    ctx.collect = &collect;
+    w.stop = try probe.run(w.chunk_start, w.chunk_end, &ctx);
     if (w.top) |*t| {
         _ = t.sorted();
-    } else if (w.sort_keys) |keys| {
+    } else {
         w.rows = collect.rows;
         // Rows equal on every key keep file order in the chunk (seq).
-        JoinSortRow.sort(keys, w.rows.items);
+        JoinSortRow.sort(w.sort_keys.?, w.rows.items);
     }
-    try writer.finish();
-    try writer.flush();
 }
+
+/// Reads base rows and joins them, a few at a time: the first step's slots and
+/// then its rows are asked for ahead, as each is a wait for memory when the
+/// right table is large.
+const JoinProbe = struct {
+    w: *const JoinWorkerCtx,
+    splitter: simd.FieldSplitter,
+    unescape: std.heap.ArenaAllocator,
+    /// `batch` merged rows, one after the other.
+    merged: [][]const u8,
+
+    const batch = 32;
+
+    fn init(w: *const JoinWorkerCtx, a: Allocator) !JoinProbe {
+        const merged = try a.alloc([]const u8, batch * w.total_w);
+        @memset(merged, "");
+        return .{
+            .w = w,
+            .splitter = simd.FieldSplitter.init(w.parent_allocator),
+            .unescape = std.heap.ArenaAllocator.init(w.parent_allocator),
+            .merged = merged,
+        };
+    }
+
+    fn deinit(self: *JoinProbe) void {
+        self.splitter.deinit();
+        self.unescape.deinit();
+    }
+
+    /// Join the base records that start in [from, to). Returns where the last
+    /// of them ended, or `from`.
+    fn run(self: *JoinProbe, from: usize, to: usize, ctx: *JoinCtx) !usize {
+        const w = self.w;
+        const data = w.data;
+        const first = &w.right[0];
+        // Pages go back as the scan passes them, unless the full sort keeps
+        // rows by their record in the file (JoinCollect.lines): written rows,
+        // the top-K heap's copies and kept output values do not read it again.
+        var release = file_map.Releaser.init(if (w.sort_keys == null or w.top_cap != null or w.rest_midx != null) data else &.{}, from);
+        defer if (w.stream != null) file_map.releaseRange(data, from, @min(to, data.len));
+        var lines: [batch][]const u8 = undefined;
+        var hashes: [batch]u32 = undefined;
+        var pos = from;
+        while (pos < to) {
+            release.at(data.ptr + pos);
+            _ = self.unescape.reset(.retain_capacity);
+            var n: usize = 0;
+            while (n < batch and pos < to) {
+                const nl = csv.findRecordEnd(data, pos, w.delimiter) orelse data.len;
+                var end = nl;
+                if (end > pos and data[end - 1] == '\r') end -= 1;
+                const line = data[pos..end];
+                pos = nl + 1;
+                // A blank line splits into one empty field: the row it is in a
+                // one-column file (csv.blankLineIsRow); otherwise skip it.
+                if (line.len == 0 and !csv.blankLineIsRow(w.base_w)) continue;
+                const rec = try self.splitter.split(line, w.delimiter);
+                simd.unescapeSplitFields(self.unescape.allocator(), line, rec);
+                const merged = self.merged[n * w.total_w ..][0..w.base_w];
+                for (merged, 0..) |*v, ci| v.* = if (ci < rec.len) rec[ci] else "";
+                lines[n] = line;
+                hashes[n] = join_index.hashOf(merged[w.left_key_idxs[0]]);
+                first.prefetchSlot(hashes[n]);
+                n += 1;
+            }
+            for (hashes[0..n]) |h| first.prefetchRow(h);
+            for (hashes[0..n], lines[0..n], 0..) |h, line, i| {
+                ctx.base_line = line;
+                try expandMatches(self.merged[i * w.total_w ..][0..w.total_w], w.base_w, 0, h, ctx);
+            }
+        }
+        return @min(pos, data.len);
+    }
+};
 
 fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
@@ -2402,7 +2420,7 @@ fn dealiasText(aa: Allocator, text: []const u8, aliases: []const []const u8, dup
 /// aggregation logic — it only does row-by-row projection. Rather than
 /// reimplementing accumulation a third time inside the join path, materialize
 /// the joined+filtered rows (WHERE already applied) to a temp CSV with a flat
-/// (bare-name) schema via the existing executeJoin SELECT * path, dealias the
+/// (bare-name) schema of the columns the query names, dealias the
 /// query's qualified column references to match, and delegate to the
 /// existing, already-hardened executeScalarAgg/executeGroupBy machinery.
 fn executeJoinThenAggregate(
@@ -2484,7 +2502,19 @@ fn executeJoinThenAggregate(
         };
     }
 
-    // ── Stage 1: materialize the joined+filtered rows (SELECT *, no LIMIT) ──
+    // What stage 2 reads: a column is written if its name is anywhere in this.
+    var read_text = std.ArrayListUnmanaged(u8){};
+    for (new_columns) |c| try read_text.print(aa, "{s}\n", .{c});
+    for (new_group_by) |c| try read_text.print(aa, "{s}\n", .{c});
+    if (new_order_by) |ob| {
+        try read_text.print(aa, "{s}\n", .{ob.column});
+        for (ob.secondary) |k| try read_text.print(aa, "{s}\n", .{k.column});
+    }
+    // HAVING is parsed already: only a single comparison's column is at hand.
+    const read_all = if (new_having) |h| h != .comparison else false;
+    if (new_having) |h| if (h == .comparison) try read_text.print(aa, "{s}\n", .{h.comparison.column});
+
+    // ── Stage 1: materialize the joined+filtered rows (no LIMIT) ──
     const staged = try memfile.createMemoryBackedFileWithPath(aa, "joinagg");
     defer staged.cleanup(aa);
     // Kept open through stage 2, not just stage 1: on Linux, staged.path is
@@ -2507,7 +2537,7 @@ fn executeJoinThenAggregate(
         stage1_query.distinct = false;
         var stage1_opts = opts;
         stage1_opts.no_header = false;
-        try executeJoinImpl(allocator, stage1_query, tmp_file, stage1_opts, true);
+        try executeJoinImpl(allocator, stage1_query, tmp_file, stage1_opts, .{ .read = if (read_all or query.all_columns) null else read_text.items });
     }
 
     // ── Stage 2: run the (dealiased) aggregate/GROUP BY query against it ──
@@ -2534,35 +2564,44 @@ fn executeJoinThenAggregate(
     }
 }
 
-/// Execute an INNER JOIN between two or more CSV files using a pipelined hash-join.
+/// Execute a JOIN of two or more CSV files as a pipelined hash join.
 ///
-/// All right-side tables are loaded into hash maps upfront (they are typically small
-/// lookup tables).  The left (base) table is then streamed row-by-row using the
-/// zero-copy BulkCsvReader slices.  For each base row, expandAndEmit() recursively
-/// fills a single pre-allocated merged_row[] buffer through all join probes and
-/// writes matching rows directly to output.
-///
-/// No materialisation of the left or any intermediate result; no per-row allocations
-/// in the hot loop — only a pointer-copy into the stack-like merged_row[] buffer.
+/// The right-side tables are read into indexes upfront (JoinIndex), with the
+/// columns the query reads. The left (base) table is then streamed: for each
+/// base row, expandAndEmit() recursively fills a merged_row[] buffer through all
+/// join steps and writes matching rows directly to output.
 fn executeJoin(
     allocator: Allocator,
     query: parser.Query,
     output_file: std.fs.File,
     opts: options_mod.Options,
 ) !void {
-    return executeJoinImpl(allocator, query, output_file, opts, false);
+    return executeJoinImpl(allocator, query, output_file, opts, null);
 }
 
-/// `qualify_dup_headers`: in SELECT * output, name a column that exists in
-/// more than one joined table "alias.col" instead of the bare name. Used only
-/// by executeJoinThenAggregate's staging pass so GROUP BY d.dept can still
-/// pick one of two "dept" columns after the join is flattened.
+/// How executeJoinThenAggregate stages a join.
+const JoinStaging = struct {
+    /// The text of the expressions the next stage evaluates: only columns named
+    /// in it are written, or all for null.
+    read: ?[]const u8,
+
+    fn reads(self: JoinStaging, name: []const u8) bool {
+        const text = self.read orelse return true;
+        // A name written in quotes may differ from the header's text.
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return true;
+        return std.ascii.indexOfIgnoreCase(text, name) != null;
+    }
+};
+
+/// With `staging`, SELECT * output names a column that exists in more than one
+/// joined table "alias.col" instead of the bare name, so GROUP BY d.dept can
+/// still pick one of two "dept" columns after the join is flattened.
 fn executeJoinImpl(
     allocator: Allocator,
     query: parser.Query,
     output_file: std.fs.File,
     opts: options_mod.Options,
-    qualify_dup_headers: bool,
+    staging: ?JoinStaging,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -2594,8 +2633,8 @@ fn executeJoinImpl(
         }
     }
 
-    // ── Step 2: Load all right hash maps; pre-resolve join key indices ────────
-    // right_maps[ji] : right join col value → list of right rows (arena strings)
+    // ── Step 2: Read the right tables' headers; resolve the join keys ────────
+    // right_srcs[ji] : right table ji, mapped, for its index (Step 4)
     // left_key_idxs[ji]: index of the left join key in the accumulated schema at step ji
     // right_ws[ji]   : column count for right table ji
     //
@@ -2603,7 +2642,9 @@ fn executeJoinImpl(
     // Each entry records which contiguous slice of acc_hdrs belongs to that alias,
     // enabling precise alias.col → index lookups without first-hit collisions.
     const AliasRange = struct { name: []const u8, start: usize, width: usize };
-    var right_maps = try aa.alloc(std.StringHashMap(std.ArrayList([][]const u8)), joins.len);
+    const right_srcs = try aa.alloc(join_index.Source, joins.len);
+    @memset(right_srcs, .{ .data = &.{}, .start = 0, .delimiter = opts.delimiter, .key_col = 0, .kept = &.{} });
+    defer for (right_srcs) |src| if (src.data.len > 0) file_map.unmap(src.data);
     var left_key_idxs = try aa.alloc(usize, joins.len);
     var right_ws = try aa.alloc(usize, joins.len);
     const left_outer = try aa.alloc(bool, joins.len);
@@ -2636,17 +2677,22 @@ fn executeJoinImpl(
         }
         left_key_idxs[ji] = lmap.get(join.left_col) orelse return error.JoinColumnNotFound;
 
-        // Open right table, build hash map.
         const rf = try std.fs.cwd().openFile(join.right_file, .{});
         defer rf.close();
-        var rr = try bulk_csv.BulkCsvReader.init(allocator, rf);
-        defer rr.deinit();
-        rr.delimiter = opts.delimiter;
+        const right_size = (try rf.stat()).size;
+        if (right_size == 0) return error.EmptyFile;
+        const right_data = try file_map.map(rf, right_size);
+        right_srcs[ji].data = right_data;
 
-        const rh_raw = try rr.readRecord() orelse return error.EmptyFile;
-        defer rr.freeRecord(rh_raw);
+        const body = if (std.mem.startsWith(u8, right_data, csv.bom)) csv.bom.len else 0;
+        const hdr_end = csv.findRecordEnd(right_data, body, opts.delimiter) orelse right_data.len;
+        const hdr_line = std.mem.trimRight(u8, right_data[body..hdr_end], "\r");
+        var hdr_splitter = simd.FieldSplitter.init(aa);
+        const rh_raw = try hdr_splitter.split(hdr_line, opts.delimiter);
+        simd.unescapeSplitFields(aa, hdr_line, rh_raw);
+        // Headerless: the first record is data, not a header.
+        right_srcs[ji].start = if (opts.no_input_header) body else @min(hdr_end + 1, right_data.len);
         const rw = rh_raw.len;
-        rr.skip_blank = !csv.blankLineIsRow(rw);
         right_ws[ji] = rw;
         // Record alias range for this right table before extending acc_hdrs.
         alias_ranges[ji + 1] = .{ .name = join.right_alias, .start = acc_offset, .width = rw };
@@ -2669,39 +2715,11 @@ fn executeJoinImpl(
                 try right_col_map.put(qname, i);
             }
         }
-        const rjidx = right_col_map.get(join.right_col) orelse return error.JoinColumnNotFound;
-
-        var rmap = std.StringHashMap(std.ArrayList([][]const u8)).init(allocator);
-        // Headerless: row 0 (rh_raw) is data, not a header — add it to the map.
-        if (opts.no_input_header and rjidx < rh_raw.len) {
-            const key = try aa.dupe(u8, rh_raw[rjidx]);
-            const gop = try rmap.getOrPut(key);
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList([][]const u8){};
-            const rcopy = try aa.alloc([]const u8, rh_raw.len);
-            for (rh_raw, 0..) |f, fi| rcopy[fi] = try aa.dupe(u8, f);
-            try gop.value_ptr.append(allocator, rcopy);
-        }
-        while (try rr.readRecordSlices()) |rrow| {
-            if (rjidx >= rrow.len) continue;
-            const key = try aa.dupe(u8, rrow[rjidx]);
-            const gop = try rmap.getOrPut(key);
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList([][]const u8){};
-            const rcopy = try aa.alloc([]const u8, rrow.len);
-            for (rrow, 0..) |f, fi| rcopy[fi] = try aa.dupe(u8, f);
-            try gop.value_ptr.append(allocator, rcopy);
-        }
-        right_maps[ji] = rmap;
+        right_srcs[ji].key_col = right_col_map.get(join.right_col) orelse return error.JoinColumnNotFound;
 
         // Extend accumulated schema with this right table's headers.
         for (right_lh) |h| try acc_hdrs.append(aa, h);
     }
-
-    // Free ArrayList.items in right hash maps on exit (strings live in arena).
-    defer for (right_maps) |*rmap| {
-        var it = rmap.iterator();
-        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
-        rmap.deinit();
-    };
 
     const final_headers = acc_hdrs.items;
     const total_w = final_headers.len;
@@ -2734,9 +2752,10 @@ fn executeJoinImpl(
 
     if (query.all_columns) {
         for (0..total_w) |i| {
-            try output_indices.append(aa, i);
             const h = final_headers[i];
-            if (qualify_dup_headers and (bare_count.get(h) orelse 0) > 1) {
+            if (staging) |s| if (!s.reads(h)) continue;
+            try output_indices.append(aa, i);
+            if (staging != null and (bare_count.get(h) orelse 0) > 1) {
                 for (alias_ranges) |ar| {
                     if (ar.name.len > 0 and i >= ar.start and i < ar.start + ar.width) {
                         try output_header_names.append(aa, try std.fmt.allocPrint(aa, "{s}.{s}", .{ ar.name, h }));
@@ -2744,6 +2763,11 @@ fn executeJoinImpl(
                     }
                 } else try output_header_names.append(aa, h);
             } else try output_header_names.append(aa, h);
+        }
+        // COUNT(*) alone reads no column but needs the rows.
+        if (output_indices.items.len == 0) {
+            try output_indices.append(aa, left_key_idxs[0]);
+            try output_header_names.append(aa, final_headers[left_key_idxs[0]]);
         }
     } else {
         for (query.columns) |col_raw| {
@@ -2785,19 +2809,27 @@ fn executeJoinImpl(
         }
     }
 
-    // ── Step 4: Stream base rows → expand through hash maps → emit ───────────
+    // The columns a WHERE that is not one comparison names.
+    var where_cols = std.ArrayListUnmanaged(JoinWhereCol){};
+    if (query.where_expr) |expr| if (expr != .comparison) {
+        var names = std.StringArrayHashMapUnmanaged(void){};
+        try parser.whereExprColumns(aa, expr, col_map, &names);
+        for (names.keys()) |name| try where_cols.append(aa, .{ .name = name, .midx = col_map.get(name).? });
+    };
+
+    // ── Step 4: Stream base rows → expand through the indexes → emit ─────────
     // merged_row[] is allocated once and reused as a workspace for every base row.
-    // Slots [0..base_w] are filled from zero-copy BulkCsvReader slices (valid until
-    // the next readRecordSlices call).  Deeper slots are filled by expandAndEmit()
-    // from arena-duped right-table strings (valid for the whole query).
+    // Slots [0..base_w] are filled from zero-copy slices (valid for the row).
+    // Deeper slots are filled by expandAndEmit() with the right tables' values,
+    // which last as long as their indexes.
     var writer = csv.RecordWriter.init(output_file, opts);
     defer writer.deinit();
     try writer.writeHeader(output_header_names.items, opts.no_header);
 
     // ── Parallel probe ───────────────────────────────────────────────────────
     // For a large base table with no LIMIT, split it into line-aligned chunks and
-    // run expandAndEmit on worker threads, each writing rows to its own temp CSV,
-    // then concatenate. JOIN output order is undefined, so no ordering is needed.
+    // run expandAndEmit on worker threads, which write each chunk's rows in turn
+    // (JoinStream), in the base table's order.
     // Gated to CSV output (JSON/JSONL need a single wrapping writer) and to a real
     // header (headerless base row 0 is handled by the sequential path).
     // ORDER BY and DISTINCT need every row before the first is written.
@@ -2887,6 +2919,29 @@ fn executeJoinImpl(
     const window: usize = if (query.limit >= 0) @as(usize, @intCast(query.limit)) + @as(usize, @intCast(@max(query.offset, 0))) else std.math.maxInt(usize);
     const parallel_top = query.order_by != null and !query.distinct and window <= max_top;
     const parallel_sort = query.order_by != null and !query.distinct and !parallel_top;
+
+    // Read the right tables, keeping the columns that something above reads.
+    const read_cols = try aa.alloc(bool, total_w);
+    @memset(read_cols, false);
+    for (output_indices.items) |m| read_cols[m] = true;
+    for (left_key_idxs) |m| read_cols[m] = true;
+    for (key_midx.items) |m| read_cols[m] = true;
+    for (hidden.items) |m| read_cols[m] = true;
+    for (where_cols.items) |c| read_cols[c.midx] = true;
+    if (where_merged_idx) |m| read_cols[m] = true;
+    const right = try aa.alloc(JoinIndex, joins.len);
+    var right_built: usize = 0;
+    defer for (right[0..right_built]) |*r| r.deinit();
+    for (right_srcs, right, alias_ranges[1..]) |*src, *r, ar| {
+        var kept = std.ArrayListUnmanaged(usize){};
+        for (read_cols[ar.start..][0..ar.width], 0..) |read, ci| if (read and ci != src.key_col) try kept.append(aa, ci);
+        src.kept = kept.items;
+        r.* = try JoinIndex.init(allocator, src.*, scanWorkers(options_mod.effectiveThreadCount(opts), src.data.len));
+        right_built += 1;
+        file_map.unmap(src.data);
+        src.data = &.{};
+    }
+
     parallel: {
         if (buffered and !parallel_sort and !parallel_top) break :parallel;
         if (opts.format != .csv) break :parallel;
@@ -2900,8 +2955,13 @@ fn executeJoinImpl(
 
         const base_data = file_map.map(base_file, base_size) catch break :parallel;
         defer file_map.unmap(base_data);
-        const header_nl = std.mem.indexOfScalar(u8, base_data, '\n') orelse break :parallel;
-        var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, nthreads, opts.delimiter);
+        const header_nl = csv.findRecordEnd(base_data, 0, opts.delimiter) orelse break :parallel;
+        const n_chunks = if (buffered) nthreads else @max(nthreads, (base_data.len - header_nl) / JoinStream.chunk_bytes);
+        var plan = try csv.ChunkPlan.init(aa, base_data, header_nl + 1, n_chunks, opts.delimiter);
+        // The header, before the workers' rows. Under ORDER BY it waits: a sort
+        // may find a column to be text after all, and the query starts over.
+        if (!buffered) try writer.flush();
+        var stream = JoinStream{ .plan = &plan, .file = output_file, .start = plan.start(0) };
 
         // A full sort whose output values besides its keys are narrow keeps
         // them with each row (JoinCollect.rest_midx), not the row's record,
@@ -2927,7 +2987,6 @@ fn executeJoinImpl(
             late.reset();
             join_rows_produced.store(0, .monotonic);
             for (0..nthreads) |i| {
-                const wfile = try memfile.createMemoryBackedFile(aa, "join");
                 workers[i] = .{
                     .data = base_data,
                     .chunk_start = plan.start(i),
@@ -2935,17 +2994,16 @@ fn executeJoinImpl(
                     .delimiter = opts.delimiter,
                     .base_w = base_w,
                     .total_w = total_w,
-                    .right_maps = right_maps,
+                    .right = right,
                     .left_key_idxs = left_key_idxs,
                     .right_ws = right_ws,
                     .left_outer = left_outer,
                     .n_steps = joins.len,
-                    .final_headers = final_headers,
                     .output_indices = output_indices.items,
                     .where_merged_idx = where_merged_idx,
                     .where_expr = query.where_expr,
-                    .col_map = &col_map,
-                    .file = wfile,
+                    .where_cols = where_cols.items,
+                    .stream = if (buffered) null else &stream,
                     .opts = late.opts(opts, i),
                     .parent_allocator = allocator,
                     .produced = &join_rows_produced,
@@ -2957,31 +3015,30 @@ fn executeJoinImpl(
                     .rest_midx = if (keep_values) rest_midx.items else null,
                 };
             }
-            for (0..nthreads) |i| threads[i] = try std.Thread.spawn(.{}, joinWorker, .{&workers[i]});
-            for (threads) |t| t.join();
+            {
+                var spawned: usize = 0;
+                defer for (threads[0..spawned]) |t| t.join();
+                errdefer stream.turns.done(false); // the threads there are stop
+                for (threads, workers) |*t, *wk| {
+                    t.* = try std.Thread.spawn(.{}, joinWorker, .{wk});
+                    spawned += 1;
+                }
+            }
             for (workers) |wk| if (wk.err) |e| {
                 for (workers) |*x| x.freeRows();
                 return e;
             };
+            if (!buffered) return;
             if (!try plan.acceptWorkers(workers)) {
-                for (workers) |*wk| {
-                    wk.file.close();
-                    wk.freeRows();
-                }
+                for (workers) |*wk| wk.freeRows();
                 continue :retry;
             }
             late.finish(opts) catch |e| {
-                for (workers) |*wk| {
-                    wk.file.close();
-                    wk.freeRows();
-                }
+                for (workers) |*wk| wk.freeRows();
                 return e;
             };
             if (parallel_top) {
-                defer for (workers) |*wk| {
-                    wk.file.close();
-                    wk.freeRows();
-                };
+                defer for (workers) |*wk| wk.freeRows();
                 // Each worker's rows are sorted; on a tie the earlier chunk
                 // wins, so ties keep file order as the sequential heap does.
                 const n_out = output_indices.items.len;
@@ -3007,14 +3064,11 @@ fn executeJoinImpl(
                 return;
             }
             if (parallel_sort) {
-                defer for (workers) |*wk| {
-                    wk.file.close();
-                    wk.freeRows();
-                };
+                defer for (workers) |*wk| wk.freeRows();
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
-                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
+                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right = right, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
                 const kept_src = row_sort.KeptSource{ .slots = slots, .keys = join_keys.items, .delimiter = opts.delimiter };
                 const src = if (keep_values) kept_src.source() else line_src.source();
                 if (query.limit < 0 and query.offset <= 0) {
@@ -3053,44 +3107,31 @@ fn executeJoinImpl(
                 return;
             }
 
-            // Header is already buffered above; flush it, then append each worker's rows.
-            try writer.flush();
-            var copy_buf: [64 * 1024]u8 = undefined;
-            for (workers) |wk| {
-                const tf = wk.file;
-                defer tf.close();
-                try tf.seekTo(0);
-                while (true) {
-                    const n = try tf.read(&copy_buf);
-                    if (n == 0) break;
-                    try output_file.writeAll(copy_buf[0..n]);
-                }
-            }
-            return;
+            unreachable; // not buffered: written by the workers
         }
     }
 
     var merged_row = try aa.alloc([]const u8, total_w);
+    @memset(merged_row, "");
     const output_row = try aa.alloc([]const u8, output_indices.items.len);
 
     var ctx = JoinCtx{
-        .right_maps = right_maps,
+        .right = right,
         .left_key_idxs = left_key_idxs,
         .right_ws = right_ws,
         .left_outer = left_outer,
         .n_steps = joins.len,
-        .final_headers = final_headers,
         .output_indices = output_indices.items,
         .output_row = output_row,
         .where_merged_idx = where_merged_idx,
         .where_expr = query.where_expr,
-        .col_map = &col_map,
+        .where_cols = where_cols.items,
+        .where_map = std.StringHashMap([]const u8).init(aa),
         .writer = &writer,
         .rows_written = 0,
         .rows_skipped = 0,
         .limit = query.limit,
         .offset = query.offset,
-        .allocator = allocator,
         .max_rows = opts.max_join_rows,
         .produced = &join_rows_produced,
     };
@@ -13985,6 +14026,91 @@ test "NULLS FIRST survives the alias rewrite of a JOIN with GROUP BY" {
         const got = try runLargeQueryForTest(allocator, &tmp, sql, .{});
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "JOIN: an empty key is NULL and matches nothing, not even another" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "right.csv", .data = "k,w\na,10\n,20\n\"\",30\nb,40\na,60" });
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    const data = "id,k,v\n1,a,x\n2,,y\n3,b,z\n4,\"\",w\n5,c,q\n";
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        .{ .sql = "SELECT l.id, r.w FROM '{s}' l JOIN '{r}' r ON l.k = r.k", .want = "id,w\n1,10\n1,60\n3,40\n" },
+        .{ .sql = "SELECT l.id, r.k, r.w FROM '{s}' l LEFT JOIN '{r}' r ON l.k = r.k", .want = "id,k,w\n1,a,10\n1,a,60\n2,,\n3,b,40\n4,,\n5,,\n" },
+        .{ .sql = "SELECT COUNT(*) FROM '{s}' l JOIN '{r}' r ON l.k = r.k", .want = "COUNT(*)\n3\n" },
+        // Only the columns named are staged for the aggregate, by any of
+        // SELECT, WHERE, GROUP BY, HAVING and ORDER BY.
+        .{ .sql = "SELECT l.v, SUM(r.w) AS s FROM '{s}' l LEFT JOIN '{r}' r ON l.k = r.k WHERE l.id < 5 GROUP BY l.v ORDER BY s DESC, l.v", .want = "v,s\nx,70\nz,40\nw,\ny,\n" },
+        .{ .sql = "SELECT r.k FROM '{s}' l JOIN '{r}' r ON l.k = r.k GROUP BY r.k HAVING COUNT(*) > 1", .want = "r.k\na\n" },
+        .{ .sql = "SELECT l.id FROM '{s}' l JOIN '{r}' r ON l.k = r.k WHERE r.w > 10 AND (l.v = 'x' OR r.k = 'b')", .want = "id\n1\n3\n" },
+    };
+    for (cases) |c| {
+        const sql = try std.mem.replaceOwned(u8, allocator, c.sql, "{r}", rp);
+        defer allocator.free(sql);
+        const out = try runQueryForTest(allocator, &tmp, data, sql);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(c.want, out);
+    }
+}
+
+test "JOIN writes each chunk's rows once, in the base table's order" {
+    // Over 4 MB: more chunks than workers. Records of hundreds of KB hold
+    // quoted lines that read as records, so that chunks are first cut inside
+    // them; and one key joins enough rows that a chunk writes before it ends.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,k,note\n");
+        for (0..30_000) |i| {
+            if (i % 3000 == 1500) {
+                try w.print("{d},k1,\"", .{i});
+                for (0..20_000) |j| try w.print("{d},k2,not a row\n", .{j});
+                try w.writeAll("\"\n");
+            } else try w.print("{d},{s},some text to fill the row\n", .{ i, if (i >= 7000 and i < 7005) "many" else ([_][]const u8{ "k0", "k1", "k2", "none", "" })[i % 5] });
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 4 << 20);
+    {
+        const f = try tmp.dir.createFile("right.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("k,tag\nk0,x\nk1,y\nk2,z\nk1,yy\n");
+        for (0..3000) |i| try w.print("many,{d}{s}\n", .{ i, "-" ** 900 });
+        try w.flush();
+    }
+    var bp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bp = try tmp.dir.realpath("input.csv", &bp_buf);
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = try tmp.dir.realpath("right.csv", &rp_buf);
+    for ([_][]const u8{ "JOIN", "LEFT JOIN" }) |join| {
+        const sql = try std.fmt.allocPrint(allocator, "SELECT a.id, b.tag FROM '{s}' a {s} '{s}' b ON a.k = b.k", .{ bp, join, rp });
+        defer allocator.free(sql);
+        var hashes: [2]u64 = undefined;
+        for ([_]usize{ 1, 4 }, &hashes) |threads, *h| {
+            var query = try parser.parse(allocator, sql);
+            defer query.deinit();
+            const out_file = try tmp.dir.createFile("output.csv", .{ .read = true });
+            defer out_file.close();
+            try execute(allocator, query, out_file, .{ .threads = threads });
+            try out_file.seekTo(0);
+            const out = try out_file.readToEndAlloc(allocator, 1 << 30);
+            defer allocator.free(out);
+            try std.testing.expect(out.len > JoinPart.max_held * 3 / 2);
+            h.* = std.hash.Wyhash.hash(0, out);
+        }
+        try std.testing.expectEqual(hashes[0], hashes[1]);
     }
 }
 

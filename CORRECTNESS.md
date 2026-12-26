@@ -232,8 +232,8 @@ that column as text. On the 1 GB benchmark file this costs nothing measurable. `
 (per PR) compares 147 queries with DuckDB's `read_csv(..., sample_size=-1)` across every
 path.
 
-One case still differs: a value in a row that WHERE drops is never compared, so it
-doesn't change csvql's type for the column, while DuckDB's type covers every row.
+One case still differs: a value in a row that WHERE or a JOIN drops is never compared, so
+it doesn't change csvql's type for the column, while DuckDB's type covers every row.
 
 ## Subqueries
 
