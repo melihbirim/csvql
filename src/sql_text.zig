@@ -1,0 +1,155 @@
+//! sql_text.zig — reading quoted text out of a SQL expression.
+//!
+//! `'` opens and closes a literal, and `''` inside one stands for a single
+//! quote. Everything that looks for the end of a literal, a comma between
+//! arguments or a keyword between expressions goes through here, so that text
+//! inside quotes is never taken for SQL (#279).
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Index of the quote that closes a literal whose content starts at `from`.
+/// A doubled quote inside the literal is an escaped quote, not the end.
+pub fn closingQuote(s: []const u8, from: usize) ?usize {
+    var i = from;
+    while (i < s.len) : (i += 1) {
+        if (s[i] != '\'') continue;
+        if (i + 1 < s.len and s[i + 1] == '\'') {
+            i += 1;
+            continue;
+        }
+        return i;
+    }
+    return null;
+}
+
+/// True when `s` is exactly one quoted literal.
+pub fn isQuoted(s: []const u8) bool {
+    return s.len >= 2 and s[0] == '\'' and closingQuote(s, 1) == s.len - 1;
+}
+
+/// The text of a literal: no surrounding quotes, each doubled quote collapsed
+/// to one. Borrows the query text unless a pair had to be collapsed.
+pub const Literal = struct {
+    text: []const u8,
+    owned: bool = false,
+
+    /// Null when `s` is not exactly one quoted literal.
+    pub fn parse(allocator: Allocator, s: []const u8) Allocator.Error!?Literal {
+        if (!isQuoted(s)) return null;
+        const raw = s[1 .. s.len - 1];
+        if (std.mem.indexOf(u8, raw, "''") == null) return .{ .text = raw };
+        return .{ .text = try std.mem.replaceOwned(u8, allocator, raw, "''", "'"), .owned = true };
+    }
+
+    pub fn deinit(self: Literal, allocator: Allocator) void {
+        if (self.owned) allocator.free(self.text);
+    }
+};
+
+/// A call's arguments, trimmed, split at the commas outside quotes. A doubled
+/// quote closes and reopens its literal, which leaves the state right.
+pub const ArgIterator = struct {
+    rest: ?[]const u8,
+
+    pub fn init(args: []const u8) ArgIterator {
+        return .{ .rest = args };
+    }
+
+    pub fn next(self: *ArgIterator) ?[]const u8 {
+        const s = self.rest orelse return null;
+        var in_quote = false;
+        for (s, 0..) |c, i| {
+            if (c == '\'') {
+                in_quote = !in_quote;
+            } else if (c == ',' and !in_quote) {
+                self.rest = s[i + 1 ..];
+                return std.mem.trim(u8, s[0..i], &std.ascii.whitespace);
+            }
+        }
+        self.rest = null;
+        return std.mem.trim(u8, s, &std.ascii.whitespace);
+    }
+};
+
+/// Index of the first case-insensitive `needle` that starts outside quotes.
+pub fn indexOfOutsideQuotes(s: []const u8, needle: []const u8) ?usize {
+    var in_quote = false;
+    var i: usize = 0;
+    while (i + needle.len <= s.len) : (i += 1) {
+        if (s[i] == '\'') {
+            in_quote = !in_quote;
+        } else if (!in_quote and std.ascii.eqlIgnoreCase(s[i..][0..needle.len], needle)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// The three parts of `CASE WHEN <cond> THEN <a> ELSE <b> END`, trimmed.
+pub const CaseParts = struct {
+    cond: []const u8,
+    then: []const u8,
+    @"else": []const u8,
+
+    /// Null when `expr` does not have that shape. One WHEN, no nesting.
+    pub fn parse(expr: []const u8) ?CaseParts {
+        const ws = &std.ascii.whitespace;
+        const t = std.mem.trim(u8, expr, ws);
+        if (t.len < 4 or !std.ascii.eqlIgnoreCase(t[0..4], "CASE")) return null;
+        const after_case = std.mem.trim(u8, t[4..], ws);
+        if (after_case.len < 5 or !std.ascii.eqlIgnoreCase(after_case[0..5], "WHEN ")) return null;
+        const cond_and_rest = after_case[5..];
+        const then_at = indexOfOutsideQuotes(cond_and_rest, " THEN ") orelse return null;
+        const after_then = cond_and_rest[then_at + 6 ..];
+        const else_at = indexOfOutsideQuotes(after_then, " ELSE ") orelse return null;
+        const tail = after_then[else_at + 6 ..];
+        if (tail.len < 3 or !std.ascii.eqlIgnoreCase(tail[tail.len - 3 ..], "END")) return null;
+        return .{
+            .cond = std.mem.trim(u8, cond_and_rest[0..then_at], ws),
+            .then = std.mem.trim(u8, after_then[0..else_at], ws),
+            .@"else" = std.mem.trim(u8, tail[0 .. tail.len - 3], ws),
+        };
+    }
+};
+
+test "Literal: doubled quotes collapse, anything but one literal is null" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { sql: []const u8, want: ?[]const u8 }{
+        .{ .sql = "'abc'", .want = "abc" },
+        .{ .sql = "''", .want = "" },
+        .{ .sql = "''''", .want = "'" },
+        .{ .sql = "''''''", .want = "''" },
+        .{ .sql = "'it''s'", .want = "it's" },
+        .{ .sql = "'a''b,c'", .want = "a'b,c" },
+        .{ .sql = "'''", .want = null },
+        .{ .sql = "'a' 'b'", .want = null },
+        .{ .sql = "'a', 'b'", .want = null },
+        .{ .sql = "abc", .want = null },
+        .{ .sql = "'", .want = null },
+        .{ .sql = "", .want = null },
+    };
+    for (cases) |c| {
+        const got = try Literal.parse(a, c.sql);
+        defer if (got) |l| l.deinit(a);
+        if (c.want) |w| {
+            try std.testing.expectEqualStrings(w, got.?.text);
+        } else try std.testing.expect(got == null);
+    }
+}
+
+test "ArgIterator: commas inside quotes do not split" {
+    var it = ArgIterator.init("a, 'x,y' ,'''',''',''', 3");
+    for ([_][]const u8{ "a", "'x,y'", "''''", "''','''", "3" }) |want| {
+        try std.testing.expectEqualStrings(want, it.next().?);
+    }
+    try std.testing.expect(it.next() == null);
+}
+
+test "CaseParts: keywords inside quotes are text" {
+    const p = CaseParts.parse("case when s = 'x THEN y' then 'a ELSE b' else 'it''s ELSE' end").?;
+    try std.testing.expectEqualStrings("s = 'x THEN y'", p.cond);
+    try std.testing.expectEqualStrings("'a ELSE b'", p.then);
+    try std.testing.expectEqualStrings("'it''s ELSE'", p.@"else");
+    try std.testing.expect(CaseParts.parse("CASE WHEN a = 1 THEN 2 END") == null);
+    try std.testing.expect(CaseParts.parse("case_id") == null);
+}

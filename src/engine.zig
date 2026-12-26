@@ -10,6 +10,7 @@ const aggregation = @import("aggregation.zig");
 const simd = @import("simd.zig");
 const options_mod = @import("options.zig");
 const scalar = @import("scalar.zig");
+const sql_text = @import("sql_text.zig");
 const arith = @import("arith.zig");
 const datetime = @import("datetime.zig");
 const arena_buffer = @import("arena_buffer.zig");
@@ -360,8 +361,8 @@ fn hasScalarSelectFunctions(query: parser.Query) bool {
         // check these silently fell through to the size-routed mmap/parallel
         // paths on files > 5-10MB, which have no scalar-function support at
         // all, giving ColumnNotFound instead of the correct true/false value.
-        if (std.ascii.indexOfIgnoreCase(e, " is null") != null or
-            std.ascii.indexOfIgnoreCase(e, " is not null") != null) return true;
+        if (sql_text.indexOfOutsideQuotes(e, " is null") != null or
+            sql_text.indexOfOutsideQuotes(e, " is not null") != null) return true;
         // CURRENT_DATE and CURRENT_TIMESTAMP have no parens either, and the
         // size-routed paths cannot evaluate them (#202).
         if (datetime.matchClockKeyword(e)) |m| {
@@ -3563,14 +3564,14 @@ fn parseStrftimeRaw(allocator: Allocator, raw: []const u8, column_map: std.Strin
     if (raw.len < 11 or !std.ascii.startsWithIgnoreCase(raw, "STRFTIME(")) return null;
     const after = raw[9..]; // skip "STRFTIME("
     const close = std.mem.lastIndexOfScalar(u8, after, ')') orelse return error.InvalidQuery;
-    const args = try scalar.strftimeArgs(after[0..close]);
-    const fmt = args.fmt;
+    const args = try scalar.strftimeArgs(allocator, after[0..close]);
+    defer args.fmt.deinit(allocator);
     const col_raw = args.col;
     const col_lower = try allocator.alloc(u8, col_raw.len);
     defer allocator.free(col_lower);
     _ = std.ascii.lowerString(col_lower, col_raw);
     const col_idx = column_map.get(col_lower) orelse return error.ColumnNotFound;
-    const fmt_copy = try allocator.dupe(u8, fmt);
+    const fmt_copy = try allocator.dupe(u8, args.fmt.text);
     errdefer allocator.free(fmt_copy);
     return StrftimeSpec{
         .col_idx = col_idx,
@@ -4293,33 +4294,10 @@ fn parseCaseAggCall(
     const func_name = std.mem.trim(u8, t[0..open], &std.ascii.whitespace);
     const inner = std.mem.trim(u8, t[open + 1 .. t.len - 1], &std.ascii.whitespace);
 
-    // Inner must start with "CASE WHEN "
-    if (inner.len < 10) return null;
-    if (!std.ascii.eqlIgnoreCase(inner[0..4], "CASE")) return null;
-    const after_case = std.mem.trim(u8, inner[4..], &std.ascii.whitespace);
-    if (after_case.len < 5 or !std.ascii.eqlIgnoreCase(after_case[0..5], "WHEN ")) return null;
-    const cond_and_rest = after_case[5..];
-
-    // Find " THEN " (first occurrence — conditions are simple, no nesting)
-    const then_idx = std.ascii.indexOfIgnoreCase(cond_and_rest, " THEN ") orelse return null;
-    const cond_str = std.mem.trim(u8, cond_and_rest[0..then_idx], &std.ascii.whitespace);
-    const after_then = cond_and_rest[then_idx + 6 ..];
-
-    // Find " ELSE "
-    const else_idx = std.ascii.indexOfIgnoreCase(after_then, " ELSE ") orelse return null;
-    const then_str = std.mem.trim(u8, after_then[0..else_idx], &std.ascii.whitespace);
-    const after_else = after_then[else_idx + 6 ..];
-
-    // Strip trailing "END"
-    const else_str = blk: {
-        const trimmed_end = std.mem.trim(u8, after_else, &std.ascii.whitespace);
-        if (trimmed_end.len >= 3 and
-            std.ascii.eqlIgnoreCase(trimmed_end[trimmed_end.len - 3 ..], "END"))
-        {
-            break :blk std.mem.trim(u8, trimmed_end[0 .. trimmed_end.len - 3], &std.ascii.whitespace);
-        }
-        return null;
-    };
+    const parts = sql_text.CaseParts.parse(inner) orelse return null;
+    const cond_str = parts.cond;
+    const then_str = parts.then;
+    const else_str = parts.@"else";
 
     // THEN/ELSE: numeric constant or column reference.
     const then_val: CaseWhenValue = if (simd.parseFloatFast(then_str)) |v|
@@ -4425,27 +4403,10 @@ fn parseCaseWithAggCondition(
     column_map: std.StringHashMap(usize),
     now_ts: i64,
 ) !?struct { agg_func: aggregation.AggregateFunc, spec: scalar.ScalarSpec } {
-    const t = std.mem.trim(u8, expr, &std.ascii.whitespace);
-    if (t.len < 10 or !std.ascii.eqlIgnoreCase(t[0..4], "CASE")) return null;
-    const after_case = std.mem.trim(u8, t[4..], &std.ascii.whitespace);
-    if (after_case.len < 5 or !std.ascii.eqlIgnoreCase(after_case[0..5], "WHEN ")) return null;
-    const cond_and_rest = after_case[5..];
-
-    const then_idx = std.ascii.indexOfIgnoreCase(cond_and_rest, " THEN ") orelse return null;
-    const cond_str = std.mem.trim(u8, cond_and_rest[0..then_idx], &std.ascii.whitespace);
-    const after_then = cond_and_rest[then_idx + 6 ..];
-
-    const else_idx = std.ascii.indexOfIgnoreCase(after_then, " ELSE ") orelse return null;
-    const then_str = std.mem.trim(u8, after_then[0..else_idx], &std.ascii.whitespace);
-    const after_else = after_then[else_idx + 6 ..];
-
-    const else_str = blk: {
-        const trimmed_end = std.mem.trim(u8, after_else, &std.ascii.whitespace);
-        if (trimmed_end.len >= 3 and std.ascii.eqlIgnoreCase(trimmed_end[trimmed_end.len - 3 ..], "END")) {
-            break :blk std.mem.trim(u8, trimmed_end[0 .. trimmed_end.len - 3], &std.ascii.whitespace);
-        }
-        return null;
-    };
+    const parts = sql_text.CaseParts.parse(expr) orelse return null;
+    const cond_str = parts.cond;
+    const then_str = parts.then;
+    const else_str = parts.@"else";
 
     const split = splitCaseCondAtOp(cond_str) orelse return null;
     const agg_func = try aggregation.parseAggregateFunc(allocator, split.left) orelse return null;
@@ -4860,7 +4821,7 @@ fn isAggregateExpr(col: []const u8) bool {
 /// This only decides dispatch routing; parseCaseWithAggCondition does the
 /// real, precise parsing once routed to the right execution path.
 fn conditionHasAggregateCall(col: []const u8) bool {
-    const then_idx = std.ascii.indexOfIgnoreCase(col, " then ") orelse return false;
+    const then_idx = sql_text.indexOfOutsideQuotes(col, " then ") orelse return false;
     const cond = col[0..then_idx];
     const names = [_][]const u8{
         "count",  "sum",      "avg",      "min",      "max", "group_concat", "string_agg",
