@@ -546,10 +546,11 @@ pub fn executeParallelMapped(
         }
 
         if (by_rows) {
-            return executeMultiKeySort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, computed, output_header, opts, &writer, output_file) catch |err| {
+            executeMultiKeySort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, computed, output_header, opts, &writer) catch |err| {
                 if (err == error.ChunkRetry) continue :retry;
                 return err;
             };
+            break :retry;
         }
 
         if (query.order_by) |order_by| {
@@ -576,20 +577,20 @@ pub fn executeParallelMapped(
             // ORDER BY ... LIMIT K only ever needs K rows per worker.
             const topk_k = topRows(query, max_top_rows);
 
-            // A full sort into CSV first tries fixed-size entries (the one-key
+            // A full sort first tries fixed-size entries (the one-key
             // case of the multi-column sort: radix-sorted runs, merged straight
             // into the output). A value they cannot hold stops every worker, and
             // the scan runs again with SortLine entries below.
-            const merges = topk_k == null and opts.format == .csv and num_threads > 1 and num_threads <= 256; // the merge takes up to 256 runs
+            const merges = topk_k == null and num_threads > 1 and num_threads <= 256; // the merge takes up to 256 runs
             if (!order_text and merges) {
                 const cols = [_]usize{order_by_raw_idx};
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter, .of(query, lower_header));
                 const done = switch (payload_words) {
-                    inline 0, out_of_line_words, 2, 3, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, opts, &writer, output_file, &cols, &desc),
+                    inline 0, out_of_line_words, 2, 3, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, opts, &writer, &cols, &desc),
                     else => unreachable,
                 };
-                if (done) |_| return else |err| switch (err) {
+                if (done) |_| break :retry else |err| switch (err) {
                     error.MultiKeyFallback => {},
                     error.ChunkRetry => continue :retry,
                     else => return err,
@@ -602,7 +603,7 @@ pub fn executeParallelMapped(
             // fewer rows.
             if (merges) {
                 const rk = [_]RawKey{.{ .col = order_by_raw_idx, .order = order_by.order, .nulls_first = order_by.nulls_first, .text = order_text }};
-                if (rowSort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, &.{}, &rk, opts, &writer, output_file)) |_| return else |err| switch (err) {
+                if (rowSort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, &.{}, &rk, opts, &writer)) |_| break :retry else |err| switch (err) {
                     error.ChunkRetry => continue :retry,
                     else => return err,
                 }
@@ -719,13 +720,10 @@ pub fn executeParallelMapped(
             // thread was most of the run time on large files: the lines sit in
             // sort order, so each one is a random read into the file. Format
             // them on all workers instead and write the buffers in order. LIMIT
-            // and JSON keep the serial loop below.
-            if (query.limit < 0 and opts.format == .csv and
-                num_threads > 1 and sorted.len >= parallel_output_min_rows)
-            {
-                try writer.flush(); // the header goes out before any row
-                try writeSortedParallel(allocator, .{ .keys = sorted }, output_indices, num_threads, opts.delimiter, output_file);
-                return;
+            // keeps the serial loop below.
+            if (query.limit < 0 and num_threads > 1 and sorted.len >= parallel_output_min_rows) {
+                try writeSortedParallel(allocator, .{ .keys = sorted }, output_indices, num_threads, opts.delimiter, &writer);
+                break :retry;
             }
 
             const lines = try allocator.alloc([]const u8, sorted.len);
@@ -912,6 +910,7 @@ const OutputWorker = struct {
     rows: SortedRows,
     output_indices: []const usize,
     delimiter: u8,
+    writer: *const csv.RecordWriter,
     allocator: Allocator,
     buf: std.ArrayList(u8) = .{},
     err: ?anyerror = null,
@@ -935,12 +934,13 @@ const OutputWorker = struct {
         // the row is never read.
         var need: usize = 0;
         for (self.output_indices) |idx| need = @max(need, idx + 1);
-        const field_buf = try self.allocator.alloc([]const u8, need);
+        const field_buf = try self.allocator.alloc([]const u8, @max(need, output_row.len));
         defer self.allocator.free(field_buf);
 
         // Every column in file order: a row that formatting would leave as
         // it is goes out as its own bytes (see copiesVerbatim).
-        var all_columns = true;
+        const json = self.writer.json != null;
+        var all_columns = !json;
         for (self.output_indices, 0..) |idx, j| {
             if (idx != j) all_columns = false;
         }
@@ -948,6 +948,13 @@ const OutputWorker = struct {
         const n = self.rows.len();
         for (0..n) |r| {
             if (self.rows.inlineRecord(r)) |rec| {
+                if (json) {
+                    const got = simd.parseCSVFieldsPrefix(rec, field_buf[0..output_row.len], self.delimiter);
+                    _ = unescape_arena.reset(.retain_capacity);
+                    simd.unescapeSplitFields(unescape_arena.allocator(), rec, field_buf[0..got]);
+                    try self.writer.appendRecord(&self.buf, self.allocator, field_buf[0..got]);
+                    continue;
+                }
                 try self.buf.ensureUnusedCapacity(self.allocator, rec.len + 1);
                 self.buf.appendSliceAssumeCapacity(rec);
                 self.buf.appendAssumeCapacity('\n');
@@ -972,13 +979,13 @@ const OutputWorker = struct {
                     continue;
                 }
             }
-            const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf, self.delimiter);
+            const field_count = simd.parseCSVFieldsPrefix(self.rows.line(r), field_buf[0..need], self.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             simd.unescapeSplitFields(unescape_arena.allocator(), self.rows.line(r), field_buf[0..field_count]);
             for (self.output_indices, 0..) |idx, j| {
                 output_row[j] = if (idx < field_count) field_buf[idx] else "";
             }
-            try csv.appendCsvRecord(&self.buf, self.allocator, output_row, self.delimiter);
+            try self.writer.appendRecord(&self.buf, self.allocator, output_row);
         }
     }
 };
@@ -1029,7 +1036,7 @@ fn writeMergedParallel(
     output_indices: []const usize,
     num_threads: usize,
     delimiter: u8,
-    output_file: std.fs.File,
+    writer: *csv.RecordWriter,
 ) !void {
     const parts = @max(num_threads, total / merge_part_rows);
     const plan = try fast_sort.planMergeMulti(E, allocator, runs, parts);
@@ -1073,7 +1080,7 @@ fn writeMergedParallel(
     const workers = try allocator.alloc(Worker, num_threads);
     defer allocator.free(workers);
     for (workers) |*w| w.* = .{
-        .out = .{ .rows = .{ .keys = &.{} }, .output_indices = output_indices, .delimiter = delimiter, .allocator = allocator },
+        .out = .{ .rows = .{ .keys = &.{} }, .output_indices = output_indices, .delimiter = delimiter, .writer = writer, .allocator = allocator },
         .runs = runs,
         .plan = plan,
         .data = data,
@@ -1104,12 +1111,12 @@ fn writeMergedParallel(
         spawned = 0;
         for (workers[0..done]) |*w| {
             if (w.out.err) |e| return e;
-            try output_file.writeAll(w.out.buf.items);
+            try writer.writeChunk(w.out.buf.items);
         }
     }
 }
 
-/// Writes sorted rows as CSV, formatting each batch on `num_threads` threads
+/// Writes sorted rows, formatting each batch on `num_threads` threads
 /// and writing the per-thread buffers in order, so the output is the same
 /// bytes the serial loop writes.
 fn writeSortedParallel(
@@ -1118,11 +1125,11 @@ fn writeSortedParallel(
     output_indices: []const usize,
     num_threads: usize,
     delimiter: u8,
-    output_file: std.fs.File,
+    writer: *csv.RecordWriter,
 ) !void {
     const workers = try allocator.alloc(OutputWorker, num_threads);
     defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .rows = sorted.slice(0, 0), .output_indices = output_indices, .delimiter = delimiter, .allocator = allocator };
+    for (workers) |*w| w.* = .{ .rows = sorted.slice(0, 0), .output_indices = output_indices, .delimiter = delimiter, .writer = writer, .allocator = allocator };
     defer for (workers) |*w| w.buf.deinit(allocator);
     const threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
@@ -1146,7 +1153,7 @@ fn writeSortedParallel(
         spawned = 0;
         for (workers) |*w| {
             if (w.err) |e| return e;
-            try output_file.writeAll(w.buf.items);
+            try writer.writeChunk(w.buf.items);
         }
     }
 }
@@ -1195,12 +1202,10 @@ fn executeMultiKeySort(
     output_header: []const []const u8,
     opts: options_mod.Options,
     writer: *csv.RecordWriter,
-    output_file: std.fs.File,
 ) !void {
     const ob = query.order_by.?;
     const num_keys = 1 + ob.secondary.len;
-    if (opts.format != .csv or
-        chunks.len < 2 or chunks.len > 256) // the merges take up to 256 runs
+    if (chunks.len < 2 or chunks.len > 256) // the merges take up to 256 runs
         return error.MultiKeyFallback;
 
     const raw_keys = try allocator.alloc(RawKey, num_keys);
@@ -1234,9 +1239,9 @@ fn executeMultiKeySort(
     // value that is not a plain number go to rowSort.
     var cols: [max_multi_keys]usize = undefined;
     var desc: [max_multi_keys]bool = undefined;
-    if (computed.len > 0 or num_keys > max_multi_keys) return rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, computed, raw_keys, opts, writer, output_file);
+    if (computed.len > 0 or num_keys > max_multi_keys) return rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, computed, raw_keys, opts, writer);
     for (raw_keys, 0..) |rk, i| {
-        if (rk.text) return rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, &.{}, raw_keys, opts, writer, output_file);
+        if (rk.text) return rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, &.{}, raw_keys, opts, writer);
         cols[i] = rk.col;
         desc[i] = rk.order == .desc;
     }
@@ -1248,8 +1253,8 @@ fn executeMultiKeySort(
         0;
     switch (num_keys) {
         inline 2...max_multi_keys => |K| switch (payload_words) {
-            inline 0, out_of_line_words, 2, 3, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, opts, writer, output_file, cols[0..K], desc[0..K]) catch |err| switch (err) {
-                error.MultiKeyFallback => rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, &.{}, raw_keys, opts, writer, output_file),
+            inline 0, out_of_line_words, 2, 3, 4 => |W| return multiKeySortK(K, W, allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, opts, writer, cols[0..K], desc[0..K]) catch |err| switch (err) {
+                error.MultiKeyFallback => rowSort(allocator, query, data, chunks, plan, lower_header, where_column_idx, output_indices, &.{}, raw_keys, opts, writer),
                 else => err,
             },
             else => unreachable,
@@ -1276,7 +1281,6 @@ fn rowSort(
     raw_keys: []const RawKey,
     opts: options_mod.Options,
     writer: *csv.RecordWriter,
-    output_file: std.fs.File,
 ) !void {
     const keys = try allocator.alloc(row_sort.Key, raw_keys.len);
     defer allocator.free(keys);
@@ -1358,12 +1362,11 @@ fn rowSort(
     defer allocator.free(lists);
     for (runs, lists) |r, *l| l.* = r.rows.items;
 
-    const line_src = row_sort.LineSource{ .data = data, .output_indices = output_indices, .delimiter = opts.delimiter };
-    const values_src = row_sort.ValuesSource{ .n = output_indices.len, .delimiter = opts.delimiter };
-    const kept_src = row_sort.KeptSource{ .slots = slots, .keys = keys, .delimiter = opts.delimiter };
+    const line_src = row_sort.LineSource{ .data = data, .output_indices = output_indices, .delimiter = opts.delimiter, .writer = writer };
+    const values_src = row_sort.ValuesSource{ .n = output_indices.len, .writer = writer };
+    const kept_src = row_sort.KeptSource{ .slots = slots, .keys = keys, .writer = writer };
     const src = if (copy_out) kept_src.source() else if (cap == null) line_src.source() else values_src.source();
-    try writer.flush(); // the header goes out before any row
-    return row_sort.writeMergedRuns(allocator, lists, keys, src, .init(query.offset, query.limit), num_threads, output_file);
+    return row_sort.writeMergedRuns(allocator, lists, keys, src, .init(query.offset, query.limit), num_threads, writer);
 }
 
 fn multiKeySortK(
@@ -1379,7 +1382,6 @@ fn multiKeySortK(
     output_indices: []const usize,
     opts: options_mod.Options,
     writer: *csv.RecordWriter,
-    output_file: std.fs.File,
     cols: []const usize,
     desc: []const bool,
 ) !void {
@@ -1456,8 +1458,7 @@ fn multiKeySortK(
     if (top == null) {
         // Full sort: merge part by part straight into the output, so the
         // whole merged copy of the entries is never built.
-        try writer.flush(); // the header goes out before any row
-        return writeMergedParallel(Entry, allocator, runs, total, window, data, output_indices, num_threads, opts.delimiter, output_file);
+        return writeMergedParallel(Entry, allocator, runs, total, window, data, output_indices, num_threads, opts.delimiter, writer);
     }
 
     const merged = try allocator.alloc(Entry, total);
@@ -1476,7 +1477,6 @@ fn multiKeySortK(
         line.* = data[loc >> 24 ..][0 .. loc & 0xFFFFFF];
     }
     try writeLines(allocator, data, lines, output_indices, opts.delimiter, writer);
-    try writer.flush();
 }
 
 fn sortWorkerThread(ctx: *SortWorkerContext) void {

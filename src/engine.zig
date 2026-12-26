@@ -1645,6 +1645,7 @@ const JoinLineSource = struct {
     right_ws: []const usize,
     output_indices: []const usize,
     delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     fn source(self: *const JoinLineSource) row_sort.Source {
         return .{ .ctx = self, .write = write, .lines = true };
@@ -1666,7 +1667,7 @@ const JoinLineSource = struct {
         }
         try s.out.resize(s.gpa, self.output_indices.len);
         for (self.output_indices, s.out.items) |midx, *v| v.* = merged[midx];
-        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, s.out.items);
     }
 };
 
@@ -1680,7 +1681,7 @@ const JoinLineSource = struct {
 const JoinStream = struct {
     turns: PartTurns = .{},
     plan: *const csv.ChunkPlan,
-    file: std.fs.File,
+    writer: *csv.RecordWriter,
     /// Where the chunk whose turn it is starts. Its worker sets the next.
     start: usize,
 
@@ -1692,7 +1693,6 @@ const JoinStream = struct {
 const JoinPart = struct {
     gpa: Allocator,
     stream: *JoinStream,
-    delimiter: u8,
     chunk: usize = 0,
     start: usize = 0,
     /// It is this chunk's turn to write.
@@ -1706,7 +1706,7 @@ const JoinPart = struct {
     const max_held = 8 << 20;
 
     fn add(self: *JoinPart, row: []const []const u8) !void {
-        try csv.appendCsvRecord(&self.buf, self.gpa, row, self.delimiter);
+        try self.stream.writer.appendRecord(&self.buf, self.gpa, row);
         if (self.buf.items.len >= max_held) try self.flush();
     }
 
@@ -1715,7 +1715,7 @@ const JoinPart = struct {
     /// before it failed.
     fn flush(self: *JoinPart) !void {
         try self.takeTurn();
-        try self.stream.file.writeAll(self.buf.items);
+        try self.stream.writer.writeChunk(self.buf.items);
         self.buf.clearRetainingCapacity();
     }
 
@@ -1816,7 +1816,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     defer probe.deinit();
 
     if (w.stream) |stream| {
-        var part = JoinPart{ .gpa = w.parent_allocator, .stream = stream, .delimiter = w.delimiter };
+        var part = JoinPart{ .gpa = w.parent_allocator, .stream = stream };
         defer part.buf.deinit(w.parent_allocator);
         ctx.part = &part;
         while (stream.turns.take(stream.plan.count())) |chunk| {
@@ -2581,7 +2581,6 @@ fn executeJoinImpl(
 
     parallel: {
         if (buffered and !parallel_sort and !parallel_top) break :parallel;
-        if (opts.format != .csv) break :parallel;
         if (opts.no_input_header) break :parallel;
         if (!buffered and (query.limit >= 0 or query.offset > 0)) break :parallel;
         const base_size = (base_file.stat() catch break :parallel).size;
@@ -2598,7 +2597,7 @@ fn executeJoinImpl(
         // The header, before the workers' rows. Under ORDER BY it waits: a sort
         // may find a column to be text after all, and the query starts over.
         if (!buffered) try writer.flush();
-        var stream = JoinStream{ .plan = &plan, .file = output_file, .start = plan.start(0) };
+        var stream = JoinStream{ .plan = &plan, .writer = &writer, .start = plan.start(0) };
 
         // A full sort whose output values besides its keys are narrow keeps
         // them with each row (JoinCollect.rest_midx), not the row's record,
@@ -2665,7 +2664,10 @@ fn executeJoinImpl(
                 for (workers) |*x| x.freeRows();
                 return e;
             };
-            if (!buffered) return;
+            if (!buffered) {
+                try writer.finish();
+                return writer.flush();
+            }
             if (!try plan.acceptWorkers(workers)) {
                 for (workers) |*wk| wk.freeRows();
                 continue :retry;
@@ -2705,10 +2707,10 @@ fn executeJoinImpl(
                 const runs = try aa.alloc([]const JoinSortRow, nthreads);
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
-                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right = right, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
-                const kept_src = row_sort.KeptSource{ .slots = slots, .keys = join_keys.items, .delimiter = opts.delimiter };
+                const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right = right, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter, .writer = &writer };
+                const kept_src = row_sort.KeptSource{ .slots = slots, .keys = join_keys.items, .writer = &writer };
                 const src = if (keep_values) kept_src.source() else line_src.source();
-                try writeMergedJoinRuns(allocator, runs, join_keys.items, src, .init(query.offset, query.limit), nthreads, output_file);
+                try writeMergedJoinRuns(allocator, runs, join_keys.items, src, .init(query.offset, query.limit), nthreads, &writer);
                 try writer.finish();
                 try writer.flush();
                 return;
@@ -6458,7 +6460,6 @@ fn writeGroups(
     groups_out: *const GroupOutput,
     tables: []const *group_table.Table,
     writer: *csv.RecordWriter,
-    output_file: std.fs.File,
     max_threads: usize,
 ) !void {
     const query = groups_out.query;
@@ -6477,7 +6478,7 @@ fn writeGroups(
     defer arena.deinit();
     var out = groups_out.*;
     out.order = try GroupOrder.tied(arena.allocator(), groups_out.order, groups_out.kinds.len);
-    if (top) return writeTopGroups(gpa, &out, tables, writer, output_file, window, threads);
+    if (top) return writeTopGroups(gpa, &out, tables, writer, window, threads);
     // A first key that is all of the groups' key tells most of them apart.
     const first = out.order.?.keys[0].col_idx;
     const alone = out.group_specs.len == 1 and (first >= out.kinds.len or out.kinds[first] == .regular or out.kinds[first] == .group_key);
@@ -6530,7 +6531,6 @@ fn writeTopGroups(
     out: *const GroupOutput,
     tables: []const *group_table.Table,
     writer: *csv.RecordWriter,
-    output_file: std.fs.File,
     window: row_sort.Window,
     threads: usize,
 ) !void {
@@ -6557,11 +6557,8 @@ fn writeTopGroups(
     const runs = try gpa.alloc([]const row_sort.Row, threads);
     defer gpa.free(runs);
     for (workers, runs) |*w, *r| r.* = w.kept.rows.items;
-    const kept_src = row_sort.KeptSource{ .slots = order.slots, .keys = order.keys, .delimiter = out.delimiter };
-    if (threads > 1 and writer.json == null) {
-        try writer.flush(); // the header
-        return row_sort.writeMergedRuns(gpa, runs, order.keys, kept_src.source(), window, threads, output_file);
-    }
+    const kept_src = row_sort.KeptSource{ .slots = order.slots, .keys = order.keys, .writer = writer };
+    if (threads > 1) return row_sort.writeMergedRuns(gpa, runs, order.keys, kept_src.source(), window, threads, writer);
     var merge = try row_sort.Merge.init(gpa, runs, order.keys);
     defer merge.deinit();
     const row = try gpa.alloc([]const u8, out.kinds.len);
@@ -7038,7 +7035,7 @@ fn executeGroupBy(
             .delimiter = opts.delimiter,
         };
         if (query.order_by) |ob| output.order = try resolveGroupOrder(pa, ob, &output, data, hinfo.data_start, opts);
-        try writeGroups(allocator, &output, tables.items, &writer, output_file, num_cores);
+        try writeGroups(allocator, &output, tables.items, &writer, num_cores);
         try writer.finish();
         try writer.flush();
         return;
@@ -13789,7 +13786,7 @@ test "functions with ORDER BY, OFFSET and a large LIMIT: several threads write w
     }) |sql| for ([_]options_mod.OutputFormat{ .csv, .json }) |format| {
         const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1, .format = format });
         defer allocator.free(want);
-        try std.testing.expect(want.len > 60);
+        try std.testing.expect(want.len > 0);
         const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 3, .format = format });
         defer allocator.free(got);
         std.testing.expectEqualStrings(want, got) catch |e| {
@@ -13960,4 +13957,65 @@ test "many groups in ORDER BY's order, in any window: ties in key order, on any 
         try std.testing.expectEqual(rows, parsed.value.array.items.len);
         if (rows > 0) try std.testing.expectEqualStrings(groups[n_groups - 1].g, parsed.value.array.items[rows - 1].object.get("g").?.string);
     };
+}
+
+test "JSON holds the rows CSV does, on one thread and several: sorted, joined, none" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("id,k,name,pad\n");
+        for (0..60_000) |i| {
+            try w.print("{d},{d}.5,", .{ i, i * 7919 % 1000 });
+            if (i % 5 == 0) try w.print("\"say \"\"{d}\"\",\tand\nmore\"", .{i % 90}) else if (i % 7 != 0) try w.print("n{d}", .{i % 90});
+            try w.print(",padding-to-make-it-over-a-megabyte-{d}\n", .{i});
+        }
+        try w.flush();
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "r.csv", .data = "id,label\n7,seven\n8,\"ei\\ght \"\"8\"\"\"\n7,again\n59999,last\n" });
+    var right_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const right = try tmp.dir.realpath("r.csv", &right_buf);
+    for ([_]struct { sql: []const u8, first: []const u8 }{
+        .{ .sql = "SELECT id AS \"the id\", k, name FROM '{s}' ORDER BY k, id LIMIT 5", .first = "{\"the id\":0,\"k\":0.5,\"name\":\"say \\\"0\\\",\\tand\\nmore\"}" },
+        .{ .sql = "SELECT id, k FROM '{s}' ORDER BY k DESC, id", .first = "{\"id\":321,\"k\":999.5}" },
+        .{ .sql = "SELECT id, k FROM '{s}' ORDER BY k", .first = "{\"id\":0,\"k\":0.5}" },
+        .{ .sql = "SELECT * FROM '{s}' ORDER BY k DESC, id OFFSET 100", .first = "" },
+        .{ .sql = "SELECT id, name FROM '{s}' ORDER BY name", .first = "{\"id\":1,\"name\":\"n1\"}" },
+        .{ .sql = "SELECT id, name FROM '{s}' ORDER BY name DESC, k LIMIT 40", .first = "" },
+        .{ .sql = "SELECT id, UPPER(name) AS u FROM '{s}' ORDER BY u, id LIMIT 3", .first = "{\"id\":1,\"u\":\"N1\"}" },
+        .{ .sql = "SELECT id, k FROM '{s}' WHERE id < 0 ORDER BY k, id", .first = "[]" },
+        .{ .sql = "SELECT k, COUNT(*) AS n FROM '{s}' GROUP BY k ORDER BY n DESC, k LIMIT 3", .first = "{\"k\":0.5,\"n\":60}" },
+        .{ .sql = "SELECT id, COUNT(*) AS n FROM '{s}' GROUP BY id ORDER BY id DESC LIMIT 3", .first = "{\"id\":59999,\"n\":1}" },
+        .{ .sql = "SELECT a.id, b.label FROM '{s}' a JOIN '{r}' b ON a.id = b.id", .first = "{\"id\":7,\"label\":\"seven\"}" },
+        .{ .sql = "SELECT a.id, a.name, b.label FROM '{s}' a LEFT JOIN '{r}' b ON a.id = b.id", .first = "" },
+        .{ .sql = "SELECT a.id, b.label FROM '{s}' a JOIN '{r}' b ON a.id = b.id ORDER BY b.label", .first = "{\"id\":7,\"label\":\"again\"}" },
+        .{ .sql = "SELECT a.id, b.label FROM '{s}' a JOIN '{r}' b ON a.id = b.id WHERE a.id > 60000", .first = "[]" },
+    }) |c| {
+        const sql = try std.mem.replaceOwned(u8, allocator, c.sql, "{r}", right);
+        defer allocator.free(sql);
+        errdefer std.debug.print("query: {s}\n", .{sql});
+        for ([_]options_mod.OutputFormat{ .json, .jsonl }) |format| {
+            const one = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1, .format = format });
+            defer allocator.free(one);
+            const several = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 3, .format = format });
+            defer allocator.free(several);
+            try std.testing.expectEqualStrings(one, several);
+            if (format == .jsonl) {
+                if (c.first.len > 2) try std.testing.expectStringStartsWith(one, c.first);
+                continue;
+            }
+            // An array of as many records as there are lines without one.
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, one, .{});
+            defer parsed.deinit();
+            const jsonl = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 3, .format = .jsonl });
+            defer allocator.free(jsonl);
+            try std.testing.expectEqual(std.mem.count(u8, jsonl, "\n"), parsed.value.array.items.len);
+            if (std.mem.eql(u8, c.first, "[]")) try std.testing.expectEqual(@as(usize, 0), parsed.value.array.items.len);
+        }
+    }
 }

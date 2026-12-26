@@ -522,7 +522,7 @@ pub const Scratch = struct {
 /// Rows whose word 0 points to their `n` output values.
 pub const ValuesSource = struct {
     n: usize,
-    delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     pub fn source(self: *const ValuesSource) Source {
         return .{ .ctx = self, .write = write };
@@ -530,7 +530,7 @@ pub const ValuesSource = struct {
 
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const ValuesSource = @ptrCast(@alignCast(ctx));
-        try csv.appendCsvRecord(buf, s.gpa, row.values(self.n), self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, row.values(self.n));
     }
 };
 
@@ -543,7 +543,7 @@ pub const Slot = union(enum) { key: usize, rest };
 pub const KeptSource = struct {
     slots: []const Slot,
     keys: []const Key,
-    delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     pub fn source(self: *const KeptSource) Source {
         return .{ .ctx = self, .write = write };
@@ -553,7 +553,7 @@ pub const KeptSource = struct {
         const self: *const KeptSource = @ptrCast(@alignCast(ctx));
         try s.out.resize(s.gpa, self.slots.len);
         self.values(row, s.out.items, &s.key_text);
-        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, s.out.items);
     }
 
     /// The row's output values, one per slot, some of them in `key_text`.
@@ -572,6 +572,7 @@ pub const LineSource = struct {
     data: []const u8,
     output_indices: []const usize,
     delimiter: u8,
+    writer: *const csv.RecordWriter,
 
     pub fn source(self: *const LineSource) Source {
         return .{ .ctx = self, .write = write, .lines = true };
@@ -582,7 +583,7 @@ pub const LineSource = struct {
         const rec = try s.split(row.record(self.data, self.delimiter), self.delimiter);
         try s.out.resize(s.gpa, self.output_indices.len);
         for (self.output_indices, s.out.items) |c, *v| v.* = if (c < rec.len) rec[c] else "";
-        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+        try self.writer.appendRecord(buf, s.gpa, s.out.items);
     }
 };
 
@@ -787,7 +788,7 @@ pub fn writeMergedRuns(
     src: Source,
     window: Window,
     threads: usize,
-    output_file: std.fs.File,
+    writer: *csv.RecordWriter,
 ) !void {
     var total: usize = 0;
     for (runs) |r| total += r.len;
@@ -860,7 +861,7 @@ pub fn writeMergedRuns(
 
         /// Merge the next part nobody has, write it when all before it are
         /// written, and again.
-        fn run(self: *@This(), turns: *PartTurns, parts_n: usize, file: std.fs.File) void {
+        fn run(self: *@This(), turns: *PartTurns, parts_n: usize, writer_: *csv.RecordWriter) void {
             while (turns.take(parts_n)) |p| {
                 self.p = p;
                 self.buf.clearRetainingCapacity();
@@ -868,7 +869,7 @@ pub fn writeMergedRuns(
                     self.err = e;
                 };
                 if (!turns.wait(p)) return;
-                if (self.err == null) file.writeAll(self.buf.items) catch |e| {
+                if (self.err == null) writer_.writeChunk(self.buf.items) catch |e| {
                     self.err = e;
                 };
                 turns.done(self.err == null);
@@ -935,7 +936,7 @@ pub fn writeMergedRuns(
         defer for (handles[0..spawned]) |t| t.join();
         errdefer turns.done(false); // the threads there are stop
         for (workers, handles) |*w, *h| {
-            h.* = try std.Thread.spawn(.{}, Part.run, .{ w, &turns, parts, output_file });
+            h.* = try std.Thread.spawn(.{}, Part.run, .{ w, &turns, parts, writer });
             spawned += 1;
         }
     }
