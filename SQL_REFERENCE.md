@@ -121,6 +121,7 @@ csvql "SELECT product, COUNT(*) AS total, SUM(CASE WHEN status = 'returned' THEN
 # DISTINCT
 csvql "SELECT DISTINCT city FROM 'data.csv' ORDER BY city"
 csvql "SELECT DISTINCT city, department FROM 'data.csv'"
+csvql "SELECT DISTINCT LOWER(city) FROM 'data.csv'"
 
 # Remove repeated rows from a file
 csvql "SELECT DISTINCT * FROM 'data.csv'" > unique.csv
@@ -253,7 +254,12 @@ Input dates can be ISO-8601 date (`YYYY-MM-DD`) or datetime (`YYYY-MM-DD HH:MM:S
 # Monthly revenue trend — GROUP BY the full STRFTIME expression
 csvql "SELECT STRFTIME('%Y-%m', order_date), COUNT(*), SUM(price) FROM 'orders.csv' GROUP BY STRFTIME('%Y-%m', order_date)"
 
-# Same query using AS alias — GROUP BY the alias name
+# The key can be any function or arithmetic of the row
+csvql "SELECT UPPER(city), COUNT(*) FROM 'orders.csv' GROUP BY UPPER(city)"
+csvql "SELECT ROUND(price) AS euros, COUNT(*) FROM 'orders.csv' GROUP BY euros ORDER BY euros"
+csvql "SELECT CASE WHEN price > 100 THEN 'high' ELSE 'low' END AS band, SUM(price) FROM 'orders.csv' GROUP BY band"
+
+# Monthly revenue again, using an AS alias — GROUP BY the alias name
 csvql "SELECT STRFTIME('%Y-%m', order_date) AS month, COUNT(*) AS orders, SUM(price) AS revenue FROM 'orders.csv' GROUP BY month ORDER BY month"
 
 # Year-over-year breakdown by category

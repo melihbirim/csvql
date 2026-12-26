@@ -979,20 +979,20 @@ pub fn appendJsonEscapedToList(out: *std.ArrayList(u8), allocator: Allocator, s:
     if (segment_start < s.len) try out.appendSlice(allocator, s[segment_start..]);
 }
 
+/// Append `v` as a JSON value: a number as it is, anything else a string.
+pub fn appendJsonValue(out: *std.ArrayList(u8), allocator: Allocator, v: []const u8) !void {
+    if (isJsonNumber(v)) return out.appendSlice(allocator, v);
+    try out.append(allocator, '"');
+    try appendJsonEscapedToList(out, allocator, v);
+    try out.append(allocator, '"');
+}
+
 /// Allocate a JSON key fragment like `"colname":` (caller must free with `allocator`).
 pub fn allocJsonKeyFragment(allocator: Allocator, key: []const u8) ![]const u8 {
     var out = std.ArrayList(u8){};
     defer out.deinit(allocator);
     try out.append(allocator, '"');
-    const start = out.items.len;
     try appendJsonEscapedToList(&out, allocator, key);
-    // A quoted identifier's spaces travel as 0x1F, escaped as \u001f; show spaces.
-    if (std.mem.indexOfScalar(u8, key, 0x1F) != null) {
-        const esc = try std.mem.replaceOwned(u8, allocator, out.items[start..], "\\u001f", " ");
-        defer allocator.free(esc);
-        out.shrinkRetainingCapacity(start);
-        try out.appendSlice(allocator, esc);
-    }
     try out.appendSlice(allocator, "\":");
     return try out.toOwnedSlice(allocator);
 }
@@ -1213,6 +1213,11 @@ pub const RecordWriter = struct {
         if (!no_header) try self.csv.writeRecord(shown);
     }
 
+    /// The columns' `"name":` for a JSON format, once writeHeader has them.
+    pub fn jsonKeys(self: *const RecordWriter) []const []const u8 {
+        return if (self.json) |*j| j.header_key_fragments else &.{};
+    }
+
     /// Write a data row.
     pub fn writeRecord(self: *RecordWriter, fields: []const []const u8) !void {
         if (self.json) |*j| return j.writeRecord(&self.csv, fields);
@@ -1227,13 +1232,7 @@ pub const RecordWriter = struct {
         for (j.header_key_fragments, fields, 0..) |key, v, i| {
             if (i > 0) try out.append(allocator, ',');
             try out.appendSlice(allocator, key);
-            if (isJsonNumber(v)) {
-                try out.appendSlice(allocator, v);
-            } else {
-                try out.append(allocator, '"');
-                try appendJsonEscapedToList(out, allocator, v);
-                try out.append(allocator, '"');
-            }
+            try appendJsonValue(out, allocator, v);
         }
         try out.appendSlice(allocator, if (j.mode == .json) "}" else "}\n");
     }

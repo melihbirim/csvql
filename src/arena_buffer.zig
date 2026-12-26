@@ -1,5 +1,6 @@
 /// arena_buffer.zig — shared growable byte buffer used by engine.zig and mmap_engine.zig.
 const std = @import("std");
+const csv = @import("csv.zig");
 const Allocator = std.mem.Allocator;
 
 /// Growable byte buffer for accumulating output lines.
@@ -70,6 +71,12 @@ pub fn appendJsonStringToArena(arena: *ArenaBuffer, s: []const u8) !void {
         }
     }
     _ = try arena.append("\"");
+}
+
+/// Append a value to a JSON record: a number as it is, anything else a string.
+pub fn appendJsonValueToArena(arena: *ArenaBuffer, v: []const u8) !void {
+    if (!csv.isJsonNumber(v)) return appendJsonStringToArena(arena, v);
+    _ = try arena.append(v);
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────

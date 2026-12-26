@@ -46,7 +46,7 @@ extern fn sysctlbyname(
 extern fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) c_int;
 
 const ArenaBuffer = arena_buffer.ArenaBuffer;
-const appendJsonStringToArena = arena_buffer.appendJsonStringToArena;
+const appendJsonValueToArena = arena_buffer.appendJsonValueToArena;
 
 /// Result row for ORDER BY buffering — uses fast_sort SortKey
 const SortEntry = fast_sort.SortKey;
@@ -857,8 +857,9 @@ fn bindToFile(arena: Allocator, expr: parser.Expression, path: []const u8, opts:
 }
 
 /// Whether a DISTINCT without GROUP BY runs as one: all but
-/// `SELECT DISTINCT *`, unless it is sorted: whole rows are mostly unique, so the scans that write each new row
-/// as they meet it need less memory, and keep the order of the file.
+/// `SELECT DISTINCT *`, unless it is sorted: whole rows are mostly unique, so
+/// the scans that write each new row as they meet it need less memory, and keep
+/// the order of the file.
 fn distinctAsGroupBy(query: parser.Query) bool {
     if (!query.distinct) return false;
     return !query.all_columns or query.order_by != null;
@@ -868,9 +869,9 @@ fn distinctAsGroupBy(query: parser.Query) bool {
 /// early; a larger one is a parallel scan.
 const stream_limit = 100_000;
 
-/// DISTINCT without GROUP BY is GROUP BY every
-/// select column: the hash-based GROUP BY engine dedups in O(n). For `*` the
-/// list stays empty and executeGroupBy takes every column of the file.
+/// DISTINCT without GROUP BY is GROUP BY every select column: the hash-based
+/// GROUP BY engine dedups in O(n). For `*` the list stays empty and
+/// executeGroupBy takes every column of the file.
 fn executeDistinctAsGroupBy(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, preopened: ?std.fs.File) !void {
     var synth_gb = try allocator.alloc([]u8, if (query.all_columns) 0 else query.columns.len);
     defer allocator.free(synth_gb);
@@ -1254,9 +1255,8 @@ fn executeSequential(
                     _ = try a.append("{");
                     for (output_row, 0..) |field, i| {
                         if (i > 0) _ = try a.append(",");
-                        try appendJsonStringToArena(a, output.names[i]);
-                        _ = try a.append(":");
-                        try appendJsonStringToArena(a, field);
+                        _ = try a.append(writer.jsonKeys()[i]);
+                        try appendJsonValueToArena(a, field);
                     }
                     _ = try a.append("}");
                 },
@@ -2615,7 +2615,7 @@ fn executeJoinImpl(
             }
         }
         const keep_values = parallel_sort and rest_midx.items.len <= max_kept_rest and
-            try parallel_mmap.narrowOutput(allocator, base_data, header_nl + 1, base_data.len, rest_base.items, opts.delimiter);
+            try parallel_mmap.narrowOutput(allocator, base_data, header_nl + 1, base_data.len, rest_base.items, opts.delimiter, null);
 
         const workers = try aa.alloc(JoinWorkerCtx, nthreads);
         const threads = try aa.alloc(std.Thread, nthreads);
@@ -6693,7 +6693,7 @@ fn executeGroupBy(
             const col_base = sa.expr;
             for (group_specs, 0..) |spec, gi| if (spec == .function and sql_text.sameExpr(col_base, spec.function.text)) {
                 try col_kinds.append(allocator, .{ .group_key = gi });
-                try out_header_list.append(allocator, sa.alias orelse spec.function.text);
+                try out_header_list.append(allocator, sa.alias orelse col_base);
                 continue :columns;
             };
             // Detect ROUND(inner_agg, n) wrapper — only when rounding an aggregate
@@ -13742,4 +13742,222 @@ test "whole rows with quoted fields on several threads: DISTINCT * and a large L
         try std.testing.expectEqual(named.len, all.len);
         try std.testing.expect(all.len > rows.items[199_999] and all.len < data.items.len);
     }
+}
+
+test "functions with ORDER BY, OFFSET and a large LIMIT: several threads write what one does" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("Id,city,name,n\n");
+        const cities = [_][]const u8{ "Oslo", "oslo", "", "\"Rio, RJ\"", "\"the \"\"Hague\"\"\"", "\"two\nlines\"", "Rome" };
+        var prng = std.Random.DefaultPrng.init(4);
+        const r = prng.random();
+        for (0..150_000) |i| {
+            try w.print("{d},{s},name {d} of many,", .{ i, cities[r.uintLessThan(usize, cities.len)], r.uintLessThan(u32, 5000) });
+            if (i % 11 != 0) try w.print("{d}.{d}", .{ r.uintLessThan(u32, 900), r.uintLessThan(u32, 100) });
+            try w.writeByte('\n');
+        }
+        try w.flush();
+    }
+    for ([_][]const u8{
+        "SELECT id, UPPER(city) AS c FROM '{s}' ORDER BY c",
+        "SELECT id, UPPER(city) AS c, n*2 AS d FROM '{s}' ORDER BY d DESC, c LIMIT 25",
+        "SELECT id, n*2 AS d FROM '{s}' ORDER BY d LIMIT 40 OFFSET 3000",
+        "SELECT ROUND(n) AS k, id FROM '{s}' ORDER BY k NULLS FIRST, id DESC LIMIT 120000 OFFSET 9",
+        "SELECT id, LENGTH(city) AS l FROM '{s}' WHERE n > 100 ORDER BY 2 DESC, name OFFSET 70000",
+        "SELECT CASE WHEN n > 450 THEN 'b' ELSE 'a' END AS k, id FROM '{s}' ORDER BY k, n LIMIT 10",
+        // A function that no key reads.
+        "SELECT UPPER(name), id FROM '{s}' ORDER BY id DESC LIMIT 5",
+        "SELECT UPPER(name), city IS NULL, id FROM '{s}' ORDER BY city, id",
+        // Number keys alone, in a heap or all sorted, and rows WHERE leaves few of.
+        "SELECT id, n FROM '{s}' ORDER BY n DESC, id LIMIT 12",
+        "SELECT id, n FROM '{s}' ORDER BY n, id DESC LIMIT 9 OFFSET 120000",
+        "SELECT id FROM '{s}' ORDER BY n LIMIT 100001",
+        "SELECT * FROM '{s}' WHERE n > 880 ORDER BY n DESC, id",
+        "SELECT * FROM '{s}' WHERE n > 880 ORDER BY n",
+        "SELECT * FROM '{s}' WHERE city = 'Rio, RJ' AND n > 800 ORDER BY name",
+        "SELECT * FROM '{s}' WHERE id = 77777 ORDER BY n",
+        // Without ORDER BY: streamed.
+        "SELECT UPPER(city), id FROM '{s}'",
+        "SELECT UPPER(city), n/2 FROM '{s}' WHERE n < 500 LIMIT 110000",
+    }) |sql| for ([_]options_mod.OutputFormat{ .csv, .json }) |format| {
+        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 1, .format = format });
+        defer allocator.free(want);
+        try std.testing.expect(want.len > 60);
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 3, .format = format });
+        defer allocator.free(got);
+        std.testing.expectEqualStrings(want, got) catch |e| {
+            std.debug.print("query: {s}, {t}\n", .{ sql, format });
+            return e;
+        };
+    };
+    // Columns are named as in the file, on every path, and as in the query
+    // where it names them.
+    for ([_]usize{ 1, 3 }) |threads| for ([_][2][]const u8{
+        .{ "SELECT ID, NAME FROM '{s}'", "Id,name\n" },
+        .{ "SELECT ID AS Nr, upper( name ) FROM '{s}'", "Nr,upper( name )\n" },
+        .{ "SELECT ID FROM '{s}' ORDER BY NAME, id", "Id\n" },
+    }) |c| {
+        const got = try runLargeQueryForTest(allocator, &tmp, c[0], .{ .threads = threads });
+        defer allocator.free(got);
+        try std.testing.expectStringStartsWith(got, c[1]);
+    };
+}
+
+test "a GROUP BY or DISTINCT key can be any function of the row" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "id,d,city\n1,2024-01-05,Oslo\n2,2023-02-05,oslo\n3,2024-07-01,Rome\n4,,\n5,1924-07-01,\"Rio, RJ\"\n";
+    for ([_][2][]const u8{
+        .{ "SELECT UPPER(city) AS c, COUNT(*) FROM '{s}' GROUP BY UPPER(city) ORDER BY c", "c,COUNT(*)\nOSLO,2\n\"RIO, RJ\",1\nROME,1\n,1\n" },
+        .{ "SELECT upper( city ), SUM(id) AS s FROM '{s}' GROUP BY UPPER(city) ORDER BY 2 DESC", "upper( city ),s\n\"RIO, RJ\",5\n,4\nOSLO,3\nROME,3\n" },
+        .{ "SELECT LENGTH(city) AS n, COUNT(*) FROM '{s}' GROUP BY n HAVING n > 0 ORDER BY n DESC", "n,COUNT(*)\n7,1\n4,3\n" },
+        .{ "SELECT id*2 AS x FROM '{s}' GROUP BY id*2 ORDER BY x DESC LIMIT 2", "x\n10\n8\n" },
+        .{ "SELECT COUNT(*) AS n FROM '{s}' GROUP BY city IS NULL ORDER BY n", "n\n1\n4\n" },
+        .{ "SELECT CASE WHEN id > 2 THEN 'late' ELSE 'early' END AS k, MAX(id) FROM '{s}' GROUP BY 1 ORDER BY 1", "k,MAX(id)\nearly,2\nlate,5\n" },
+        .{ "SELECT DISTINCT UPPER(city) FROM '{s}' ORDER BY UPPER(city) DESC", "UPPER(city)\nROME\n\"RIO, RJ\"\nOSLO\n\"\"\n" },
+        .{ "SELECT DISTINCT id/id AS one, city IS NULL AS e FROM '{s}' ORDER BY e", "one,e\n1,false\n1,true\n" },
+        // 10 after 9: numbers. As text it would be before.
+        .{ "SELECT DISTINCT id+6 AS x FROM '{s}' ORDER BY x", "x\n7\n8\n9\n10\n11\n" },
+        .{ "SELECT DISTINCT CONCAT(id, '') AS x FROM '{s}' WHERE id < 3 ORDER BY x DESC", "x\n2\n1\n" },
+    }) |c| {
+        const got = try runQueryForTest(allocator, &tmp, data, c[0]);
+        defer allocator.free(got);
+        std.testing.expectEqualStrings(c[1], got) catch |e| {
+            std.debug.print("query: {s}\n", .{c[0]});
+            return e;
+        };
+    }
+    // Text in quotes keeps its case: %y is not %Y, which is not a key here.
+    try std.testing.expectError(error.ColumnNotFound, runQueryForTest(allocator, &tmp, data, "SELECT STRFTIME('%y', d) FROM '{s}' GROUP BY STRFTIME('%Y', d)"));
+}
+
+test "many groups in ORDER BY's order, in any window: ties in key order, on any number of threads" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Groups enough for several output threads. Few have a `g` that begins
+    // with X, Y or Z, so the sample the text codes are fitted to has none or
+    // some of those: their codes are alike, and the next key must not decide.
+    const Group = struct {
+        g: []const u8,
+        k: u32,
+        n: u32 = 0,
+        s: u64 = 0,
+
+        fn text(self: @This(), b: *[64]u8) []const u8 {
+            return std.fmt.bufPrint(b, "{s}\x00{d}", .{ self.g, self.k }) catch unreachable;
+        }
+        fn byKey(_: void, a: @This(), b: @This()) bool {
+            var ab: [64]u8 = undefined;
+            var bb: [64]u8 = undefined;
+            return std.mem.lessThan(u8, a.text(&ab), b.text(&bb));
+        }
+        fn byG(_: void, a: @This(), b: @This()) bool {
+            return std.mem.lessThan(u8, a.g, b.g);
+        }
+        fn byGThenSDesc(_: void, a: @This(), b: @This()) bool {
+            return if (std.mem.eql(u8, a.g, b.g)) a.s > b.s else std.mem.lessThan(u8, a.g, b.g);
+        }
+        fn byNDescThenKNumber(_: void, a: @This(), b: @This()) bool {
+            return if (a.n == b.n) a.k < b.k else a.n > b.n;
+        }
+        fn bySDesc(_: void, a: @This(), b: @This()) bool {
+            return a.s > b.s;
+        }
+        fn byGDesc(_: void, a: @This(), b: @This()) bool {
+            return std.mem.lessThan(u8, b.g, a.g);
+        }
+    };
+    const n_groups = 200_000;
+    const groups = try allocator.alloc(Group, n_groups);
+    defer allocator.free(groups);
+    const rare = [_][]const u8{ "Xanten", "Xi'an", "Yalta", "Zagreb", "Zeist", "Zürich" };
+    const common = [_][]const u8{ "Ankara", "Bern", "Bern-Nord", "Cairo" };
+    for (groups, 0..) |*g, i| g.* = .{ .g = if (i % 1500 == 7) rare[i / 1500 % rare.len] else common[i % common.len], .k = @intCast(i) };
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("g,k,v\n");
+        for (0..2) |round| for (groups, 0..) |*g, i| {
+            if (round == 1 and i % 3 != 0) continue;
+            const v = i * 7919 % 1000;
+            g.n += 1;
+            g.s += v;
+            try w.print("{s},{d},{d}\n", .{ g.g, g.k, v });
+        };
+        try w.flush();
+    }
+    std.sort.pdq(Group, groups, {}, Group.byKey);
+    const Case = struct { order: []const u8, less: ?*const fn (void, Group, Group) bool };
+    const Limit = struct { sql: []const u8, start: usize = 0, end: usize = n_groups };
+    const sorted = try allocator.alloc(Group, n_groups);
+    defer allocator.free(sorted);
+    for ([_]Case{
+        .{ .order = "", .less = null },
+        .{ .order = "ORDER BY g", .less = Group.byG },
+        .{ .order = "ORDER BY g DESC", .less = Group.byGDesc },
+        .{ .order = "ORDER BY g, s DESC", .less = Group.byGThenSDesc },
+        .{ .order = "ORDER BY n DESC, k", .less = Group.byNDescThenKNumber },
+        .{ .order = "ORDER BY SUM(v) DESC", .less = Group.bySDesc },
+    }) |c| {
+        @memcpy(sorted, groups);
+        if (c.less) |less| std.sort.block(Group, sorted, less, struct {
+            fn f(l: *const fn (void, Group, Group) bool, a: Group, b: Group) bool {
+                return l({}, a, b);
+            }
+        }.f);
+        for ([_]Limit{
+            .{ .sql = "" },
+            .{ .sql = "LIMIT 20", .end = 20 },
+            .{ .sql = "LIMIT 70000 OFFSET 64000", .start = 64_000, .end = 134_000 },
+            .{ .sql = "OFFSET 199990", .start = 199_990 },
+            .{ .sql = "OFFSET 300000", .start = n_groups },
+        }) |l| for ([_]bool{ false, true }) |having| {
+            var want: std.ArrayList(u8) = .empty;
+            defer want.deinit(allocator);
+            try want.appendSlice(allocator, "g,k,n,s\n");
+            var at: usize = 0;
+            for (sorted) |g| {
+                if (having and g.s <= 400) continue;
+                if (at >= l.start and at < l.end) try want.print(allocator, "{s},{d},{d},{d}\n", .{ g.g, g.k, g.n, g.s });
+                at += 1;
+            }
+            const sql = try std.fmt.allocPrint(allocator, "SELECT g, k, COUNT(*) AS n, SUM(v) AS s FROM '{{s}}' GROUP BY g, k {s} {s} {s}", .{ if (having) "HAVING SUM(v) > 400" else "", c.order, l.sql });
+            defer allocator.free(sql);
+            for ([_]usize{ 1, 3 }) |threads| {
+                const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+                defer allocator.free(got);
+                if (std.mem.eql(u8, want.items, got)) continue;
+                std.debug.print("query: {s}, threads: {d}\n", .{ sql, threads });
+                return error.TestExpectedEqual;
+            }
+        };
+    }
+    // The other formats are cut into the same parts.
+    for ([_]options_mod.OutputFormat{ .json, .jsonl }) |format| for ([_][]const u8{ "", "OFFSET 65530", "HAVING n > 5" }) |tail| {
+        const sql = try std.fmt.allocPrint(allocator, "SELECT g, k, COUNT(*) AS n FROM '{{s}}' GROUP BY g, k {s}", .{tail});
+        defer allocator.free(sql);
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = 3, .format = format });
+        defer allocator.free(got);
+        const rows: usize = if (tail.len == 0) n_groups else if (tail[0] == 'O') n_groups - 65_530 else 0;
+        if (format == .jsonl) {
+            try std.testing.expectEqual(rows, std.mem.count(u8, got, "\n"));
+            continue;
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, got, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(rows, parsed.value.array.items.len);
+        if (rows > 0) try std.testing.expectEqualStrings(groups[n_groups - 1].g, parsed.value.array.items[rows - 1].object.get("g").?.string);
+    };
 }

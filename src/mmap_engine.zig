@@ -13,7 +13,7 @@ const DistinctRows = @import("distinct_rows.zig").DistinctRows;
 const Allocator = std.mem.Allocator;
 
 const ArenaBuffer = arena_buffer.ArenaBuffer;
-const appendJsonStringToArena = arena_buffer.appendJsonStringToArena;
+const appendJsonValueToArena = arena_buffer.appendJsonValueToArena;
 
 /// Sort entry for ORDER BY — uses fast_sort SortKey
 const MmapSortEntry = fast_sort.SortKey;
@@ -44,7 +44,8 @@ fn appendSortEntry(
     format: options_mod.OutputFormat,
     delimiter: u8,
     output_row: []const []const u8,
-    output_header: []const []const u8,
+    /// RecordWriter.jsonKeys
+    json_keys: []const []const u8,
     sort_val: []const u8,
     /// The key column is text (engine's sampleTextColumns): NaN, which
     /// sorts every key as a string.
@@ -83,9 +84,8 @@ fn appendSortEntry(
             _ = try a.append("{");
             for (output_row, 0..) |field, i| {
                 if (i > 0) _ = try a.append(",");
-                try appendJsonStringToArena(a, output_header[i]);
-                _ = try a.append(":");
-                try appendJsonStringToArena(a, field);
+                _ = try a.append(json_keys[i]);
+                try appendJsonValueToArena(a, field);
             }
             _ = try a.append("}");
         },
@@ -387,7 +387,7 @@ pub fn executeMapped(
                     break :blk if (ri < fields.len) fields[ri] else "";
                 };
                 if (!sort_text and text_columns.lateText(opts, opts.text_scope, sort_src, sort_val)) return error.LateTextColumn;
-                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output.names, sort_val, sort_text);
+                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, writer.jsonKeys(), sort_val, sort_text);
                 rows_written += 1;
             } else {
                 if (query.limit == 0) break; // stop before the first write (#111)
@@ -523,13 +523,11 @@ test "appendSortEntry offsets survive arena realloc from a later row" {
     var entries = std.ArrayList(PendingSortEntry){};
     defer entries.deinit(allocator);
 
-    const header = &[_][]const u8{ "id", "val" };
-
     var row1 = [_][]const u8{ "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
-    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row1, header, row1[1], false);
+    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row1, &.{}, row1[1], false);
 
     var row2 = [_][]const u8{ "2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
-    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row2, header, row2[1], false);
+    try appendSortEntry(&a, &entries, allocator, .csv, ',', &row2, &.{}, row2[1], false);
 
     // Materialize only after all rows are appended, per the documented
     // ArenaBuffer offset pattern.

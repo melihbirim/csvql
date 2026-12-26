@@ -584,7 +584,7 @@ pub fn executeParallelMapped(
             if (!order_text and merges) {
                 const cols = [_]usize{order_by_raw_idx};
                 const desc = [_]bool{order_by.order == .desc};
-                const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter);
+                const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter, .of(query, lower_header));
                 const done = switch (payload_words) {
                     inline 0, out_of_line_words, 2, 3, 4 => |W| multiKeySortK(1, W, allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, opts, &writer, output_file, &cols, &desc),
                     else => unreachable,
@@ -735,20 +735,6 @@ pub fn executeParallelMapped(
         } else {
             // ===== Non-ORDER BY path =====
             // Workers render rows as output bytes, written in file order.
-            var key_fragments: []const []const u8 = &[_][]const u8{};
-            defer {
-                if (key_fragments.len > 0) {
-                    for (key_fragments) |frag| allocator.free(frag);
-                    allocator.free(key_fragments);
-                }
-            }
-            if (opts.format != .csv) {
-                const frags = try allocator.alloc([]const u8, output_header.len);
-                for (output_header, 0..) |key, ki| {
-                    frags[ki] = try csv.allocJsonKeyFragment(allocator, key);
-                }
-                key_fragments = frags;
-            }
             const template = WorkerContext{
                 .data = data,
                 .file_path = query.file_path,
@@ -760,7 +746,7 @@ pub fn executeParallelMapped(
                 .scratch = std.heap.ArenaAllocator.init(allocator),
                 .where_column_idx = where_column_idx,
                 .output_buf = std.ArrayList(u8){},
-                .key_fragments = key_fragments,
+                .key_fragments = writer.jsonKeys(),
                 .format = opts.format,
                 .allocator = allocator,
                 .delimiter = opts.delimiter,
@@ -780,7 +766,11 @@ pub fn executeParallelMapped(
 /// the best of them in a heap per worker. A longer one sorts every row and
 /// writes the window: a heap of a million rows misses the cache at every
 /// level, and `ORDER BY city LIMIT 1000000` on 14M rows took 4.5 s with one.
-const max_top_rows = 100_000;
+const max_top_rows = 200_000;
+/// The same with several keys, where the heap costs less than sorting every
+/// entry by comparisons: OFFSET 400000 took 0.71 s and 103 MB, sorted 0.91 s
+/// and 681 MB.
+const max_top_rows_multi = 500_000;
 
 /// The same for rowSort, whose heap copies the values of each row it takes.
 const max_top_values = 32_000;
@@ -797,7 +787,7 @@ fn topRows(query: parser.Query, max: usize) ?usize {
 ///
 /// A sorted result's rows are spread over the whole file, and each one read
 /// maps the pages around it: the 100,000 rows of a LIMIT mapped all of a 1 GB
-/// file. So few rows are first copied, front to back, giving pages back on
+/// file. So a LIMIT's rows are first copied, front to back, giving pages back on
 /// the way. More rows are read where they are, as pages given back between
 /// two rounds of copying would be mapped again in each.
 fn writeLines(
@@ -820,7 +810,7 @@ fn writeLines(
     for (lines) |l| bytes += l.len;
     var copy: []u8 = &.{};
     defer allocator.free(copy);
-    if (lines.len <= max_top_rows and bytes <= 64 << 20) {
+    if (lines.len <= max_top_rows_multi and bytes <= 64 << 20) {
         copy = try allocator.alloc(u8, bytes);
         const order = try allocator.alloc(u32, lines.len);
         defer allocator.free(order);
@@ -1252,8 +1242,8 @@ fn executeMultiKeySort(
     }
 
     // A payload pays off when every row is written: LIMIT writes few.
-    const payload_words = if (chunks.len > 0 and topRows(query, max_top_rows) == null)
-        try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter)
+    const payload_words = if (chunks.len > 0 and topRows(query, max_top_rows_multi) == null)
+        try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter, .of(query, lower_header))
     else
         0;
     switch (num_keys) {
@@ -1310,7 +1300,7 @@ fn rowSort(
     }
     // A function's value is not in the file.
     const copy_out = cap == null and chunks.len > 0 and (computed.len > 0 or
-        try narrowOutput(allocator, data, chunks[0].start, data.len, rest_cols.items, opts.delimiter));
+        try narrowOutput(allocator, data, chunks[0].start, data.len, rest_cols.items, opts.delimiter, .of(query, lower_header)));
 
     const num_threads = chunks.len;
     var failed = std.atomic.Value(bool).init(false); // set only by the entry sort
@@ -1395,6 +1385,7 @@ fn multiKeySortK(
 ) !void {
     const Entry = fast_sort.MultiKeyEntry(K, W);
     const num_threads = chunks.len;
+    const top = topRows(query, if (K == 1) max_top_rows else max_top_rows_multi);
     var failed = std.atomic.Value(bool).init(false);
 
     const contexts = try allocator.alloc(SortWorkerContext, num_threads);
@@ -1431,7 +1422,7 @@ fn multiKeySortK(
             .record_allocator = if (W == out_of_line_words) record_arenas[i].arena.allocator() else null,
             .output_indices = output_indices,
             .num_workers = num_threads,
-            .multi_topk = topRows(query, max_top_rows),
+            .multi_topk = top,
         };
         threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&contexts[i]}) catch |err| {
             failed.store(true, .monotonic); // stops the workers already running
@@ -1462,7 +1453,7 @@ fn multiKeySortK(
     const runs = runs_list.items;
 
     const window = row_sort.Window.init(query.offset, query.limit);
-    if (topRows(query, max_top_rows) == null) {
+    if (top == null) {
         // Full sort: merge part by part straight into the output, so the
         // whole merged copy of the entries is never built.
         try writer.flush(); // the header goes out before any row
@@ -1807,12 +1798,27 @@ fn fitTextCodes(a: Allocator, keys: []row_sort.Key, computed: []const scalar.Sca
     };
 }
 
-/// Whether sampled rows' output values that are not keys (`rest_cols`;
-/// the keys are kept anyway) take at most half the bytes of their lines,
-/// so a full sort keeps them (RowRun.copy_out) and gives the mapped file
-/// back as it scans: a narrow SELECT then holds far less than the file,
-/// where a wide one would hold about as much again.
-pub fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, rest_cols: []const usize, delimiter: u8) !bool {
+/// A query's WHERE, for sampled rows.
+const SampleFilter = struct {
+    where: ?parser.Expression,
+    lower_header: []const []const u8,
+
+    fn of(query: parser.Query, lower_header: []const []const u8) SampleFilter {
+        return .{ .where = query.where_expr, .lower_header = lower_header };
+    }
+
+    fn passes(self: SampleFilter, fields: []const []const u8) bool {
+        return if (self.where) |w| parser.evaluateDirect(w, fields, self.lower_header) else true;
+    }
+};
+
+/// Whether the output values that are not keys (`rest_cols`; the keys are kept
+/// anyway) of the sampled rows that `filter` passes take at most half the
+/// bytes of all sampled lines, so a full sort keeps them (RowRun.copy_out) and
+/// gives the mapped file back as it scans: a narrow SELECT, or few of the
+/// rows, then hold far less than the file, where the rest would hold about as
+/// much again.
+pub fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: usize, rest_cols: []const usize, delimiter: u8, filter: ?SampleFilter) !bool {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
@@ -1821,6 +1827,7 @@ pub fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: u
     while (sample.next()) |line| {
         const fields = try splitter.split(line, delimiter);
         line_bytes += line.len + 1;
+        if (filter) |f| if (!f.passes(fields)) continue;
         out_bytes += 4 * rest_cols.len + 4; // their lengths and their total
         for (rest_cols) |c| {
             if (c < fields.len) out_bytes += fields[c].len;
@@ -1829,13 +1836,13 @@ pub fn narrowOutput(allocator: Allocator, data: []const u8, start: usize, end: u
     return line_bytes > 0 and out_bytes * 2 <= line_bytes;
 }
 
-/// Payload words for a query: the fewest (2, 3 or 4) that hold nearly
-/// every sampled row's output record (SampleRows). Failing that,
-/// out_of_line_words when the records with their word take at most half
-/// the bytes of their lines, so copying them (RecordCopier) holds far less
+/// Payload words for a query: the fewest (2, 3 or 4) that hold the output
+/// record of nearly every sampled row that `filter` passes. Failing that,
+/// out_of_line_words when those records with their word take at most half
+/// the bytes of all sampled lines, so copying them (RecordCopier) holds far less
 /// than the file they let go of; else 0, and the output step reads the
 /// rows from the file. Each word less is 8 bytes less per row.
-fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8) !usize {
+fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end: usize, output_indices: []const usize, delimiter: u8, filter: SampleFilter) !usize {
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
     var buf: [max_payload_words * 8]u8 = undefined;
@@ -1845,14 +1852,15 @@ fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end:
     var copy_bytes: usize = 0;
     var sample = SampleRows{ .data = data, .start = start, .end = end, .delimiter = delimiter };
     while (sample.next()) |line| {
-        rows += 1;
+        line_bytes += line.len + 1;
         const fields = try splitter.split(line, delimiter);
+        if (!filter.passes(fields)) continue;
+        rows += 1;
         if (formatInline(buf[0 .. max_payload_words * 8 - 1], fields, output_indices, delimiter)) |n| {
             for (2..max_payload_words + 1) |w| {
                 if (n <= w * 8 - 1) fit[w] += 1;
             }
         }
-        line_bytes += line.len + 1;
         // The record (a field as split keeps its "" pairs, so quoting
         // adds its two quotes) and the entry's word.
         copy_bytes += 8 + output_indices.len;
@@ -1861,7 +1869,8 @@ fn choosePayloadWords(allocator: Allocator, data: []const u8, start: usize, end:
             copy_bytes += f.len + @as(usize, if (csv.fieldNeedsQuotes(f, delimiter, output_indices.len)) 2 else 0);
         }
     }
-    if (rows == 0) return 0;
+    // None passes the filter, as far as the sample shows: copy those that do.
+    if (rows == 0) return if (line_bytes > 0) out_of_line_words else 0;
     for (2..max_payload_words + 1) |w| {
         if (fit[w] * 100 >= rows * 95) return w;
     }
@@ -2409,13 +2418,7 @@ fn processFields(
             if (j > 0) try ctx.output_buf.append(ctx.allocator, ',');
             try ctx.output_buf.appendSlice(ctx.allocator, ctx.key_fragments[j]);
             const value = rowValue(ctx.computed, fields, idx, scratch);
-            if (csv.isJsonNumber(value)) {
-                try ctx.output_buf.appendSlice(ctx.allocator, value);
-            } else {
-                try ctx.output_buf.append(ctx.allocator, '"');
-                try csv.appendJsonEscapedToList(&ctx.output_buf, ctx.allocator, value);
-                try ctx.output_buf.append(ctx.allocator, '"');
-            }
+            try csv.appendJsonValue(&ctx.output_buf, ctx.allocator, value);
         }
         try ctx.output_buf.append(ctx.allocator, '}');
         if (is_jsonl) try ctx.output_buf.append(ctx.allocator, '\n');
