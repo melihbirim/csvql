@@ -7,11 +7,11 @@ whole column VARCHAR, so ORDER BY, MIN/MAX and GROUP BY keys compare it as
 text. csvql types from the same sample, then checks each value it compares
 as a number and runs the query again with the column as text when one is not.
 
-This script writes three files over the size thresholds (on one thread
-under 5 MB is sequential and over 5 MB mmap_engine; with two or more threads
-a file over 1 MB takes the parallel workers), with text in `v`
+This script writes three files, all over the 1 MiB from which a file takes the
+parallel workers (every core gets one from 10 MiB), with text in `v`
 after row 30,000 and zero-padded values in `z` after row 25,000, runs each
-query at 1 thread, the default and through stdin, and JOIN queries at 1 thread
+query at 1 thread, the default and through a pipe, which plain SELECTs read
+record by record (executeSequential), and JOIN queries at 1 thread
 and the default, and compares with DuckDB's read_csv(..., sample_size=-1).
 
 usage: bench/verify_late_text.py [--seed N] [--csvql PATH] [--duckdb PATH] [--keep DIR]
@@ -69,8 +69,8 @@ def gen(path, n, r):
             f.write(f"{i},g{r.randint(0, 6)},{v},{z},{w},{'p' * 40}\n")
 
 
-def run(cmd, stdin=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, stdin=stdin)
+def run(cmd, piped=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, input=piped)
     if p.returncode:
         return "ERR " + (p.stderr.strip().splitlines() or [""])[0][:100]
     rows = list(csv.reader(io.StringIO(p.stdout)))[1:]
@@ -119,10 +119,10 @@ def main():
         base = os.path.basename(f)
         for q, ordered in QUERIES:
             want = run([args.duckdb, "-csv", "-c", q.format(f=f"read_csv('{f}', sample_size=-1)")])
-            for mode in (["--threads", "1"], [], ["stdin"]):
-                if mode == ["stdin"]:
+            for mode in (["--threads", "1"], [], ["pipe"]):
+                if mode == ["pipe"]:
                     with open(f) as fin:
-                        got = run([args.csvql, q.format(f="'-'")], stdin=fin)
+                        got = run([args.csvql, q.format(f="'-'")], piped=fin.read())
                 else:
                     got = run([args.csvql] + mode + [q.format(f=f"'{f}'")])
                 check(f"{base} {' '.join(mode) or 'default'}", q, got, want, ordered)

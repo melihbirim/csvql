@@ -27,11 +27,10 @@ This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
 values, literal quotes in unquoted fields, blank lines, number-like text
 columns), one per execution
-path (on one thread engine.zig dispatches on size: under 5 MB sequential,
-over 5 MB mmap_engine; with two or more threads a file over 1 MB takes the
-parallel workers), plus three one-column files with blank
-lines, runs a set of queries on each at 1 thread, 3 threads and the default, and compares the
-parsed result with DuckDB's. Same seed, same files, same queries.
+path (up to 1 MiB engine.zig reads record by record, over it with parallel
+workers, one for each core from 10 MiB), plus three one-column files with blank
+lines, runs a set of queries on each at 1 thread, 3 threads and the default, the
+ordered ones through a pipe too, and compares the parsed result with DuckDB's. Same seed, same files, same queries.
 
 usage: bench/verify_messy.py [--seed N] [--csvql PATH] [--duckdb PATH] [--keep DIR]
 Exit status 1 if any query differs or fails.
@@ -51,9 +50,9 @@ KEYS = ["red", "green", "blue", "cyan, dark", 'say "hi"', "multi\nline", "plain"
 
 # (name, rows, min bytes, max bytes): one file per execution path.
 FILES = [
-    ("seq", 20_000, 0, 5 * 1024 * 1024),
-    ("mmap", 150_000, 5 * 1024 * 1024, 10 * 1024 * 1024),
-    ("par", 330_000, 10 * 1024 * 1024, 1 << 40),
+    ("small", 15_000, 0, 1024 * 1024),
+    ("medium", 150_000, 1024 * 1024, 10 * 1024 * 1024),
+    ("large", 330_000, 10 * 1024 * 1024, 1 << 40),
 ]
 
 # (sql, ordered): unordered results are compared as sorted row lists.
@@ -145,9 +144,9 @@ RIGHT_ROWS = [
 # value is NULL (with two or more columns it skips the line). Same three
 # sizes, so each path meets blank lines either way.
 FILES1 = [
-    ("seq1", 60_000, 0, 5 * 1024 * 1024),
-    ("mmap1", 900_000, 5 * 1024 * 1024, 10 * 1024 * 1024),
-    ("par1", 1_800_000, 10 * 1024 * 1024, 1 << 40),
+    ("small1", 60_000, 0, 1024 * 1024),
+    ("medium1", 900_000, 1024 * 1024, 10 * 1024 * 1024),
+    ("large1", 1_800_000, 10 * 1024 * 1024, 1 << 40),
 ]
 
 QUERIES1 = [
@@ -272,8 +271,8 @@ def rows_of(out):
     return [tuple(norm(v) for v in row) or ("",) for row in csv.reader(io.StringIO(out))]
 
 
-def run(cmd, stdin=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, stdin=stdin)
+def run(cmd, piped=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, input=piped)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -307,15 +306,15 @@ def main():
                 return 1
             for sql_t, ordered in queries:
                 sql = sql_t.format(f=path, r=rpath)
-                # Every ordered query also reads the file from stdin, once.
-                variants = THREADS + ([["stdin"]] if ordered and "{r}" not in sql_t else [])
+                # Every ordered query also reads the file from a pipe, once.
+                variants = THREADS + ([["pipe"]] if ordered and "{r}" not in sql_t else [])
                 rc2, o2, e2 = run([args.duckdb, "-csv", "-c", sql])  # the same for every variant
                 for threads in variants:
                     total += 1
                     label = f"{name}.csv {' '.join(threads) or 'default threads'}: {sql_t}"
-                    if threads == ["stdin"]:
-                        with open(path) as fin:
-                            rc1, o1, e1 = run([args.csvql, sql_t.format(f="-", r=rpath)], stdin=fin)
+                    if threads == ["pipe"]:
+                        with open(path, newline="") as fin:
+                            rc1, o1, e1 = run([args.csvql, sql_t.format(f="-", r=rpath)], piped=fin.read())
                     else:
                         rc1, o1, e1 = run([args.csvql] + threads + [sql])
                     if rc1 or rc2:

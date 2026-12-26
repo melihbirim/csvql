@@ -54,94 +54,63 @@ csvql is built on seven fundamental optimizations:
 ```
 engine.execute(query)
 │
-├─ stdin?                    → executeFromStdin (streaming, no mmap)
-├─ JOIN?                     → executeJoin (index of the right table, parallel probe)
+├─ stdin?                    → executeStdin (a redirected file is read as a file; a
+│                               pipe streams, or is spooled where the query needs
+│                               every row first)
+├─ JOIN?                     → executeJoin (index of the right table, parallel probe);
+│                               with aggregates, GROUP BY or DISTINCT, executeStagedJoin
+│                               (the joined rows, then the query over them)
 ├─ scalar agg only?          → executeScalarAgg (single-pass reduction)
 ├─ GROUP BY?                 → executeGroupBy (hash-table aggregation; a key is a
 │                               column or any function of the row)
 ├─ DISTINCT?                 → executeGroupBy (DISTINCT ≡ GROUP BY all output cols)
 │
-├─ file > 1 MB AND (no LIMIT or LIMIT > 100 000 or has ORDER BY)
-│   └─ cores > 1
-│       └─→ executeParallelMapped   (parallel mmap; a worker per 256 KB up
-│                                    to the cores, every core over 10 MB)
-│
-├─ file > 5 MB
-│   └─→ executeMapped               (single-threaded mmap, src/mmap_engine.zig)
+├─ file > 1 MiB
+│   └─→ executeParallelMapped       (mmap; a worker per 256 KB up to the cores,
+│                                    every core over 10 MiB, one with --threads 1)
 │
 └─→ executeSequential               (BulkCsvReader, no mmap, src/engine.zig)
 ```
 
-### Tier 1 — Small files (≤ 1 MB, or ≤ 5 MB on one thread): `executeSequential`
+### Tier 1 — Files up to 1 MiB, and pipes: `executeSequential`
 
 **Entry point:** `src/engine.zig → executeSequential`  
-**Reader:** `BulkCsvReader` — a 2 MB ring-buffer reader with no `mmap` call.
+**Reader:** `BulkCsvReader` (`src/bulk_csv.zig`), a 2 MB buffer filled with `read()`, with no `mmap` call. It grows for a record longer than that.
 
-`BulkCsvReader.readRecordSlices()` returns `[]const []const u8` slices that point directly into its 2 MB heap buffer (zero per-field allocation). The buffer is refilled via `read()` syscalls; partial lines that straddle the buffer boundary are shifted to the front with `std.mem.copyForwards`.
-
-Field splitting uses `parseCSVFieldsStatic` (quote-aware, zero-copy) for unquoted lines and a full state-machine with `""` → `"` unescaping for quoted ones.
+`BulkCsvReader.readRecordSlices()` returns `[]const []const u8` slices that point directly into its buffer (zero per-field allocation). A record cut off at the end of the buffer is moved to the front before the next `read()`.
 
 ```
-CSV file  ──read()──►  2 MB ring buffer  ──slices──►  WHERE eval  ──►  output
-                       (single alloc)      (zero-copy)
+CSV file or pipe  ──read()──►  2 MB buffer  ──slices──►  WHERE eval  ──►  output
+                              (single alloc)  (zero-copy)
 ```
 
 **Why no mmap here:**  
-For files under a few MB the kernel already has the pages in page-cache after the first read. The extra `mmap` setup syscall and virtual-address mapping overhead are not justified.
+For small files the kernel already has the pages in page-cache after the first read. The extra `mmap` setup syscall and virtual-address mapping overhead are not justified. A pipe cannot be mapped at all: filters, functions, `DISTINCT` rows, `OFFSET` and `LIMIT` over one run here, in the memory of the buffer. Aggregates, `GROUP BY` and `ORDER BY` over a pipe first copy it to a memory-backed file, which does hold the whole input.
 
 **Scalar SELECT functions** (`UPPER`, `LOWER`, `price * 2`, etc.) run on every tier. The parallel engine numbers them as columns after the file's own, computes each only where a row needs it, and keeps the values it needs to sort by; a key can be a function.
 
-### Tier 2 — One thread, over 5 MB: `executeMapped`
-
-**Entry point:** `src/mmap_engine.zig → executeMapped`  
-**Reader:** `std.posix.mmap` — entire file mapped as a single `[]const u8`.
-
-The engine iterates over newline-delimited lines in the mapped region using `std.mem.indexOfScalar`. Fields are split with `parseCSVFieldsStatic` (quote-aware) into a fixed 256-element stack buffer — no heap allocation per row.
-
-`ORDER BY` is handled by a single-threaded `fast_sort.sortEntries` call after collecting all `SortLine` entries; `LIMIT` with `ORDER BY` uses top-K heap selection instead.
-
-```
-mmap(file) → []const u8 ──line scan──► parseCSVFieldsStatic ──► WHERE eval ──► output
-              (entire file,            (stack buf, zero-copy)
-               OS lazy-loads pages)
-```
-
-**When this path runs:**  
-On one thread only: a single-core machine or `--threads 1`. With two or more cores a file over 1 MB takes the workers of Tier 3. From 1 to 10 MB they are several times as fast as this path: 10 ms against 41 ms for `SELECT *` over a 9.5 MB file on 12 cores.
-
-### Tier 3 — Files over 1 MB, two or more cores: `executeParallelMapped`
+### Tier 2 — Files over 1 MiB: `executeParallelMapped`
 
 **Entry point:** `src/parallel_mmap.zig → executeParallelMapped`  
-**Reader:** `std.posix.mmap` + `std.posix.madvise(MADV_SEQUENTIAL)`.
+**Reader:** `std.posix.mmap`. Each worker gives the pages it has read back to the system (`file_map.Releaser`), so the file does not count in the process's memory.
 
-The file is memory-mapped once. The data region (after the header line) is split into `N` chunks aligned to newline boundaries. One OS thread per chunk is spawned via `std.Thread.spawn`. `N` is the core count for a file over 10 MB; from 1 to 10 MB it is a worker per 256 KB, up to the cores (`scanWorkers` in `src/engine.zig`).
+The file is memory-mapped once. The data region (after the header line) is split into `N` chunks aligned to newline boundaries, with a thread for each. `N` is the core count for a file over 10 MiB; from 1 to 10 MiB it is a worker per 256 KB, up to the cores; with `--threads 1` it is one (`scanWorkers` in `src/engine.zig`).
 
 ```
-mmap(file, MADV_SEQUENTIAL)
+mmap(file)
 │
 ├── worker 0 ── chunk [0 .. 1/N]  ─► parseCSVFieldsStatic ─► WHERE ─► local buf
 ├── worker 1 ── chunk [1/N .. 2/N] ─► parseCSVFieldsStatic ─► WHERE ─► local buf
 │   ...
 └── worker N ── chunk [(N-1)/N..end] ─► parseCSVFieldsStatic ─► WHERE ─► local buf
                                                                           │
-                                                              join() ◄────┘
-                                                                │
-                                                          sequential merge ──► output
+                                             in the file's order, or merged ──► output
 ```
 
-There are **two sub-paths** inside the parallel engine:
-
-**`use_parallel_output = true`** (no `DISTINCT`, no `LIMIT`):  
-Each worker serialises its matching rows into a private `std.ArrayList(u8)` byte buffer — the final output format (CSV / JSON / JSONL) is written in the worker, not in the merge step. The main thread flushes the header, then `write()`s each buffer in order. No per-row allocation in the main thread; the only coordination is the final ordered write.
-
-**`use_parallel_output = false`** (has `DISTINCT` or `LIMIT`):  
-Workers collect `[][]const u8` row slices into a private `std.ArrayList`. The main thread iterates them in order, applies `DISTINCT` dedup (via `std.StringHashMap`) and `LIMIT` counting, then writes via the shared `RecordWriter`.
+**Without ORDER BY** the data is cut into 8 MB pieces (`streamScan`), more than there are workers. A worker takes the next piece and writes its rows into a buffer in the output format (CSV, JSON or JSONL); the calling thread writes the buffers to the output in the file's order. Workers stay at most two pieces a thread ahead, so only a few buffers exist at a time. `OFFSET` and `LIMIT` are applied as the pieces are written, and the scan ends with the last row. For `SELECT DISTINCT *` it also keeps a hash and a place in the file for each row written.
 
 **ORDER BY path:**  
 A `LIMIT` keeps the best rows in a heap per worker. A full sort keeps a fixed-size entry per row where every key is a number (`multiKeySortK`), else a row of key values (`rowSort`, `src/row_sort.zig`); each worker sorts its own and the runs are merged on all threads, part by part, straight into the output. Where the output is narrow, or `WHERE` leaves few rows, their output is kept too, so the scan gives the file's pages back. CSV and JSON take the same path (`csv.RecordWriter.appendRecord`).
-
-**LIMIT guard:**  
-If `LIMIT ≤ 100 000` and there is no `ORDER BY`, the parallel engine is **skipped** and the sequential tier is used instead. Reading 100 000 rows sequentially is faster than the thread-spawn overhead plus the full-file mmap.
 
 ### Routing at a glance
 
@@ -150,11 +119,9 @@ If `LIMIT ≤ 100 000` and there is no `ORDER BY`, the parallel engine is **skip
 | any | JOIN | `executeJoin` | `src/engine.zig` |
 | any | GROUP BY / DISTINCT | `executeGroupBy` | `src/engine.zig` |
 | any | scalar agg only | `executeScalarAgg` | `src/engine.zig` |
-| any (stdin) | any | `executeFromStdin` | `src/engine.zig` |
-| ≤ 1 MB, or one thread and ≤ 5 MB | plain SELECT | `executeSequential` | `src/engine.zig` |
-| > 5 MB, one thread | plain SELECT | `executeMapped` | `src/mmap_engine.zig` |
-| > 10 MB, LIMIT ≤ 100 000 (no ORDER BY) | plain SELECT | `executeSequential` | `src/engine.zig` |
-| > 1 MB, cores > 1 | plain SELECT | `executeParallelMapped` | `src/parallel_mmap.zig` |
+| any (stdin) | any | `executeStdin` | `src/engine.zig` |
+| ≤ 1 MiB, or a pipe | plain SELECT | `executeSequential` | `src/engine.zig` |
+| > 1 MiB | plain SELECT | `executeParallelMapped` | `src/parallel_mmap.zig` |
 
 ---
 
@@ -648,7 +615,7 @@ For 1M rows with std.mem.sort:
 
 **Problem**: `BulkCsvReader.readRecord()` allocated new strings for every field of every row.
 
-**Solution**: Added `readRecordSlices()` that returns `[]const []const u8` pointing directly into the 2MB read buffer — zero allocations per row. For mmap engines, sort entries hold slices directly into mmap'd memory.
+**Solution**: Added `readRecordSlices()` that returns `[]const []const u8` pointing directly into the 2MB read buffer — zero allocations per row. For the mmap engine, sort entries hold slices directly into mmap'd memory.
 
 ```zig
 // Before: allocates string copies
@@ -1053,19 +1020,14 @@ Result: 457,234 rows output
 ### Scaling with File Size
 
 ```bash
-Small files (≤ 1 MB):
-  → Sequential BulkCsvReader (src/engine.zig)
-  → No mmap overhead, 2 MB ring buffer
+Files up to 1 MiB, and pipes of any size:
+  → Sequential BulkCsvReader (src/engine.zig, src/bulk_csv.zig)
+  → No mmap overhead, 2 MB buffer
   → ~0.003s for 1 MB
 
-One thread, any size (--threads 1 or a single core):
-  → BulkCsvReader up to 5 MB, single-threaded mmap above (src/mmap_engine.zig)
-  → Lazy page loading, zero per-row allocation
-  → ~0.04s for 10 MB
-
-Files over 1 MB, 2+ cores:
-  → Parallel mmap (src/parallel_mmap.zig)
-  → A worker per 256 KB up to the cores, every core over 10 MB
+Files over 1 MiB:
+  → mmap workers (src/parallel_mmap.zig)
+  → A worker per 256 KB up to the cores, every core over 10 MiB, one with --threads 1
   → ~0.01s for 10 MB at 12 cores, ~0.23s per 35 MB at 7 cores
 ```
 
@@ -1150,8 +1112,8 @@ For workloads requiring aggregations, joins, or complex query optimization, Duck
 
 - [README.md](README.md) - Project overview and benchmarks
 - [SIMPLE_QUERY_LANGUAGE.md](SIMPLE_QUERY_LANGUAGE.md) - Simple query syntax reference
-- [src/parallel_mmap.zig](src/parallel_mmap.zig) - Parallel execution engine
-- [src/mmap_engine.zig](src/mmap_engine.zig) - Memory-mapped engine with ORDER BY
+- [src/parallel_mmap.zig](src/parallel_mmap.zig) - Execution engine for files over 1 MiB
+- [src/bulk_csv.zig](src/bulk_csv.zig) - Streaming reader for small files and pipes
 - [src/fast_sort.zig](src/fast_sort.zig) - Hardware-aware sort (radix sort, top-K heap)
 - [src/engine.zig](src/engine.zig) - Sequential engine and query router
 - [src/simd.zig](src/simd.zig) - SIMD CSV parsing (findCommasSIMD, parseIntFast, stringsEqualFast)

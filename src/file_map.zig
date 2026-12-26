@@ -79,6 +79,21 @@ pub fn releaseRange(data: []const u8, from: usize, to: usize) void {
     }
 }
 
+/// Ask for large pages for memory that is read all over: each place in it is
+/// then found with one step less. Only whole pages of 2 MiB in it can be large,
+/// and each counts whole once it is touched. Linux only, and a hint there.
+pub fn hugePages(mem: []u8) void {
+    if (builtin.os.tag != .linux) return;
+    const page = std.heap.pageSize();
+    const lo = std.mem.alignForward(usize, @intFromPtr(mem.ptr), page);
+    const hi = std.mem.alignBackward(usize, @intFromPtr(mem.ptr) + mem.len, page);
+    if (hi < lo + huge_page) return;
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(lo);
+    std.posix.madvise(ptr, hi - lo, std.posix.MADV.HUGEPAGE) catch {};
+}
+
+pub const huge_page = 2 << 20;
+
 /// Map `size` bytes of `file` read-only. Release with `unmap`.
 /// A zero-length file yields an empty slice (neither OS can map 0 bytes).
 pub fn map(file: std.fs.File, size: u64) ![]const u8 {

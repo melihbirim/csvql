@@ -30,30 +30,10 @@ inline fn rowValue(computed: []const scalar.ScalarSpec, fields: []const []const 
     return scalar.eval(computed[col - first_computed], fields, a);
 }
 
-/// Lightweight sort entry — zero-copy slices into mmap data
-const SortLine = struct {
-    numeric_key: f64, // pre-parsed numeric value (NaN if not numeric)
-    sort_key: []const u8, // the sort column value (slice into mmap)
-    line: []const u8, // the full raw CSV line (slice into mmap)
-};
-
-const WorkerResult = struct {
-    // Store output rows as arrays of zero-copy slices into mmap data
-    rows: std.ArrayList([][]const u8),
-    allocator: Allocator,
-
-    fn deinit(self: *WorkerResult) void {
-        for (self.rows.items) |row| {
-            // Only free the outer array — field slices point into mmap data
-            self.allocator.free(row);
-        }
-        self.rows.deinit(self.allocator);
-    }
-};
-
 const WorkerContext = struct {
     data: []const u8, // the mapped file, read in place on Linux
     file_path: []const u8, // read with pread elsewhere
+    preopened: ?std.fs.File, // the same, for a file without a path
     chunk: WorkChunk,
     query: parser.Query,
     lower_header: []const []const u8,
@@ -65,6 +45,8 @@ const WorkerContext = struct {
     /// The chunk's rows as they are written out, and how many.
     output_buf: std.ArrayList(u8),
     rows: usize = 0,
+    /// Rows of the chunk to leave out, first.
+    skip: usize = 0,
     /// Rendering stops with error.RowLimit instead of adding a row to this many.
     max_rows: usize = std.math.maxInt(usize),
     /// For DISTINCT: each row of output_buf, and the line being rendered.
@@ -92,16 +74,24 @@ const WorkerContext = struct {
         ctx.rows = 0;
     }
 
+    fn render(ctx: *WorkerContext) !void {
+        processChunk(ctx) catch |err| if (err != error.RowLimit) return err;
+    }
+
     /// Bytes between two rows of output_buf.
     fn separator(ctx: *const WorkerContext) []const u8 {
         return if (ctx.format == .json) ",\n" else "";
     }
 
-    /// Render the chunk again, only its first `n` rows.
-    fn cutTo(ctx: *WorkerContext, n: usize) !void {
+    /// Leave out the chunk's first `skip` rows, and those after `n` more.
+    fn cutTo(ctx: *WorkerContext, skip: usize, n: usize) !void {
+        if (skip == 0 and ctx.rows <= n) return;
+        const rows = ctx.rows;
         ctx.clear();
+        if (skip >= rows) return;
+        ctx.skip = skip;
         ctx.max_rows = n;
-        processChunk(ctx) catch |err| if (err != error.RowLimit) return err;
+        try ctx.render();
     }
 };
 
@@ -156,8 +146,9 @@ const WrittenRows = struct {
         return std.mem.trimRight(u8, self.data[at..end], "\r");
     }
 
-    /// Cut a chunk's output to its first `limit` rows not written before.
-    fn keepNew(self: *WrittenRows, ctx: *WorkerContext, limit: usize) !void {
+    /// Cut a chunk's output to its rows not written before: without the first
+    /// `skip.*` of those, which it counts down, and up to `limit` more.
+    fn keepNew(self: *WrittenRows, ctx: *WorkerContext, skip: *usize, limit: usize) !void {
         const out = ctx.output_buf.items;
         const sep = ctx.separator();
         const marks = ctx.marks.items;
@@ -168,6 +159,10 @@ const WrittenRows = struct {
             if (i + 16 < marks.len) self.index.prefetch(marks[i + 16].hash);
             const row = out[m.out..if (i + 1 < marks.len) marks[i + 1].out - sep.len else out.len];
             if (!try self.index.add(m.hash, m.at, Candidate{ .rows = self, .at = m.at, .out = row }, same)) continue;
+            if (skip.* > 0) {
+                skip.* -= 1;
+                continue;
+            }
             if (ctx.rows > 0) {
                 @memcpy(out[len..][0..sep.len], sep);
                 len += sep.len;
@@ -183,7 +178,7 @@ const WrittenRows = struct {
     }
 };
 
-/// Worker context for ORDER BY — stores lightweight SortLine entries
+/// Worker context for ORDER BY
 const SortWorkerContext = struct {
     data: []const u8,
     chunk: WorkChunk,
@@ -195,16 +190,11 @@ const SortWorkerContext = struct {
     order_text: bool = false,
     /// fast_sort.nullRadixKey of the ORDER BY key, for the worker's top-K heap.
     null_key: u64 = 0,
-    result: std.ArrayList(SortLine),
     /// Where a sort key with a `""` pair is unescaped. It must outlive the
     /// worker; null only on the multi-key entry sort, which keeps no keys.
     key_allocator: ?Allocator = null,
-    /// Bounded top-K heap, used instead of `result` when the query has a
-    /// LIMIT. Without it each worker appends every row it sees, so
-    /// `ORDER BY x LIMIT 10` over 20M rows built 20M SortLine entries and
-    /// then copied them into 20M SortKeys only for fast_sort to throw all
-    /// but 10 away (#224). The heap keeps K per worker instead, so the
-    /// merge sorts threads*K entries rather than the whole file.
+    /// ORDER BY one key with a LIMIT: the best rows, a bounded top-K heap
+    /// (#224).
     topk: ?fast_sort.TopKHeap = null,
     /// Set by any worker of the entry sort below that meets a value it
     /// cannot store; every worker then stops.
@@ -213,8 +203,8 @@ const SortWorkerContext = struct {
     /// the raw column of every key, primary first, and each key's direction.
     /// Each row stores one oriented u64 per key and then its packed
     /// location, the layout of fast_sort.MultiKeyEntry(K). A key that is not
-    /// a plain number sets `compact_failed`: a multi-column query then runs
-    /// on the sequential engine, a one-key query on SortLine entries.
+    /// a plain number sets `compact_failed`: the query then runs again as
+    /// rowSort.
     multi_cols: []const usize = &.{},
     multi_desc: []const bool = &.{},
     multi: std.ArrayListUnmanaged(u64) = .{},
@@ -490,16 +480,6 @@ pub fn executeParallelMapped(
     var writer = csv.RecordWriter.init(output_file, opts);
     defer writer.deinit();
 
-    // The multi-column sort can still hand the query to the sequential
-    // engine after this point, which only works while the header sits
-    // unflushed in the writer's buffer. A header that could fill it goes
-    // to the sequential engine now.
-    const by_rows = if (query.order_by) |ob| ob.secondary.len > 0 or computed.len > 0 else false;
-    if (by_rows) {
-        var header_bytes: usize = 0;
-        for (output_header) |h| header_bytes += 2 * h.len + 3;
-        if (header_bytes > 256 * 1024) return error.MultiKeyFallback;
-    }
     try writer.writeHeader(output_header, opts.no_header);
 
     if (query.where_expr) |we| try parser.validateWhereExprColumns(we, lower_header);
@@ -517,19 +497,23 @@ pub fn executeParallelMapped(
                 }
             }
             // Unresolved column: error, don't silently treat as zero matches (#138-class bug).
-            if (where_column_idx == null) return error.ColumnNotFound;
+            if (where_column_idx == null) return scalar.columnLookupError(comp.column);
         }
     }
+
+    const by_rows = if (query.order_by) |ob| ob.secondary.len > 0 or computed.len > 0 else false;
 
     // Process data in parallel
     const data_start = hinfo.data_start;
     const data_len = data.len - data_start;
 
     // Resolve the requested worker count; 0 preserves automatic CPU detection.
-    // Never use more workers than there are data bytes, otherwise chunk_size can become 0.
+    // Never use more workers than there are data bytes, otherwise chunk_size can become 0,
+    // nor more than 256 for a sort: that is how many runs a merge takes.
     const num_threads = @min(
         options_mod.effectiveThreadCount(opts),
         @max(@as(usize, 1), data_len),
+        @as(usize, if (query.order_by != null) 256 else std.math.maxInt(usize)),
     );
 
     // Split into chunks at record boundaries. A guessed boundary can sit
@@ -554,8 +538,6 @@ pub fn executeParallelMapped(
         }
 
         if (query.order_by) |order_by| {
-            // ===== ORDER BY path: lightweight SortLine entries (zero per-row allocs) =====
-
             const order_by_raw_idx = try resolveOrderRawIdx(allocator, order_by.column, output_indices, output_header, lower_header) orelse
                 return error.OrderByColumnNotFound;
             // A text column (DuckDB's type, text_columns) sorts as strings
@@ -567,6 +549,8 @@ pub fn executeParallelMapped(
 
             var sort_contexts = try allocator.alloc(SortWorkerContext, num_threads);
             defer allocator.free(sort_contexts);
+            var heaps: usize = 0;
+            defer for (sort_contexts[0..heaps]) |*c| c.topk.?.deinit();
             // Unescaped sort keys outlive the workers (the sort reads them),
             // so each worker gets an arena that lives until the query ends.
             const key_arenas = try allocator.alloc(std.heap.ArenaAllocator, num_threads);
@@ -580,9 +564,8 @@ pub fn executeParallelMapped(
             // A full sort first tries fixed-size entries (the one-key
             // case of the multi-column sort: radix-sorted runs, merged straight
             // into the output). A value they cannot hold stops every worker, and
-            // the scan runs again with SortLine entries below.
-            const merges = topk_k == null and num_threads > 1 and num_threads <= 256; // the merge takes up to 256 runs
-            if (!order_text and merges) {
+            // the query runs again as rowSort.
+            if (topk_k == null and !order_text) {
                 const cols = [_]usize{order_by_raw_idx};
                 const desc = [_]bool{order_by.order == .desc};
                 const payload_words = try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter, .of(query, lower_header));
@@ -599,15 +582,14 @@ pub fn executeParallelMapped(
 
             // A text key, or a number key the entries could not hold, sorts
             // as rows (rowSort): each worker sorts its own and the runs
-            // merge in parallel. With LIMIT the SortLine top-K below keeps
-            // fewer rows.
-            if (merges) {
+            // merge in parallel. With LIMIT each keeps its best in a heap.
+            const k = topk_k orelse {
                 const rk = [_]RawKey{.{ .col = order_by_raw_idx, .order = order_by.order, .nulls_first = order_by.nulls_first, .text = order_text }};
                 if (rowSort(allocator, query, data, chunks, &plan, lower_header, where_column_idx, output_indices, &.{}, &rk, opts, &writer)) |_| break :retry else |err| switch (err) {
                     error.ChunkRetry => continue :retry,
                     else => return err,
                 }
-            }
+            };
 
             var compact_failed = std.atomic.Value(bool).init(false); // only the entry sort sets it
             {
@@ -623,87 +605,46 @@ pub fn executeParallelMapped(
                         .order_by_col_idx = order_by_raw_idx,
                         .order_text = order_text,
                         .null_key = fast_sort.nullRadixKey(order_by.order == .desc, order_by.nulls_first),
-                        .result = std.ArrayList(SortLine){},
                         .allocator = allocator,
                         .key_allocator = key_arenas[i].allocator(),
                         .delimiter = opts.delimiter,
                         .strict = opts.strict,
                         .text_opts = late.opts(opts, i),
                         .compact_failed = &compact_failed,
-                        .topk = if (topk_k) |k|
-                            try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc)
-                        else
-                            null,
+                        .topk = try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc),
                     };
-                    threads[i] = try std.Thread.spawn(.{}, sortWorkerThread, .{&sort_contexts[i]});
+                    heaps += 1;
+                    threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&sort_contexts[i]}) catch |err| {
+                        for (threads[0..i]) |t| t.join();
+                        return err;
+                    };
                 }
 
                 for (threads) |thread| thread.join();
 
-                // A worker thread error (including --strict's non-numeric WHERE
-                // value) was previously only printed to stderr and dropped — the
-                // query would return exit 0 with a partial/wrong result. Propagate
-                // the first one found instead.
-                for (sort_contexts) |*ctx| {
-                    if (ctx.err) |e| {
-                        for (sort_contexts) |*c| {
-                            c.result.deinit(allocator);
-                            if (c.topk) |*h| h.deinit();
-                        }
-                        return e;
-                    }
-                }
-                if (!try plan.acceptWorkers(sort_contexts)) {
-                    for (sort_contexts) |*c| {
-                        c.result.deinit(allocator);
-                        if (c.topk) |*h| h.deinit();
-                    }
-                    continue :retry;
-                }
-                late.finish(opts) catch |e| {
-                    for (sort_contexts) |*c| {
-                        c.result.deinit(allocator);
-                        if (c.topk) |*h| h.deinit();
-                    }
-                    return e;
-                };
+                for (sort_contexts) |ctx| if (ctx.err) |e| return e;
+                if (!try plan.acceptWorkers(sort_contexts)) continue :retry;
+                try late.finish(opts);
             }
 
-            // Merge all sort entries and convert to fast_sort.SortKey
             var total_entries: usize = 0;
-            for (sort_contexts) |ctx| {
-                total_entries += if (ctx.topk) |h| h.len else ctx.result.items.len;
-            }
+            for (sort_contexts) |ctx| total_entries += ctx.topk.?.len;
 
             var all_entries = try allocator.alloc(fast_sort.SortKey, total_entries);
             defer allocator.free(all_entries);
 
             var offset: usize = 0;
             for (sort_contexts) |*ctx| {
-                if (ctx.topk) |*heap| {
-                    // Heap order is not sorted order; the global sort below fixes
-                    // that. It keeps rows with equal keys in the order they arrive
-                    // in, though, so each worker's rows go back into file order
-                    // first: tied rows then leave in file order, as on the
-                    // one-thread engines. In heap order they did not.
-                    const kept = all_entries[offset..][0..heap.len];
-                    @memcpy(kept, heap.items[0..heap.len]);
-                    std.sort.pdq(fast_sort.SortKey, kept, {}, lineAddressLess);
-                    offset += heap.len;
-                    heap.deinit();
-                    ctx.topk = null;
-                } else {
-                    for (ctx.result.items) |entry| {
-                        all_entries[offset] = fast_sort.makeSortKey(
-                            entry.numeric_key,
-                            entry.sort_key,
-                            entry.line,
-                            fast_sort.nullRadixKey(order_by.order == .desc, order_by.nulls_first),
-                        );
-                        offset += 1;
-                    }
-                    ctx.result.deinit(allocator);
-                }
+                // Heap order is not sorted order; the global sort below fixes
+                // that. It keeps rows with equal keys in the order they arrive
+                // in, though, so each worker's rows go back into file order
+                // first: tied rows then leave in file order, as on the
+                // sequential engine. In heap order they did not.
+                const heap = ctx.topk.?;
+                const kept = all_entries[offset..][0..heap.len];
+                @memcpy(kept, heap.items[0..heap.len]);
+                std.sort.pdq(fast_sort.SortKey, kept, {}, lineAddressLess);
+                offset += heap.len;
             }
 
             // Sort using hardware-aware strategy (radix/heap/comparison).
@@ -711,20 +652,10 @@ pub fn executeParallelMapped(
                 allocator,
                 all_entries,
                 order_by.order == .desc,
-                topk_k,
+                k,
             );
             const from, const to = row_sort.Window.init(query.offset, query.limit).within(0, all_sorted.len);
             const sorted = all_sorted[from..to];
-
-            // A full sort writes every row. Re-parsing each sorted line on one
-            // thread was most of the run time on large files: the lines sit in
-            // sort order, so each one is a random read into the file. Format
-            // them on all workers instead and write the buffers in order. LIMIT
-            // keeps the serial loop below.
-            if (query.limit < 0 and num_threads > 1 and sorted.len >= parallel_output_min_rows) {
-                try writeSortedParallel(allocator, .{ .keys = sorted }, output_indices, num_threads, opts.delimiter, &writer);
-                break :retry;
-            }
 
             const lines = try allocator.alloc([]const u8, sorted.len);
             defer allocator.free(lines);
@@ -736,6 +667,7 @@ pub fn executeParallelMapped(
             const template = WorkerContext{
                 .data = data,
                 .file_path = query.file_path,
+                .preopened = if (parser.isStdin(query.file_path)) input_file else null,
                 .chunk = undefined,
                 .query = query,
                 .lower_header = lower_header,
@@ -839,87 +771,45 @@ fn writeLines(
     }
 }
 
-/// Below this many sorted rows the serial loop is fast enough; threads and
-/// buffers would cost more than they save.
-const parallel_output_min_rows: usize = 100_000;
-
-/// Rows each worker formats per batch. Batches bound the memory held in
-/// output buffers to about threads * batch_rows rows, however large the sort.
-const output_batch_rows: usize = 256 * 1024;
-
 /// How many rows ahead OutputWorker prefetches.
 const output_prefetch_distance: usize = 16;
 
-/// Sorted rows for writeSortedParallel: SortKeys, or compact entries that
-/// locate their lines in `data`.
-const SortedRows = union(enum) {
-    keys: []const fast_sort.SortKey,
-    /// Entries of `stride` words: the packed location at `loc_word`, then
-    /// `payload_words` payload words (fillPayload).
-    flat: Flat,
+/// Sorted entries of `stride` words each: the packed location of a row in
+/// `data` at `loc_word`, then `payload_words` payload words (fillPayload).
+const SortedRows = struct {
+    words: []align(1) const u64 = &.{},
+    stride: usize = 1,
+    loc_word: usize = 0,
+    payload_words: usize = 0,
+    data: []const u8 = &.{},
 
-    const Flat = struct {
-        words: []align(1) const u64,
-        stride: usize,
-        loc_word: usize,
-        payload_words: usize,
-        data: []const u8,
-    };
-
-    fn len(self: SortedRows) usize {
-        return switch (self) {
-            .keys => |k| k.len,
-            .flat => |f| f.words.len / f.stride,
-        };
+    fn len(self: *const SortedRows) usize {
+        return self.words.len / self.stride;
     }
 
-    fn slice(self: SortedRows, lo: usize, hi: usize) SortedRows {
-        return switch (self) {
-            .keys => |k| .{ .keys = k[lo..hi] },
-            .flat => |f| blk: {
-                var g = f;
-                g.words = f.words[lo * f.stride .. hi * f.stride];
-                break :blk .{ .flat = g };
-            },
-        };
-    }
-
-    fn line(self: SortedRows, i: usize) []const u8 {
-        return switch (self) {
-            .keys => |k| k[i].line,
-            .flat => |f| (fast_sort.CompactEntry{ .key = 0, .loc = f.words[i * f.stride + f.loc_word] }).line(f.data),
-        };
+    fn line(self: *const SortedRows, i: usize) []const u8 {
+        return (fast_sort.CompactEntry{ .key = 0, .loc = self.words[i * self.stride + self.loc_word] }).line(self.data);
     }
 
     /// The row's pre-formatted output record, if its entry carries one.
     fn inlineRecord(self: *const SortedRows, i: usize) ?[]const u8 {
-        switch (self.*) {
-            .flat => |*f| {
-                if (f.payload_words == 0) return null;
-                if (f.payload_words == out_of_line_words) return RecordCopier.record(f.words[i * f.stride + f.loc_word + 1]);
-                const bytes = std.mem.sliceAsBytes(f.words[i * f.stride + f.loc_word + 1 ..][0..f.payload_words]);
-                const n = bytes[bytes.len - 1];
-                return if (n == payload_none) null else bytes[0..n];
-            },
-            else => return null,
-        }
+        if (self.payload_words == 0) return null;
+        const at = i * self.stride + self.loc_word + 1;
+        if (self.payload_words == out_of_line_words) return RecordCopier.record(self.words[at]);
+        const bytes = std.mem.sliceAsBytes(self.words[at..][0..self.payload_words]);
+        const n = bytes[bytes.len - 1];
+        return if (n == payload_none) null else bytes[0..n];
     }
 };
 
 const OutputWorker = struct {
-    rows: SortedRows,
+    rows: SortedRows = .{},
     output_indices: []const usize,
     delimiter: u8,
     writer: *const csv.RecordWriter,
     allocator: Allocator,
     buf: std.ArrayList(u8) = .{},
     err: ?anyerror = null,
-
-    fn run(self: *OutputWorker) void {
-        self.format() catch |e| {
-            self.err = e;
-        };
-    }
 
     /// Same per-row work as the serial ORDER BY loop: parse the raw line,
     /// unescape "" pairs (issue #89), project, and skip a line that fails
@@ -1066,13 +956,13 @@ fn writeMergedParallel(
             fast_sort.mergePartMulti(E, self.runs, self.plan, self.part, self.entries.items);
             const K = @typeInfo(@FieldType(E, "keys")).array.len;
             const W = @typeInfo(@FieldType(E, "payload")).array.len;
-            self.out.rows = .{ .flat = .{
+            self.out.rows = .{
                 .words = std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(self.entries.items[self.from..self.to])),
                 .stride = K + 1 + W,
                 .loc_word = K,
                 .payload_words = W,
                 .data = self.data,
-            } };
+            };
             try self.out.format();
         }
     };
@@ -1080,7 +970,7 @@ fn writeMergedParallel(
     const workers = try allocator.alloc(Worker, num_threads);
     defer allocator.free(workers);
     for (workers) |*w| w.* = .{
-        .out = .{ .rows = .{ .keys = &.{} }, .output_indices = output_indices, .delimiter = delimiter, .writer = writer, .allocator = allocator },
+        .out = .{ .output_indices = output_indices, .delimiter = delimiter, .writer = writer, .allocator = allocator },
         .runs = runs,
         .plan = plan,
         .data = data,
@@ -1116,48 +1006,6 @@ fn writeMergedParallel(
     }
 }
 
-/// Writes sorted rows, formatting each batch on `num_threads` threads
-/// and writing the per-thread buffers in order, so the output is the same
-/// bytes the serial loop writes.
-fn writeSortedParallel(
-    allocator: Allocator,
-    sorted: SortedRows,
-    output_indices: []const usize,
-    num_threads: usize,
-    delimiter: u8,
-    writer: *csv.RecordWriter,
-) !void {
-    const workers = try allocator.alloc(OutputWorker, num_threads);
-    defer allocator.free(workers);
-    for (workers) |*w| w.* = .{ .rows = sorted.slice(0, 0), .output_indices = output_indices, .delimiter = delimiter, .writer = writer, .allocator = allocator };
-    defer for (workers) |*w| w.buf.deinit(allocator);
-    const threads = try allocator.alloc(std.Thread, num_threads);
-    defer allocator.free(threads);
-
-    const batch = num_threads * output_batch_rows;
-    var start: usize = 0;
-    while (start < sorted.len()) : (start += batch) {
-        const end = @min(start + batch, sorted.len());
-        const per = (end - start + num_threads - 1) / num_threads;
-        var spawned: usize = 0;
-        defer for (threads[0..spawned]) |t| t.join();
-        for (workers, 0..) |*w, i| {
-            const lo = @min(start + i * per, end);
-            const hi = @min(lo + per, end);
-            w.rows = sorted.slice(lo, hi);
-            w.buf.clearRetainingCapacity();
-            threads[i] = try std.Thread.spawn(.{}, OutputWorker.run, .{w});
-            spawned += 1;
-        }
-        for (threads[0..spawned]) |t| t.join();
-        spawned = 0;
-        for (workers) |*w| {
-            if (w.err) |e| return e;
-            try writer.writeChunk(w.buf.items);
-        }
-    }
-}
-
 /// Raw column of an ORDER BY key: a position in the SELECT list
 /// ("ORDER BY 1"), then an output name (AS aliases), then a header name.
 fn resolveOrderRawIdx(
@@ -1187,9 +1035,7 @@ fn resolveOrderRawIdx(
 /// numeric columns are sorted as fixed-size entries (fast_sort.MultiKeyEntry),
 /// all else as rows (rowSort). Each worker sorts its own; the runs are merged
 /// in file order, so tied rows keep file order, as the sequential engine's
-/// stable sort does. Returns error.MultiKeyFallback, before writing any row,
-/// for a query this path does not take; the caller then runs the sequential
-/// engine.
+/// stable sort does.
 fn executeMultiKeySort(
     allocator: Allocator,
     query: parser.Query,
@@ -1206,9 +1052,6 @@ fn executeMultiKeySort(
 ) !void {
     const ob = query.order_by.?;
     const num_keys = 1 + ob.secondary.len;
-    if (chunks.len < 2 or chunks.len > 256) // the merges take up to 256 runs
-        return error.MultiKeyFallback;
-
     const raw_keys = try allocator.alloc(RawKey, num_keys);
     defer allocator.free(raw_keys);
     {
@@ -1217,7 +1060,7 @@ fn executeMultiKeySort(
         var functions = false;
         for (raw_keys, cols, 0..) |*rk, *col, i| {
             const k: parser.OrderByKey = if (i == 0) .{ .column = ob.column, .order = ob.order, .nulls_first = ob.nulls_first } else ob.secondary[i - 1];
-            col.* = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
+            col.* = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return error.OrderByColumnNotFound;
             rk.* = .{ .col = col.*, .order = k.order, .nulls_first = k.nulls_first, .text = false };
             functions = functions or col.* >= first_computed;
         }
@@ -1248,7 +1091,7 @@ fn executeMultiKeySort(
     }
 
     // A payload pays off when every row is written: LIMIT writes few.
-    const payload_words = if (chunks.len > 0 and topRows(query, max_top_rows_multi) == null)
+    const payload_words = if (topRows(query, max_top_rows_multi) == null)
         try choosePayloadWords(allocator, data, chunks[0].start, data.len, output_indices, opts.delimiter, .of(query, lower_header))
     else
         0;
@@ -1288,7 +1131,7 @@ fn rowSort(
     for (raw_keys, keys) |rk, *k| k.* = .{ .col_idx = rk.col, .order = rk.order, .nulls_first = rk.nulls_first, .text = rk.text };
     var code_arena = std.heap.ArenaAllocator.init(allocator);
     defer code_arena.deinit();
-    if (chunks.len > 0) try fitTextCodes(code_arena.allocator(), keys, computed, data, chunks[0].start, opts.delimiter);
+    try fitTextCodes(code_arena.allocator(), keys, computed, data, chunks[0].start, opts.delimiter);
     const cap = topRows(query, max_top_values);
     // Each output column is a key's value or one kept besides the keys.
     const slots = try allocator.alloc(row_sort.Slot, output_indices.len);
@@ -1304,7 +1147,7 @@ fn rowSort(
         if (slot.* == .rest) try rest_cols.append(allocator, c);
     }
     // A function's value is not in the file.
-    const copy_out = cap == null and chunks.len > 0 and (computed.len > 0 or
+    const copy_out = cap == null and (computed.len > 0 or
         try narrowOutput(allocator, data, chunks[0].start, data.len, rest_cols.items, opts.delimiter, .of(query, lower_header)));
 
     const num_threads = chunks.len;
@@ -1338,7 +1181,6 @@ fn rowSort(
             .lower_header = lower_header,
             .where_column_idx = where_column_idx,
             .order_by_col_idx = raw_keys[0].col,
-            .result = std.ArrayList(SortLine){},
             .allocator = allocator,
             .delimiter = opts.delimiter,
             .strict = opts.strict,
@@ -1413,7 +1255,6 @@ fn multiKeySortK(
             .lower_header = lower_header,
             .where_column_idx = where_column_idx,
             .order_by_col_idx = cols[0],
-            .result = std.ArrayList(SortLine){},
             .allocator = allocator,
             .delimiter = opts.delimiter,
             .strict = opts.strict,
@@ -1575,8 +1416,8 @@ fn multiSwap(flat: []u64, a: usize, b: usize, s: usize) void {
     for (0..s) |k| std.mem.swap(u64, &flat[a * s + k], &flat[b * s + k]);
 }
 
-/// Most ORDER BY keys the parallel multi-column sort takes. More keys run
-/// on the sequential engine.
+/// Most ORDER BY keys the entries of the multi-column sort hold. More keys
+/// sort as rows (rowSort).
 const max_multi_keys = 4;
 
 fn multiEntries(comptime E: type, flat: []u64) []E {
@@ -2098,17 +1939,9 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             const sort_key = simd.unescapeQuotedField(ctx.key_allocator.?, line, raw_sort_key);
             if (!ctx.order_text and text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, order_col, sort_key)) return error.LateTextColumn;
             const numeric_key = if (ctx.order_text) std.math.nan(f64) else simd.sortNumber(sort_key);
-            if (ctx.topk) |*heap| {
-                // Same comparator the global heap_topk strategy uses, so
-                // pushing the limit down selects the same rows it would.
-                heap.insert(fast_sort.makeSortKey(numeric_key, sort_key, line, ctx.null_key));
-            } else {
-                try ctx.result.append(ctx.allocator, SortLine{
-                    .numeric_key = numeric_key,
-                    .sort_key = sort_key,
-                    .line = line,
-                });
-            }
+            // Same comparator the global heap_topk strategy uses, so pushing
+            // the limit down selects the same rows it would.
+            ctx.topk.?.insert(fast_sort.makeSortKey(numeric_key, sort_key, line, ctx.null_key));
         }
 
         line_start += line_end + 1;
@@ -2140,10 +1973,11 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
 /// newlines can miss on most pieces, and running each again here, one at a
 /// time, took three times as long.
 ///
-/// With a LIMIT, the piece that holds its last row is rendered again up to
-/// that row, and nothing after it is written. With DISTINCT, workers also
-/// hash each row, and this thread drops those written before (WrittenRows),
-/// so the rows stay in file order.
+/// With a LIMIT, no piece is rendered past as many rows, so a scan for a few
+/// rows ends at once; the piece that holds the last row is rendered again up to
+/// that row, and the one where an OFFSET ends from there on. With DISTINCT,
+/// workers also hash each row, and this thread drops those written before
+/// (WrittenRows), so the rows stay in file order.
 fn streamScan(
     allocator: Allocator,
     data: []const u8,
@@ -2155,7 +1989,7 @@ fn streamScan(
 ) !void {
     const piece: usize = 8 << 20;
     const n = std.math.clamp((data.len - data_start) / piece, num_threads, 1 << 16);
-    var plan = try csv.ChunkPlan.init(allocator, data, data_start, n, template.delimiter);
+    var plan = try csv.ChunkPlan.initMapped(allocator, data, data_start, n, template.delimiter);
     defer plan.deinit();
 
     const Stream = struct {
@@ -2179,7 +2013,7 @@ fn streamScan(
                 const i = st.next;
                 st.next += 1;
                 st.mutex.unlock();
-                processChunk(&st.slots[i]) catch |e| {
+                st.slots[i].render() catch |e| {
                     st.slots[i].err = e;
                 };
                 // The output is rendered: the piece's pages are not read
@@ -2205,6 +2039,11 @@ fn streamScan(
         c.chunk = .{ .start = plan.start(i), .end = plan.end(i), .thread_id = i };
     }
     defer for (slots) |*c| c.deinit();
+    var skip: usize = @intCast(@max(0, template.query.offset));
+    var left: usize = if (template.query.limit >= 0) @intCast(template.query.limit) else std.math.maxInt(usize);
+    // The rows of a piece that can be needed; with DISTINCT, any may be.
+    const most = if (template.query.distinct) std.math.maxInt(usize) else skip +| left;
+    for (slots) |*c| c.max_rows = most;
     var written: ?WrittenRows = if (template.query.distinct) try WrittenRows.init(allocator, template) else null;
     defer if (written) |*w| w.deinit();
     var st = Stream{ .slots = slots, .done = done, .window = 2 * num_threads };
@@ -2226,7 +2065,6 @@ fn streamScan(
 
     var expected = data_start; // where the next piece must start
     var any = false;
-    var left: usize = if (template.query.limit >= 0) @intCast(template.query.limit) else std.math.maxInt(usize);
     for (slots, 0..) |*c, k| {
         st.mutex.lock();
         while (!done[k]) st.cond.wait(&st.mutex);
@@ -2238,7 +2076,10 @@ fn streamScan(
         else if (c.stop > end)
             c.stop
         else if (csv.findRecordEnd(data, c.stop, c.delimiter)) |nl| nl + 1 else data.len;
-        if (c.chunk.start != expected or real_end != end) {
+        // A piece that stopped at the LIMIT has every row still to write, and
+        // no piece follows: where it ends does not matter.
+        const last = c.rows == most;
+        if (c.chunk.start != expected or (real_end != end and !last)) {
             // Stop the workers before the rest runs on all of them.
             st.mutex.lock();
             st.failed = true;
@@ -2246,11 +2087,11 @@ fn streamScan(
             st.mutex.unlock();
             for (threads[0..spawned]) |t| t.join();
             spawned = 0;
-            try finishScan(allocator, data, expected, num_threads, template, json, any, left, if (written) |*w| w else null, output_file);
+            try finishScan(allocator, data, expected, num_threads, template, json, any, skip, left, if (written) |*w| w else null, output_file);
             return;
         }
         expected = end;
-        if (written) |*w| try w.keepNew(c, left) else if (c.rows > left) try c.cutTo(left);
+        try cutChunk(c, if (written) |*w| w else null, &skip, left);
         left -= c.rows;
         const out = c.output_buf.items;
         if (out.len > 0) {
@@ -2272,7 +2113,8 @@ fn streamScan(
 /// The rest of streamScan's file, from the record start `from`: one chunk
 /// per worker, checked and run again until every hand-off holds
 /// (csv.ChunkPlan.acceptWorkers), each chunk's output held until then.
-/// `any_before`: JSON objects were already written. `limit`: rows to write.
+/// `any_before`: JSON objects were already written. `limit`: rows to write,
+/// after `offset`.
 fn finishScan(
     allocator: Allocator,
     data: []const u8,
@@ -2281,6 +2123,7 @@ fn finishScan(
     template: WorkerContext,
     json: bool,
     any_before: bool,
+    offset: usize,
     limit: usize,
     written: ?*WrittenRows,
     output_file: std.fs.File,
@@ -2311,10 +2154,11 @@ fn finishScan(
         if (try plan.acceptWorkers(contexts)) break;
     }
     var any = any_before;
+    var skip = offset;
     var left = limit;
     for (contexts) |*c| {
         if (left == 0) break;
-        if (written) |w| try w.keepNew(c, left) else if (c.rows > left) try c.cutTo(left);
+        try cutChunk(c, written, &skip, left);
         left -= c.rows;
         if (c.output_buf.items.len == 0) continue;
         if (json) try output_file.writeAll(if (any) ",\n" else "[\n");
@@ -2322,6 +2166,16 @@ fn finishScan(
         any = true;
     }
     if (json) try output_file.writeAll(if (any) "\n]\n" else "[]\n");
+}
+
+/// Leave in `c`, the next chunk in file order, only the rows to write: new
+/// ones with DISTINCT (`written`), after the first `skip.*`, which it counts
+/// down, and at most `limit`.
+fn cutChunk(c: *WorkerContext, written: ?*WrittenRows, skip: *usize, limit: usize) !void {
+    if (written) |w| return w.keepNew(c, skip, limit);
+    const skipped = @min(skip.*, c.rows);
+    try c.cutTo(skipped, limit);
+    skip.* -= skipped;
 }
 
 fn workerThread(ctx: *WorkerContext) void {
@@ -2390,6 +2244,10 @@ fn processFields(
         }
     }
 
+    if (ctx.skip > 0) {
+        ctx.skip -= 1;
+        return;
+    }
     if (ctx.rows == ctx.max_rows) return error.RowLimit;
     if (ctx.rows > 0) try ctx.output_buf.appendSlice(ctx.allocator, ctx.separator());
     ctx.rows += 1;
@@ -2446,8 +2304,8 @@ fn processChunk(ctx: *WorkerContext) !void {
     // pread calls. Avoids mmap page-fault serialization on macOS for large files —
     // concurrent pread calls on the same file hit separate kernel I/O channels,
     // letting all cores read in parallel instead of queuing at the page-fault handler.
-    const file = try std.fs.cwd().openFile(ctx.file_path, .{});
-    defer file.close();
+    const file = ctx.preopened orelse try std.fs.cwd().openFile(ctx.file_path, .{});
+    defer if (ctx.preopened == null) file.close();
 
     const IO_BUF: usize = 2 * 1024 * 1024;
     const io_buf = try arena_alloc.alloc(u8, IO_BUF);

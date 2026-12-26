@@ -826,6 +826,11 @@ pub fn isWriteStatement(sql: []const u8) bool {
 /// headers turn it back into a space (#280).
 pub const ident_space: u8 = 0x1F;
 
+/// Whether a FROM names standard input.
+pub fn isStdin(path: []const u8) bool {
+    return std.mem.eql(u8, path, "-") or std.mem.eql(u8, path, "stdin");
+}
+
 /// Lowercase a header name into `dst` (same length) with spaces mapped to
 /// ident_space, so it matches a quoted identifier from the query.
 pub fn normalizeHeaderName(dst: []u8, src: []const u8) void {
@@ -2095,7 +2100,7 @@ fn parseModComparison(allocator: Allocator, input: []const u8, mod_idx: usize) !
                 .operator = operator,
                 .value = try allocator.dupe(u8, value_str),
                 // Deliberately left null: every WHERE fast-path call site in
-                // engine.zig/mmap_engine.zig/parallel_mmap.zig branches on
+                // engine.zig/parallel_mmap.zig branches on
                 // `if (comp.numeric_value) |threshold|` for its own inline
                 // numeric switch and only falls back to compareValues() in
                 // the else branch. Leaving this null routes mod comparisons

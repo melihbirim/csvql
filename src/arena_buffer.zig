@@ -1,4 +1,4 @@
-/// arena_buffer.zig — shared growable byte buffer used by engine.zig and mmap_engine.zig.
+/// arena_buffer.zig — growable byte buffer used by engine.zig.
 const std = @import("std");
 const csv = @import("csv.zig");
 const Allocator = std.mem.Allocator;

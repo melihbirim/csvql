@@ -1,54 +1,49 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const csv = @import("csv.zig");
 const simd = @import("simd.zig");
 
-/// High-performance bulk CSV reader - optimized for speed over RFC 4180 compliance
-/// Assumes: no quoted fields with embedded newlines/commas
+/// Reads a file or a pipe record by record, from front to back. The memory it
+/// takes is a buffer that holds the longest record.
 pub const BulkCsvReader = struct {
     file: std.fs.File,
     allocator: Allocator,
-    delimiter: u8,
+    delimiter: u8 = ',',
     buffer: []u8,
-    buffer_pos: usize,
-    buffer_len: usize,
-    eof: bool,
-    line_start: usize,
+    /// buffer[at..len] is read from the file and not yet returned.
+    at: usize = 0,
+    len: usize = 0,
+    eof: bool = false,
+    /// Nothing is read yet: a byte order mark may come.
+    at_start: bool = true,
     /// Skip blank lines (empty, or a lone \r), as DuckDB does in a file
     /// with more than one column: csv.blankLineIsRow. The caller sets it
     /// once it has read the header. Off, a blank line is one empty field.
     skip_blank: bool = false,
-    // Zero-copy field splitting: a fixed array for rows of up to 256 fields,
-    // a reused growable list for wider ones.
+    /// The line the record last read starts on, from 1.
+    line: usize = 0,
+    /// The line the next one does.
+    next_line: usize = 1,
+    fields: [max_positions + 1][]const u8 = undefined,
+    /// For rows of more fields than that.
     splitter: simd.FieldSplitter,
-    // Scratch arena for the rare field that contains an escaped "" quote pair
-    // and needs unescaping (parseCSVFieldsStatic returns those unescaped —
-    // see issue #89). Reset every call instead of freed per-field, since the
-    // common case allocates nothing at all.
+    /// The fields with an escaped "" quote pair of the record last read.
     unescape_arena: std.heap.ArenaAllocator,
 
-    pub fn init(allocator: Allocator, file: std.fs.File) !BulkCsvReader {
-        // Skip a leading UTF-8 BOM (Excel's "CSV UTF-8" export writes one) so
-        // it doesn't glue onto the first header name and break column lookup
-        // for that column (issue #103).
-        var bom_probe: [3]u8 = undefined;
-        const probe_n = file.pread(&bom_probe, 0) catch 0;
-        if (probe_n == 3 and std.mem.eql(u8, &bom_probe, "\xEF\xBB\xBF")) {
-            try file.seekTo(3);
-        } else {
-            try file.seekTo(0);
-        }
+    const max_positions = 256;
 
-        // Allocate 2MB buffer for bulk reading - fewer syscalls
-        const buffer = try allocator.alloc(u8, 2 * 1024 * 1024);
-        return BulkCsvReader{
+    /// Reads `file` from its start.
+    pub fn init(allocator: Allocator, file: std.fs.File) !BulkCsvReader {
+        try file.seekTo(0);
+        return initStream(allocator, file);
+    }
+
+    /// Reads `file`, which may be a pipe, from where it is.
+    pub fn initStream(allocator: Allocator, file: std.fs.File) !BulkCsvReader {
+        return .{
             .file = file,
             .allocator = allocator,
-            .delimiter = ',',
-            .buffer = buffer,
-            .buffer_pos = 0,
-            .buffer_len = 0,
-            .eof = false,
-            .line_start = 0,
+            .buffer = try allocator.alloc(u8, 2 * 1024 * 1024),
             .unescape_arena = std.heap.ArenaAllocator.init(allocator),
             .splitter = simd.FieldSplitter.init(allocator),
         };
@@ -60,295 +55,221 @@ pub const BulkCsvReader = struct {
         self.splitter.deinit();
     }
 
-    /// Find the absolute buffer index of the '\n' that ends the current CSV record,
-    /// skipping '\n' characters that appear inside quoted fields.
-    /// Returns null when no record-ending newline exists before `buffer_len`.
-    fn findRecordEnd(self: *BulkCsvReader) ?usize {
-        var i = self.line_start;
-        var in_quote = false;
-        var at_field_start = true;
-        while (i < self.buffer_len) {
-            const c = self.buffer[i];
-            if (in_quote) {
-                if (c == '"') {
-                    // "" inside a quoted field — escaped quote, stay in quoted mode
-                    if (i + 1 < self.buffer_len and self.buffer[i + 1] == '"') {
-                        i += 2;
-                        continue;
-                    }
-                    in_quote = false;
-                    at_field_start = false;
-                }
-                i += 1;
-                continue;
-            }
-            if (c == '"' and at_field_start) {
-                in_quote = true;
-                at_field_start = false;
-            } else if (c == self.delimiter) {
-                at_field_start = true;
-            } else if (c == '\n') {
-                return i;
-            } else {
-                at_field_start = false;
-            }
-            i += 1;
-        }
-        return null;
-    }
-
-    fn fillBuffer(self: *BulkCsvReader) !void {
+    /// Read more behind what is not yet returned, or set `eof`.
+    fn fill(self: *BulkCsvReader) !void {
         if (self.eof) return;
-
-        // If there's partial data at the end, move it to the start
-        if (self.line_start < self.buffer_len) {
-            const remaining = self.buffer_len - self.line_start;
-            std.mem.copyForwards(u8, self.buffer[0..remaining], self.buffer[self.line_start..self.buffer_len]);
-            self.buffer_len = remaining;
-            self.buffer_pos = remaining;
-            self.line_start = 0;
-        } else {
-            self.buffer_len = 0;
-            self.buffer_pos = 0;
-            self.line_start = 0;
-        }
-
-        // Fill the rest of the buffer
-        const bytes_read = try self.file.read(self.buffer[self.buffer_len..]);
-        self.buffer_len += bytes_read;
-        if (bytes_read == 0) {
-            self.eof = true;
+        const held = self.len - self.at;
+        // Still no end to a record that the last call already read more of:
+        // read as much again, as it is scanned again from its start.
+        const wanted = if (self.at == 0 and held > 0) 2 * held else held + 1;
+        if (self.at > 0) std.mem.copyForwards(u8, self.buffer[0..held], self.buffer[self.at..self.len]);
+        self.at = 0;
+        self.len = held;
+        if (wanted > self.buffer.len) self.buffer = try self.allocator.realloc(self.buffer, @max(wanted, 2 * self.buffer.len));
+        try self.readTo(wanted);
+        if (self.at_start) {
+            // Excel's "CSV UTF-8" begins with a byte order mark, which is not
+            // part of the first column's name (#103).
+            self.at_start = false;
+            try self.readTo(csv.bom.len);
+            if (std.mem.startsWith(u8, self.buffer[0..self.len], csv.bom)) self.at = csv.bom.len;
         }
     }
 
-    /// Read next CSV record using bulk operations
-    pub fn readRecord(self: *BulkCsvReader) !?[][]u8 {
+    /// Read until the buffer holds `wanted` bytes or the file ends.
+    fn readTo(self: *BulkCsvReader, wanted: usize) !void {
+        while (self.len < wanted and !self.eof) {
+            const n = try self.file.read(self.buffer[self.len..]);
+            self.len += n;
+            self.eof = n == 0;
+        }
+    }
+
+    /// The bytes ahead, without taking them: `records` records that are not
+    /// blank lines, or all there are. Good until the next call.
+    pub fn peek(self: *BulkCsvReader, records: usize) ![]const u8 {
+        var found: usize = 0;
+        var pos: usize = 0; // from `at`
         while (true) {
-            if (self.line_start >= self.buffer_len) {
-                try self.fillBuffer();
-                if (self.eof and self.buffer_len == 0) return null;
-                if (self.line_start >= self.buffer_len) return null;
-                continue;
+            const ahead = self.buffer[self.at..self.len];
+            while (found < records) {
+                const end = csv.findRecordEnd(ahead, pos, self.delimiter) orelse break;
+                if (std.mem.trimRight(u8, ahead[pos..end], "\r").len > 0) found += 1;
+                pos = end + 1;
             }
-
-            if (self.findRecordEnd()) |newline_abs| {
-                var line_end = newline_abs;
-                // Trim \r in \r\n endings
-                if (line_end > self.line_start and self.buffer[line_end - 1] == '\r') {
-                    line_end -= 1;
-                }
-                const line = self.buffer[self.line_start..line_end];
-                self.line_start = newline_abs + 1;
-                if (self.skip_blank and line.len == 0) continue;
-                return try self.parseLine(line);
-            } else {
-                if (self.eof) {
-                    if (self.line_start < self.buffer_len) {
-                        var line = self.buffer[self.line_start..self.buffer_len];
-                        self.line_start = self.buffer_len;
-                        // A last line without a newline loses a trailing \r
-                        // as the others do.
-                        if (line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-                        if (self.skip_blank and line.len == 0) continue;
-                        return try self.parseLine(line);
-                    }
-                    return null;
-                }
-                try self.fillBuffer();
-                if (self.eof and self.line_start >= self.buffer_len) return null;
-            }
+            if (found == records) return ahead[0..pos];
+            if (self.eof) return ahead;
+            try self.fill();
         }
     }
 
-    /// Zero-copy read - returns slices directly into the read buffer.
-    /// Returned data is only valid until the next readRecordSlices() call.
-    /// No allocations are performed (uses pre-allocated field buffer).
+    /// The next record's fields, unquoted, or null at the end. They are good
+    /// until the next call.
     pub fn readRecordSlices(self: *BulkCsvReader) !?[]const []const u8 {
         while (true) {
-            if (self.line_start >= self.buffer_len) {
-                try self.fillBuffer();
-                if (self.eof and self.buffer_len == 0) return null;
-                if (self.line_start >= self.buffer_len) return null;
+            if (self.at == self.len) {
+                if (self.eof) return null;
+                try self.fill();
                 continue;
             }
+            const data = self.buffer[0..self.len];
+            const start = self.at;
+            var positions: [max_positions]usize = undefined;
+            const scan = simd.scanRecordFused(data, start, self.delimiter, &positions);
+            const end = scan.end orelse if (self.eof) data.len else {
+                try self.fill();
+                continue;
+            };
+            self.at = @min(end + 1, self.len);
+            var line = data[start..end];
+            self.line = self.next_line;
+            self.next_line += 1;
+            if (scan.had_quote) self.next_line += std.mem.count(u8, line, "\n");
+            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+            if (self.skip_blank and line.len == 0) continue;
 
-            if (self.findRecordEnd()) |newline_abs| {
-                var line_end = newline_abs;
-                if (line_end > self.line_start and self.buffer[line_end - 1] == '\r') {
-                    line_end -= 1;
-                }
-                const line = self.buffer[self.line_start..line_end];
-                self.line_start = newline_abs + 1;
-                if (self.skip_blank and line.len == 0) continue;
-                return try self.parseLineSlices(line);
-            } else {
-                if (self.eof) {
-                    if (self.line_start < self.buffer_len) {
-                        var line = self.buffer[self.line_start..self.buffer_len];
-                        self.line_start = self.buffer_len;
-                        // A last line without a newline loses a trailing \r
-                        // as the others do.
-                        if (line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-                        if (self.skip_blank and line.len == 0) continue;
-                        return try self.parseLineSlices(line);
-                    }
-                    return null;
-                }
-                try self.fillBuffer();
-                if (self.eof and self.line_start >= self.buffer_len) return null;
+            if (scan.comma_count == max_positions) {
+                // As many positions as there is room for: maybe not all.
+                const fields = try self.splitter.splitWide(line, self.delimiter);
+                self.unescape(line, fields);
+                return fields;
             }
+            const commas = positions[0..scan.comma_count];
+            if (scan.had_quote) {
+                const fields = simd.fieldsFromPositions(line, start, commas, &self.fields);
+                self.unescape(line, fields);
+                return fields;
+            }
+            var from = start;
+            for (commas, 0..) |p, i| {
+                self.fields[i] = data[from..p];
+                from = p + 1;
+            }
+            self.fields[commas.len] = data[from .. start + line.len];
+            return self.fields[0 .. commas.len + 1];
         }
     }
 
-    /// Parse a line into fields. Zero-copy for the common case; a field
-    /// containing an escaped `""` pair gets unescaped into the reader's
-    /// scratch arena (reset here, so no per-field free is needed).
-    /// Quote-aware: quoted fields have their surrounding `"` stripped.
-    fn parseLineSlices(self: *BulkCsvReader, line: []const u8) ![]const []const u8 {
+    fn unescape(self: *BulkCsvReader, line: []const u8, fields: [][]const u8) void {
         _ = self.unescape_arena.reset(.retain_capacity);
-        const fields = try self.splitter.split(line, self.delimiter);
         simd.unescapeSplitFields(self.unescape_arena.allocator(), line, fields);
-        return fields;
     }
 
-    fn parseLine(self: *BulkCsvReader, line: []const u8) ![][]u8 {
-        var fields = std.ArrayList([]u8){};
+    /// The next record, to keep: freeRecord.
+    pub fn readRecord(self: *BulkCsvReader) !?[][]u8 {
+        const fields = try self.readRecordSlices() orelse return null;
+        const record = try self.allocator.alloc([]u8, fields.len);
+        var n: usize = 0;
         errdefer {
-            for (fields.items) |field| self.allocator.free(field);
-            fields.deinit(self.allocator);
+            for (record[0..n]) |f| self.allocator.free(f);
+            self.allocator.free(record);
         }
-
-        if (std.mem.indexOfScalar(u8, line, '"') == null) {
-            // Fast path: no quotes — split by delimiter and dupe
-            var iter = std.mem.splitScalar(u8, line, self.delimiter);
-            while (iter.next()) |field| {
-                try fields.append(self.allocator, try self.allocator.dupe(u8, field));
-            }
-            return try fields.toOwnedSlice(self.allocator);
+        for (fields, record) |f, *r| {
+            r.* = try self.allocator.dupe(u8, f);
+            n += 1;
         }
-
-        // Quote-aware path: strip surrounding quotes and unescape "" → "
-        var i: usize = 0;
-        while (true) {
-            if (i < line.len and line[i] == '"') {
-                i += 1; // skip opening quote
-                var field_buf = std.ArrayList(u8){};
-                defer field_buf.deinit(self.allocator);
-                while (i < line.len) {
-                    const c = line[i];
-                    if (c == '"') {
-                        i += 1;
-                        if (i < line.len and line[i] == '"') {
-                            try field_buf.append(self.allocator, '"');
-                            i += 1;
-                        } else break; // end of quoted region
-                    } else {
-                        try field_buf.append(self.allocator, c);
-                        i += 1;
-                    }
-                }
-                while (i < line.len and line[i] != self.delimiter) : (i += 1) {}
-                try fields.append(self.allocator, try field_buf.toOwnedSlice(self.allocator));
-            } else {
-                const start = i;
-                while (i < line.len and line[i] != self.delimiter) : (i += 1) {}
-                try fields.append(self.allocator, try self.allocator.dupe(u8, line[start..i]));
-            }
-            if (i >= line.len or line[i] != self.delimiter) break;
-            i += 1; // consume delimiter
-        }
-        return try fields.toOwnedSlice(self.allocator);
+        return record;
     }
 
     /// Free a record returned by readRecord
     pub fn freeRecord(self: *BulkCsvReader, record: [][]u8) void {
-        for (record) |field| {
-            self.allocator.free(field);
-        }
+        for (record) |field| self.allocator.free(field);
         self.allocator.free(record);
     }
 };
 
-test "parseLineSlices splits a row of more than 256 fields" {
-    // Construct a CSV line with 257 comma-separated fields: "a,a,a,...,a"
-    var line_buf: [257 * 2]u8 = undefined;
-    var pos: usize = 0;
-    for (0..257) |i| {
-        line_buf[pos] = 'a';
-        pos += 1;
-        if (i < 256) {
-            line_buf[pos] = ',';
-            pos += 1;
+/// The records of `data`, read from a pipe that gives it in pieces, each field
+/// followed by `|` and each record by a newline.
+fn readPieces(gpa: Allocator, data: []const u8, piece: usize, skip_blank: bool, peeked: usize) ![]u8 {
+    const fds = try std.posix.pipe();
+    const out = std.fs.File{ .handle = fds[0] };
+    defer out.close();
+    const Feed = struct {
+        fn run(fd: std.posix.fd_t, bytes: []const u8, n: usize) void {
+            const in = std.fs.File{ .handle = fd };
+            defer in.close();
+            var i: usize = 0;
+            while (i < bytes.len) : (i += n) in.writeAll(bytes[i..@min(i + n, bytes.len)]) catch return;
+        }
+    };
+    const feeder = try std.Thread.spawn(.{}, Feed.run, .{ fds[1], data, piece });
+    defer feeder.join();
+    var reader = try BulkCsvReader.initStream(gpa, out);
+    defer reader.deinit();
+    reader.skip_blank = skip_blank;
+    if (peeked > 0) {
+        const ahead = try reader.peek(peeked);
+        const at: usize = if (std.mem.startsWith(u8, data, csv.bom)) csv.bom.len else 0;
+        try std.testing.expect(std.mem.startsWith(u8, data[at..], ahead));
+        if (at + ahead.len < data.len) {
+            // Whole records, as many as asked for.
+            var n: usize = 0;
+            var it: usize = 0;
+            while (csv.findRecordEnd(ahead, it, ',')) |end| : (it = end + 1) {
+                if (end > it and !std.mem.eql(u8, ahead[it..end], "\r")) n += 1;
+            }
+            try std.testing.expectEqual(ahead.len, it);
+            try std.testing.expectEqual(peeked, n);
         }
     }
-
-    var reader: BulkCsvReader = undefined;
-    reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer reader.unescape_arena.deinit();
-    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
-    defer reader.splitter.deinit();
-    reader.delimiter = ',';
-    const fields = try reader.parseLineSlices(line_buf[0..pos]);
-    try std.testing.expectEqual(@as(usize, 257), fields.len);
-    for (fields) |f| try std.testing.expectEqualStrings("a", f);
-}
-
-test "parseLineSlices returns exactly 256 fields for a 256-column row" {
-    // 256 fields = 255 commas + last field, all within limit
-    var line_buf: [256 * 2]u8 = undefined;
-    var pos: usize = 0;
-    for (0..256) |i| {
-        line_buf[pos] = 'a';
-        pos += 1;
-        if (i < 255) {
-            line_buf[pos] = ',';
-            pos += 1;
+    var got: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer got.deinit(gpa);
+    while (try reader.readRecordSlices()) |fields| {
+        for (fields) |f| {
+            try got.appendSlice(gpa, f);
+            try got.append(gpa, '|');
         }
+        try got.append(gpa, '\n');
     }
-
-    var reader: BulkCsvReader = undefined;
-    reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer reader.unescape_arena.deinit();
-    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
-    defer reader.splitter.deinit();
-    reader.delimiter = ',';
-    const fields = try reader.parseLineSlices(line_buf[0..pos]);
-    try std.testing.expectEqual(@as(usize, 256), fields.len);
+    return got.toOwnedSlice(gpa);
 }
 
-test "parseLineSlices: single field with no delimiter" {
-    var reader: BulkCsvReader = undefined;
-    reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer reader.unescape_arena.deinit();
-    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
-    defer reader.splitter.deinit();
-    reader.delimiter = ',';
-    const fields = try reader.parseLineSlices("onlyvalue");
-    try std.testing.expectEqual(@as(usize, 1), fields.len);
-    try std.testing.expectEqualStrings("onlyvalue", fields[0]);
+test "a pipe's records do not depend on the pieces it gives" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const data = "\xEF\xBB\xBFid,t\r\n1,\"a \"\"b\"\", c\"\n\n2,\"two\nlines\"\r\n\r\n3,\n,\n4,x\r";
+    const want = "id|t|\n1|a \"b\", c|\n2|two\nlines|\n3||\n||\n4|x|\n";
+    for ([_]usize{ 1, 2, 3, 7, data.len }) |piece| for ([_]usize{ 0, 1, 4, 100 }) |peeked| {
+        const got = try readPieces(gpa, data, piece, true, peeked);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    };
+    const got = try readPieces(gpa, "a\n\nb", 1, false, 0);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("a|\n|\nb|\n", got);
+    const none = try readPieces(gpa, "", 1, false, 3);
+    defer gpa.free(none);
+    try std.testing.expectEqualStrings("", none);
 }
 
-test "parseLineSlices: empty line returns one empty field" {
-    var reader: BulkCsvReader = undefined;
-    reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer reader.unescape_arena.deinit();
-    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
-    defer reader.splitter.deinit();
-    reader.delimiter = ',';
-    const fields = try reader.parseLineSlices("");
-    try std.testing.expectEqual(@as(usize, 1), fields.len);
-    try std.testing.expectEqualStrings("", fields[0]);
-}
-
-test "parseLineSlices: custom tab delimiter" {
-    var reader: BulkCsvReader = undefined;
-    reader.unescape_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer reader.unescape_arena.deinit();
-    reader.splitter = simd.FieldSplitter.init(std.testing.allocator);
-    defer reader.splitter.deinit();
-    reader.delimiter = '\t';
-    const fields = try reader.parseLineSlices("col1\tcol2\tcol3");
-    try std.testing.expectEqual(@as(usize, 3), fields.len);
-    try std.testing.expectEqualStrings("col1", fields[0]);
-    try std.testing.expectEqualStrings("col3", fields[2]);
+test "a record longer than the buffer, and rows of 256 fields and more" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    // The reader took such a record for the end of the file: the rows after it
+    // were lost.
+    const gpa = std.testing.allocator;
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(gpa);
+    var want: std.ArrayListUnmanaged(u8) = .empty;
+    defer want.deinit(gpa);
+    try data.appendSlice(gpa, "1,\"");
+    try data.appendNTimes(gpa, 'x', 5 << 20);
+    try data.appendSlice(gpa, "\n\"\n2,b\n");
+    try want.appendSlice(gpa, "1|");
+    try want.appendNTimes(gpa, 'x', 5 << 20);
+    try want.appendSlice(gpa, "\n|\n2|b|\n");
+    for ([_]usize{ 255, 256, 257, 258, 1000 }) |n| for ([_][]const u8{ "f", "\"g\"" }) |f| {
+        for (0..n) |i| {
+            if (i > 0) try data.append(gpa, ',');
+            try data.appendSlice(gpa, f);
+            try want.appendSlice(gpa, std.mem.trim(u8, f, "\""));
+            try want.append(gpa, '|');
+        }
+        try data.append(gpa, '\n');
+        try want.append(gpa, '\n');
+    };
+    for ([_]usize{ 0, 1, 2 }) |peeked| {
+        const got = try readPieces(gpa, data.items, 100_000, true, peeked);
+        defer gpa.free(got);
+        try std.testing.expect(std.mem.eql(u8, want.items, got));
+    }
 }
