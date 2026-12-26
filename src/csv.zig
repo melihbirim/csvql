@@ -311,7 +311,7 @@ test "findRecordEndPrefixXor agrees with the scalar path or declines" {
 /// UTF-8 byte order mark. Excel's "CSV UTF-8" export writes one at the very
 /// start of the file; left in place it glues onto the first header name and
 /// breaks every lookup for that column (issue #103).
-const bom = "\xEF\xBB\xBF";
+pub const bom = "\xEF\xBB\xBF";
 
 pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Options) !MmapHeader {
     const bom_len: usize = if (std.mem.startsWith(u8, data, bom)) bom.len else 0;

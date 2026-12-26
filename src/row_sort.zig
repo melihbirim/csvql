@@ -404,12 +404,12 @@ pub const Row = struct {
 // A length in a row is one byte, or, from `long_len` up, that and 4 more.
 const long_len = 255;
 
-fn lenSize(n: usize) usize {
+pub fn lenSize(n: usize) usize {
     return if (n < long_len) 1 else 5;
 }
 
 /// Write `v`'s length and bytes to `buf`; how many bytes that took.
-fn putText(buf: []u8, v: []const u8) usize {
+pub fn putText(buf: []u8, v: []const u8) usize {
     const n = lenSize(v.len);
     if (n == 1) {
         buf[0] = @intCast(v.len);
@@ -422,7 +422,7 @@ fn putText(buf: []u8, v: []const u8) usize {
 }
 
 /// The value putText wrote at `p`, and `p` moved past it.
-fn takeText(p: *[*]const u8) []const u8 {
+pub fn takeText(p: *[*]const u8) []const u8 {
     const short = p.*[0];
     const len: usize = if (short < long_len) short else std.mem.readInt(u32, p.*[1..5], .little);
     const v = p.*[lenSize(len)..][0..len];
