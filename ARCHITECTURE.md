@@ -138,7 +138,7 @@ Each worker serialises its matching rows into a private `std.ArrayList(u8)` byte
 Workers collect `[][]const u8` row slices into a private `std.ArrayList`. The main thread iterates them in order, applies `DISTINCT` dedup (via `std.StringHashMap`) and `LIMIT` counting, then writes via the shared `RecordWriter`.
 
 **ORDER BY path:**  
-Workers build `SortLine{numeric_key, sort_key, line}` entries instead of output rows. After all workers finish, entries are merged into a single `fast_sort.SortKey` array and sorted with `fast_sort.sortEntries` (radix sort or top-K heap, depending on whether `LIMIT` is set). Only the top-K lines are re-parsed for SELECT column extraction.
+A `LIMIT` keeps the best rows in a heap per worker. A full sort keeps a fixed-size entry per row where every key is a number (`multiKeySortK`), else a row of key values (`rowSort`, `src/row_sort.zig`); each worker sorts its own and the runs are merged on all threads, part by part, straight into the output. Where the output is narrow, or `WHERE` leaves few rows, their output is kept too, so the scan gives the file's pages back. CSV and JSON take the same path (`csv.RecordWriter.appendRecord`).
 
 **LIMIT guard:**  
 If `LIMIT ≤ 100 000` and there is no `ORDER BY`, the parallel engine is **skipped** and the sequential tier is used instead. Reading 100 000 rows sequentially is faster than the thread-spawn overhead plus the full-file mmap.

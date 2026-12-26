@@ -1183,12 +1183,13 @@ fn resolveOrderRawIdx(
     return null;
 }
 
-/// ORDER BY on several keys, or with functions in SELECT, into CSV. Up to max_multi_keys numeric columns are sorted as
-/// fixed-size entries, all else as rows (rowSort). For the entries each worker stores fixed-size entries (fast_sort.MultiKeyEntry) and
-/// radix-sorts them; the runs are merged in file order, so tied rows keep
-/// file order, as the sequential engine's stable sort does. Returns
-/// error.MultiKeyFallback, before writing any row, for a query or a value
-/// this path does not take; the caller then runs the sequential engine.
+/// ORDER BY on several keys, or with functions in SELECT. Up to max_multi_keys
+/// numeric columns are sorted as fixed-size entries (fast_sort.MultiKeyEntry),
+/// all else as rows (rowSort). Each worker sorts its own; the runs are merged
+/// in file order, so tied rows keep file order, as the sequential engine's
+/// stable sort does. Returns error.MultiKeyFallback, before writing any row,
+/// for a query this path does not take; the caller then runs the sequential
+/// engine.
 fn executeMultiKeySort(
     allocator: Allocator,
     query: parser.Query,
@@ -1263,7 +1264,7 @@ fn executeMultiKeySort(
     }
 }
 
-/// ORDER BY on any keys, into CSV: each worker keeps its rows that pass
+/// ORDER BY on any keys: each worker keeps its rows that pass
 /// WHERE (RowRun) and sorts them; the runs are merged in parallel
 /// (row_sort.writeMergedRuns), earlier chunks first on ties, so tied rows
 /// keep file order. Rows sort as the sequential engine's MultiKeyCtx sorts
