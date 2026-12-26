@@ -8,7 +8,7 @@ Full syntax reference and runnable examples for every SQL feature csvql supports
 | ------------- | ----------------------------------------------------------------------- |
 | **SELECT**    | `SELECT col1, col2` or `SELECT *`                                       |
 | **AS alias**  | `SELECT expr AS alias` — rename any column or expression in output; `AS` is optional (`SELECT expr alias` also works) |
-| **DISTINCT**  | `SELECT DISTINCT col1, col2` — deduplicates output rows                 |
+| **DISTINCT**  | `SELECT DISTINCT col1, col2` — deduplicates output rows, in no fixed order. `SELECT DISTINCT *` removes repeated rows and keeps the order of the file |
 | **Input files** | `.csv`, `.tsv` and `.xlsx`. The delimiter is `,` unless you pass `-d`, so a TSV needs `-d '\t'`; the file extension does not pick it. `.xlsx` reads the first worksheet only, entirely in memory: formulas give their saved value, dates come out as `YYYY-MM-DD`. Other sheets, `.xls` and `.xlsb` are not supported |
 | **FROM**      | `FROM 'file.csv'` or `FROM -` (stdin); optional table alias — `FROM 'file.csv' AS t` or bare `FROM 'file.csv' t`, reference columns as `t.col` |
 | **WHERE**     | `=`, `!=`, `>`, `>=`, `<`, `<=`. An unquoted number compares numerically when the field parses as a number, so `code = 7` matches `7`, `007` and `7.0`. A single-quoted literal is text for `=` and `!=`: `code = '007'` matches only `007`. `<`, `>`, `<=`, `>=` and `BETWEEN` compare numerically whenever both sides parse, quoted or not, so `salary > '50000'` is a numeric comparison |
@@ -121,6 +121,9 @@ csvql "SELECT product, COUNT(*) AS total, SUM(CASE WHEN status = 'returned' THEN
 # DISTINCT
 csvql "SELECT DISTINCT city FROM 'data.csv' ORDER BY city"
 csvql "SELECT DISTINCT city, department FROM 'data.csv'"
+
+# Remove repeated rows from a file
+csvql "SELECT DISTINCT * FROM 'data.csv'" > unique.csv
 
 # DISTINCT with WHERE
 csvql "SELECT DISTINCT department FROM 'data.csv' WHERE salary > 100000"
