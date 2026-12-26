@@ -554,6 +554,10 @@ pub const CsvWriter = struct {
     }
 
     pub fn writeToBuffer(self: *CsvWriter, data: []const u8) !void {
+        if (data.len >= self.buffer.len) {
+            try self.flush();
+            return self.file.writeAll(data);
+        }
         var remaining = data;
         while (remaining.len > 0) {
             const space_left = self.buffer.len - self.buffer_pos;
@@ -1213,6 +1217,37 @@ pub const RecordWriter = struct {
     pub fn writeRecord(self: *RecordWriter, fields: []const []const u8) !void {
         if (self.json) |*j| return j.writeRecord(&self.csv, fields);
         try self.csv.writeRecord(fields);
+    }
+
+    /// writeRecord into `out`, for writeChunk: the same bytes, by a thread that
+    /// does not have the writer.
+    pub fn appendRecord(self: *const RecordWriter, out: *std.ArrayList(u8), allocator: Allocator, fields: []const []const u8) !void {
+        const j = if (self.json) |*j| j else return appendCsvRecord(out, allocator, fields, self.csv.delimiter);
+        try out.appendSlice(allocator, if (j.mode == .json) ",\n{" else "{");
+        for (j.header_key_fragments, fields, 0..) |key, v, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, key);
+            if (isJsonNumber(v)) {
+                try out.appendSlice(allocator, v);
+            } else {
+                try out.append(allocator, '"');
+                try appendJsonEscapedToList(out, allocator, v);
+                try out.append(allocator, '"');
+            }
+        }
+        try out.appendSlice(allocator, if (j.mode == .json) "}" else "}\n");
+    }
+
+    /// Write whole records made by appendRecord.
+    pub fn writeChunk(self: *RecordWriter, records: []const u8) !void {
+        if (records.len == 0) return;
+        var rest = records;
+        if (self.json) |*j| if (j.mode == .json and j.first_record) {
+            j.first_record = false;
+            try self.csv.writeToBuffer("[");
+            rest = records[1..]; // no comma before the first
+        };
+        try self.csv.writeToBuffer(rest);
     }
 
     /// Write a pre-formatted line directly.

@@ -94,6 +94,20 @@ pub const Row = struct {
         return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
     }
 
+    /// A key's value as a number for a sort that compares values only where
+    /// these are equal: fastKey's, and after every number for a value of a
+    /// number key that is not one.
+    pub fn sortCode(k: Key, v: []const u8) u64 {
+        const f = fastKey(k, v);
+        if (f.ok) return f.v;
+        return if (k.order == .desc) 1 else std.math.maxInt(u64) - 1;
+    }
+
+    /// sortCode of a value whose text is that of the number `v`.
+    pub fn numberCode(k: Key, v: f64) u64 {
+        return fast_sort.multiKeyValue(if (std.math.isNan(v)) std.math.inf(f64) else v, k.order == .desc);
+    }
+
     /// Bytes of the blob's prefix part for `n` keys.
     fn headLen(n: usize) usize {
         return 9 * (@as(usize, @min(n, fast_keys)) -| inline_keys);
@@ -215,10 +229,10 @@ pub const Row = struct {
         return f.ok and self.prefix(0).ok and f.v > self.prefix(0).v;
     }
 
-    /// firstKeyBefore for a value whose text is that of the finite number `v`.
+    /// firstKeyBefore for a value whose text is that of the number `v`.
     pub fn firstKeyBeforeNumber(self: Row, keys: []const Key, v: f64) bool {
         if (keys[0].text or !self.prefix(0).ok) return false;
-        return fast_sort.multiKeyValue(v, keys[0].order == .desc) > self.prefix(0).v;
+        return numberCode(keys[0], v) > self.prefix(0).v;
     }
 
     /// Key `i`'s value, written to `buf` if only its code holds it.
@@ -275,7 +289,7 @@ pub const Row = struct {
         return valueOrder(keys[i], a.key(keys, i, &at), b.key(keys, i, &bt));
     }
 
-    fn valueOrder(k: Key, av: []const u8, bv: []const u8) std.math.Order {
+    pub fn valueOrder(k: Key, av: []const u8, bv: []const u8) std.math.Order {
         if ((av.len == 0) != (bv.len == 0)) return if ((av.len == 0) == k.nulls_first) .lt else .gt;
         if (av.len == 0) return .eq;
         const an = if (k.text) std.math.nan(f64) else simd.sortNumber(av);
@@ -560,6 +574,8 @@ pub const PartTurns = struct {
     mutex: std.Thread.Mutex = .{},
     moved: std.Thread.Condition = .{},
     writing: usize = 0,
+    /// Output rows of the parts written, for whoever has the turn.
+    rows: usize = 0,
     failed: bool = false,
 
     pub fn take(self: *PartTurns, parts: usize) ?usize {
@@ -568,7 +584,7 @@ pub const PartTurns = struct {
     }
 
     /// Wait until part `p` is the one to write. False if an earlier part
-    /// failed: nothing more is written.
+    /// failed or was the last to write: nothing more is written.
     pub fn wait(self: *PartTurns, p: usize) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -613,6 +629,12 @@ pub const Keeper = struct {
     pub fn past(self: *const Keeper, v: []const u8) bool {
         const w = self.worst orelse return false;
         return w.firstKeyBefore(self.keys, v);
+    }
+
+    /// past, for a value whose text is that of the number `v`.
+    pub fn pastNumber(self: *const Keeper, v: f64) bool {
+        const w = self.worst orelse return false;
+        return w.firstKeyBeforeNumber(self.keys, v);
     }
 
     /// Row.initRest's arguments.
@@ -720,6 +742,10 @@ pub const Window = struct {
     pub fn init(offset: i64, limit: i64) Window {
         const start: usize = @intCast(@max(offset, 0));
         return .{ .start = start, .end = if (limit < 0) std.math.maxInt(usize) else start +| @as(usize, @intCast(limit)) };
+    }
+
+    pub fn isAll(w: Window) bool {
+        return w.start == 0 and w.end == all.end;
     }
 
     /// The part of `n` rows, the first of them row `at` of the result, that

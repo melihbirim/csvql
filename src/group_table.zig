@@ -381,227 +381,275 @@ pub const Shards = struct {
     }
 };
 
-/// A group in a sort: its key's code (TextCode), so that most comparisons read
-/// nothing else, and its row. A key's first 8 bytes, which were here before,
-/// are the same for a day's timestamps: `GROUP BY sold_at` with 13M groups took
-/// 3.4 s, half of it comparing keys.
-pub const Entry = struct {
-    /// The code, as fast_sort's radix sort wants it.
-    keys: [1]u64,
-    row: Row,
+/// The byte order of the groups' keys, for Parts.
+pub const ByKey = struct {
+    code: *const TextCode = undefined,
 
-    fn init(row: Row, code: *const TextCode) Entry {
-        return .{ .keys = .{code.code(keyOf(row)).n}, .row = row };
+    pub const codes = 1;
+
+    pub fn fit(orders: []ByKey, a: Allocator, rows: []const Row) !void {
+        const keys = try a.alloc([]const u8, rows.len);
+        for (rows, keys) |row, *k| k.* = keyOf(row);
+        const code = try a.create(TextCode);
+        code.* = try TextCode.fit(a, keys);
+        for (orders) |*o| o.code = code;
     }
 
-    /// Byte order of the keys, which the codes agree with; equal codes
-    /// compare the whole keys.
-    fn lessThan(_: void, a: Entry, b: Entry) bool {
-        if (a.keys[0] != b.keys[0]) return a.keys[0] < b.keys[0];
-        return std.mem.order(u8, keyOf(a.row), keyOf(b.row)) == .lt;
+    pub fn check(_: *ByKey, _: Row) !void {}
+
+    pub inline fn codesOf(self: *ByKey, row: Row) ![1]u64 {
+        return .{self.code.code(keyOf(row)).n};
+    }
+
+    pub fn lessThan(_: *ByKey, a: Row, b: Row) bool {
+        return std.mem.order(u8, keyOf(a), keyOf(b)) == .lt;
     }
 };
 
-/// The rows of some tables, cut into ranges of rising keys. A range is sorted
-/// when it is asked for (`sorted`), by the thread that needs it and in that
-/// core's cache, so there is no sort of the whole and no merge.
-pub const Parts = struct {
-    gpa: Allocator,
-    pages: Allocator,
-    entries: []Entry,
-    /// Part p is entries[starts[p]..starts[p + 1]].
-    starts: []usize,
+/// The rows of some tables, cut into ranges that rise in `Order`. A range is
+/// sorted when it is asked for (`sorted`), by the thread that needs it and in
+/// that core's cache, so there is no sort of the whole and no merge.
+///
+/// An Order gives a row `codes` numbers that sort as it does, compared one
+/// after the other (codesOf), so that most comparisons read nothing else, and
+/// compares two rows whose codes are all equal (lessThan), both of which `fit`
+/// prepares with some of the rows. `check` sees each row once. A key's first
+/// 8 bytes, which were here before codes, are the same for a day's
+/// timestamps: `GROUP BY sold_at` with 13M groups took 3.4 s, half of it
+/// comparing keys.
+pub fn Parts(comptime Order: type) type {
+    return struct {
+        gpa: Allocator,
+        pages: Allocator,
+        entries: []Entry,
+        /// Part p is entries[starts[p]..starts[p + 1]].
+        starts: []usize,
 
-    pub fn count(self: Parts) usize {
-        return self.starts.len - 1;
-    }
+        const Self = @This();
 
-    /// Part `p` in key order. Once for each part. `scratch` is the calling
-    /// thread's, kept from part to part.
-    pub fn sorted(self: Parts, p: usize, scratch: *std.ArrayListUnmanaged(Entry)) ![]const Entry {
-        const part = self.entries[self.starts[p]..self.starts[p + 1]];
-        if (part.len < 256) {
-            std.sort.pdq(Entry, part, {}, Entry.lessThan);
+        pub const Entry = struct {
+            /// The codes; fast_sort's radix sort reads the first.
+            keys: [Order.codes]u64,
+            row: Row,
+
+            fn init(row: Row, order: *Order) !Entry {
+                return .{ .keys = try order.codesOf(row), .row = row };
+            }
+
+            fn lessThan(order: *Order, a: Entry, b: Entry) bool {
+                for (a.keys, b.keys) |x, y| if (x != y) return x < y;
+                return order.lessThan(a.row, b.row);
+            }
+        };
+
+        pub fn count(self: Self) usize {
+            return self.starts.len - 1;
+        }
+
+        /// Part `p` in order. Once for each part. `scratch` and `order` are the
+        /// calling thread's, kept from part to part.
+        pub fn sorted(self: Self, p: usize, scratch: *std.ArrayListUnmanaged(Entry), order: *Order) ![]const Entry {
+            const part = self.entries[self.starts[p]..self.starts[p + 1]];
+            try scratch.resize(self.gpa, part.len);
+            sortBy(part, scratch.items, 0, order);
             return part;
         }
-        try scratch.resize(self.gpa, part.len);
-        fast_sort.radixSortFirstKeyScratch(Entry, part, scratch.items);
-        // Keys whose codes are equal are in no order yet.
-        var from: usize = 0;
-        for (1..part.len + 1) |i| {
-            if (i < part.len and part[i].keys[0] == part[from].keys[0]) continue;
-            if (i - from > 1) std.sort.pdq(Entry, part[from..i], {}, Entry.lessThan);
-            from = i;
-        }
-        return part;
-    }
 
-    pub fn deinit(self: Parts) void {
-        self.pages.free(self.entries);
-        self.gpa.free(self.starts);
-    }
-
-    /// Parts of about `part_len` rows. The tables' slots are given back, so
-    /// once for a table: the entries take the memory they leave.
-    pub fn init(gpa: Allocator, pages: Allocator, tables: []const *Table, part_len: usize, threads: usize) !Parts {
-        var total: usize = 0;
-        for (tables) |t| total += t.count;
-        const n_parts = @max(1, total / part_len);
-
-        // Rows for the codes and the parts' bounds. Slots are in hash order,
-        // so those at even steps are a random sample.
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var rows: std.ArrayListUnmanaged(Row) = .empty;
-        const wanted = 64 * @max(n_parts, 8);
-        for (tables) |t| {
-            const n = if (t.count == 0) 0 else @max(1, @min(t.count, wanted * t.count / total));
-            for (0..n) |i| {
-                const s = t.slots[i * t.slots.len / n];
-                if (s.ref != 0) try rows.append(a, t.rowAt(s.ref));
+        /// Sort rows alike in the codes before `by`.
+        fn sortBy(part: []Entry, scratch: []Entry, comptime by: usize, order: *Order) void {
+            if (by == Order.codes or part.len < 256) return std.sort.pdq(Entry, part, order, Entry.lessThan);
+            if (by > 0) for (part) |*e| std.mem.swap(u64, &e.keys[0], &e.keys[by]);
+            fast_sort.radixSortFirstKeyScratch(Entry, part, scratch);
+            if (by > 0) for (part) |*e| std.mem.swap(u64, &e.keys[0], &e.keys[by]);
+            // Rows alike in this code too are in no order yet.
+            var from: usize = 0;
+            for (1..part.len + 1) |i| {
+                if (i < part.len and part[i].keys[by] == part[from].keys[by]) continue;
+                if (i - from > 1) sortBy(part[from..i], scratch, @min(by + 1, Order.codes), order);
+                from = i;
             }
-            t.freeSlots();
         }
-        const keys = try a.alloc([]const u8, rows.items.len);
-        for (rows.items, keys) |row, *k| k.* = keyOf(row);
-        const code = try TextCode.fit(a, keys);
-        const samples = try a.alloc(Entry, rows.items.len);
-        for (rows.items, samples) |row, *s| s.* = Entry.init(row, &code);
-        std.sort.pdq(Entry, samples, {}, Entry.lessThan);
-        const bounds = try a.alloc(Entry, if (samples.len == 0) 0 else n_parts - 1);
-        for (bounds, 1..) |*b, p| b.* = samples[p * samples.len / n_parts];
-        const guide = try Guide.init(a, bounds);
 
-        const workers = try gpa.alloc(Worker, threads);
-        defer gpa.free(workers);
-        for (workers, 0..) |*w, i| w.* = .{
-            .tables = tables[tables.len * i / threads .. tables.len * (i + 1) / threads],
-            .code = &code,
-            .bounds = bounds,
-            .guide = &guide,
-            .at = &.{},
-        };
-        defer for (workers) |w| gpa.free(w.at);
-
-        // How many rows each worker has for each part, then where each
-        // worker's go: part by part, and in a part worker by worker.
-        for (workers) |*w| {
-            w.at = try gpa.alloc(usize, bounds.len + 1);
-            @memset(w.at, 0);
+        pub fn deinit(self: Self) void {
+            self.pages.free(self.entries);
+            self.gpa.free(self.starts);
         }
-        try each(gpa, workers, Worker.tally);
-        const starts = try gpa.alloc(usize, bounds.len + 2);
-        errdefer gpa.free(starts);
-        var at: usize = 0;
-        for (0..bounds.len + 1) |p| {
-            starts[p] = at;
+
+        /// Parts of about `part_len` rows, made on a thread for each of
+        /// `orders`. The tables' slots are given back, so once for a table: the
+        /// entries take the memory they leave.
+        pub fn init(gpa: Allocator, pages: Allocator, tables: []const *Table, part_len: usize, orders: []Order) !Self {
+            var total: usize = 0;
+            for (tables) |t| total += t.count;
+            const n_parts = @max(1, total / part_len);
+
+            // Rows for the codes and the parts' bounds. Slots are in hash order,
+            // so those at even steps are a random sample.
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var rows: std.ArrayListUnmanaged(Row) = .empty;
+            const wanted = 64 * @max(n_parts, 8);
+            for (tables) |t| {
+                const n = if (t.count == 0) 0 else @max(1, @min(t.count, wanted * t.count / total));
+                for (0..n) |i| {
+                    const s = t.slots[i * t.slots.len / n];
+                    if (s.ref != 0) try rows.append(a, t.rowAt(s.ref));
+                }
+                t.freeSlots();
+            }
+            try Order.fit(orders, a, rows.items);
+            const samples = try a.alloc(Entry, rows.items.len);
+            for (rows.items, samples) |row, *s| s.* = try Entry.init(row, &orders[0]);
+            std.sort.pdq(Entry, samples, &orders[0], Entry.lessThan);
+            const bounds = try a.alloc(Entry, if (samples.len == 0) 0 else n_parts - 1);
+            for (bounds, 1..) |*b, p| b.* = samples[p * samples.len / n_parts];
+            const guide = try Guide.init(a, bounds);
+
+            const threads = orders.len;
+            const workers = try gpa.alloc(Worker, threads);
+            defer gpa.free(workers);
+            for (workers, orders, 0..) |*w, *order, i| w.* = .{
+                .tables = tables[tables.len * i / threads .. tables.len * (i + 1) / threads],
+                .order = order,
+                .bounds = bounds,
+                .guide = &guide,
+                .at = &.{},
+            };
+            defer for (workers) |w| gpa.free(w.at);
+
+            // How many rows each worker has for each part, then where each
+            // worker's go: part by part, and in a part worker by worker.
             for (workers) |*w| {
-                const n = w.at[p];
-                w.at[p] = at;
-                at += n;
+                w.at = try gpa.alloc(usize, bounds.len + 1);
+                @memset(w.at, 0);
             }
-        }
-        starts[bounds.len + 1] = at;
-        std.debug.assert(at == total);
-        const entries = try pages.alloc(Entry, total);
-        for (workers) |*w| w.entries = entries;
-        errdefer pages.free(entries);
-        try each(gpa, workers, Worker.place);
-        return .{ .gpa = gpa, .pages = pages, .entries = entries, .starts = starts };
-    }
-
-    /// Run `f` on every worker, each on a thread of its own.
-    fn each(gpa: Allocator, workers: []Worker, comptime f: fn (*Worker) void) !void {
-        const handles = try gpa.alloc(std.Thread, workers.len - 1);
-        defer gpa.free(handles);
-        {
-            var spawned: usize = 0;
-            defer for (handles[0..spawned]) |h| h.join();
-            for (workers[1..], handles) |*w, *h| {
-                h.* = try std.Thread.spawn(.{}, f, .{w});
-                spawned += 1;
-            }
-            f(&workers[0]);
-        }
-    }
-
-    /// Where to start looking for a code among the bounds: the range between
-    /// the first and the last in even steps, many to a part, so that few rows
-    /// look further. Halving the bounds takes eight steps for 200 of them, and
-    /// the CPU guesses half of those wrong.
-    const Guide = struct {
-        lo: u64 = 0,
-        hi: u64 = 0,
-        shift: u6 = 0,
-        /// Per step, how many bounds are in the steps before it.
-        before: []u32,
-
-        const steps = 1 << 12;
-
-        fn init(a: Allocator, bounds: []const Entry) !Guide {
-            var self = Guide{ .before = try a.alloc(u32, steps) };
-            @memset(self.before, 0);
-            if (bounds.len == 0) return self;
-            self.lo = bounds[0].keys[0];
-            self.hi = bounds[bounds.len - 1].keys[0];
-            while ((self.hi - self.lo) >> self.shift >= steps) self.shift += 1;
-            var n: u32 = 0;
-            for (self.before, 0..) |*b, s| {
-                b.* = n;
-                while (n < bounds.len and self.step(bounds[n].keys[0]) == s) n += 1;
-            }
-            return self;
-        }
-
-        inline fn step(self: *const Guide, code: u64) usize {
-            return @intCast((@min(code, self.hi) -| self.lo) >> self.shift);
-        }
-
-        inline fn start(self: *const Guide, code: u64) usize {
-            return self.before[self.step(code)];
-        }
-    };
-
-    const Worker = struct {
-        tables: []const *Table,
-        code: *const TextCode,
-        bounds: []const Entry,
-        guide: *const Guide,
-        at: []usize,
-        entries: []Entry = &.{},
-
-        /// The part a row belongs to: the number of bounds not after it.
-        inline fn partOf(self: *const Worker, e: Entry) usize {
-            var base = self.guide.start(e.keys[0]);
-            while (base < self.bounds.len and !Entry.lessThan({}, e, self.bounds[base])) base += 1;
-            return base;
-        }
-
-        fn tally(self: *Worker) void {
-            for (self.tables) |t| {
-                if (self.bounds.len == 0) {
-                    self.at[0] += t.count;
-                    continue;
-                }
-                var it = t.rows();
-                while (it.next()) |row| self.at[self.partOf(Entry.init(row, self.code))] += 1;
-            }
-        }
-
-        fn place(self: *Worker) void {
-            for (self.tables) |t| {
-                var it = t.rows();
-                while (it.next()) |row| {
-                    const e = Entry.init(row, self.code);
-                    const p = self.partOf(e);
-                    self.entries[self.at[p]] = e;
-                    self.at[p] += 1;
+            try each(gpa, workers, Worker.tally);
+            const starts = try gpa.alloc(usize, bounds.len + 2);
+            errdefer gpa.free(starts);
+            var at: usize = 0;
+            for (0..bounds.len + 1) |p| {
+                starts[p] = at;
+                for (workers) |*w| {
+                    const n = w.at[p];
+                    w.at[p] = at;
+                    at += n;
                 }
             }
+            starts[bounds.len + 1] = at;
+            std.debug.assert(at == total);
+            const entries = try pages.alloc(Entry, total);
+            for (workers) |*w| w.entries = entries;
+            errdefer pages.free(entries);
+            try each(gpa, workers, Worker.place);
+            return .{ .gpa = gpa, .pages = pages, .entries = entries, .starts = starts };
         }
+
+        /// Run `f` on every worker, each on a thread of its own.
+        fn each(gpa: Allocator, workers: []Worker, comptime f: fn (*Worker) anyerror!void) !void {
+            const run = struct {
+                fn run(w: *Worker) void {
+                    f(w) catch |err| {
+                        w.err = err;
+                    };
+                }
+            }.run;
+            const handles = try gpa.alloc(std.Thread, workers.len - 1);
+            defer gpa.free(handles);
+            {
+                var spawned: usize = 0;
+                defer for (handles[0..spawned]) |h| h.join();
+                for (workers[1..], handles) |*w, *h| {
+                    h.* = try std.Thread.spawn(.{}, run, .{w});
+                    spawned += 1;
+                }
+                run(&workers[0]);
+            }
+            for (workers) |w| if (w.err) |err| return err;
+        }
+
+        /// Where to look for a code among the bounds: the range between the
+        /// first and the last in even steps, many to a part, so that few rows
+        /// look further. Halving the bounds takes eight steps for 200 of them,
+        /// and the CPU guesses half of those wrong.
+        const Guide = struct {
+            lo: u64 = 0,
+            hi: u64 = 0,
+            shift: u6 = 0,
+            /// Per step, how many bounds are in the steps before it; then all.
+            before: []u32,
+
+            const steps = 1 << 12;
+
+            fn init(a: Allocator, bounds: []const Entry) !Guide {
+                var self = Guide{ .before = try a.alloc(u32, steps + 1) };
+                @memset(self.before, 0);
+                if (bounds.len == 0) return self;
+                self.lo = bounds[0].keys[0];
+                self.hi = bounds[bounds.len - 1].keys[0];
+                while ((self.hi - self.lo) >> self.shift >= steps) self.shift += 1;
+                var n: u32 = 0;
+                for (self.before, 0..) |*b, s| {
+                    b.* = n;
+                    while (n < bounds.len and self.step(bounds[n].keys[0]) == s) n += 1;
+                }
+                return self;
+            }
+
+            inline fn step(self: *const Guide, code: u64) usize {
+                return @intCast((@min(code, self.hi) -| self.lo) >> self.shift);
+            }
+        };
+
+        const Worker = struct {
+            tables: []const *Table,
+            order: *Order,
+            bounds: []const Entry,
+            guide: *const Guide,
+            at: []usize,
+            entries: []Entry = &.{},
+            err: ?anyerror = null,
+
+            /// The part a row belongs to: the number of bounds not after it.
+            inline fn partOf(self: *const Worker, e: Entry) usize {
+                const step = self.guide.step(e.keys[0]);
+                var from = self.guide.before[step];
+                var to = self.guide.before[step + 1];
+                // Many bounds in a step are many rows with one first code.
+                while (to - from > 4) {
+                    const mid = from + (to - from) / 2;
+                    if (Entry.lessThan(self.order, e, self.bounds[mid])) to = mid else from = mid + 1;
+                }
+                while (from < to and !Entry.lessThan(self.order, e, self.bounds[from])) from += 1;
+                return from;
+            }
+
+            fn tally(self: *Worker) anyerror!void {
+                for (self.tables) |t| {
+                    if (self.bounds.len == 0) {
+                        self.at[0] += t.count;
+                        continue;
+                    }
+                    var it = t.rows();
+                    while (it.next()) |row| self.at[self.partOf(try Entry.init(row, self.order))] += 1;
+                }
+            }
+
+            fn place(self: *Worker) anyerror!void {
+                for (self.tables) |t| {
+                    var it = t.rows();
+                    while (it.next()) |row| {
+                        try self.order.check(row);
+                        const e = try Entry.init(row, self.order);
+                        const p = self.partOf(e);
+                        self.entries[self.at[p]] = e;
+                        self.at[p] += 1;
+                    }
+                }
+            }
+        };
     };
-};
+}
 
 const TestState = extern struct { n: u64 align(4) = 0 };
 
@@ -706,7 +754,9 @@ test "Shards: workers' tables fold into one count per key" {
     var it = two.rows();
     while (it.next()) |row| try std.testing.expectEqual(@as(u64, 24), layout.state(TestState, row, 0).n);
 
-    var scratch: std.ArrayListUnmanaged(Entry) = .empty;
+    const KeyParts = Parts(ByKey);
+    var orders = [_]ByKey{.{}} ** 3;
+    var scratch: std.ArrayListUnmanaged(KeyParts.Entry) = .empty;
     defer scratch.deinit(a);
     for ([_]usize{ 1, 3 }) |n| for ([_]usize{ 100, 7000, 50_000 }) |part_len| {
         // Parts takes the tables' slots, so these are copies.
@@ -718,12 +768,12 @@ test "Shards: workers' tables fold into one count per key" {
         }
         defer for (&copies) |*c| c.deinit();
         for (shards.shards, 0..) |*s, i| try copies[i % 4].absorb(&s.table, layout, testFold); // the last stays empty
-        const parts = try Parts.init(a, a, &tables, part_len, n);
+        const parts = try KeyParts.init(a, a, &tables, part_len, orders[0..n]);
         defer parts.deinit();
         try std.testing.expectEqual(@max(1, 30_000 / part_len), parts.count());
         var prev: ?[]const u8 = null;
         var seen: usize = 0;
-        for (0..parts.count()) |p| for (try parts.sorted(p, &scratch)) |e| {
+        for (0..parts.count()) |p| for (try parts.sorted(p, &scratch, &orders[0])) |e| {
             if (prev) |k| try std.testing.expect(std.mem.lessThan(u8, k, keyOf(e.row)));
             prev = keyOf(e.row);
             seen += 1;
@@ -786,7 +836,9 @@ test "Parts: byte order of the keys, whatever they have in common" {
     const a = std.testing.allocator;
     const layout = Layout{ .initial = "", .key_cols = 1 };
     const keys = [_][]const u8{ "b", "abcdefgh2", "", "abcdefgh", "ab", "ab\x00", "abcdefgh10", "a", "\xff", "abcdefg", "abcdefgh1" };
-    var scratch: std.ArrayListUnmanaged(Entry) = .empty;
+    const KeyParts = Parts(ByKey);
+    var orders = [_]ByKey{.{}} ** 3;
+    var scratch: std.ArrayListUnmanaged(KeyParts.Entry) = .empty;
     defer scratch.deinit(a);
     const want = [_][]const u8{ "", "a", "ab", "ab\x00", "abcdefg", "abcdefgh", "abcdefgh1", "abcdefgh10", "abcdefgh2", "b", "\xff" };
     for ([_][]const u8{ "", "x", "a longer start than a prefix " }) |common| for ([_]usize{ 2, 100 }) |part_len| {
@@ -797,10 +849,10 @@ test "Parts: byte order of the keys, whatever they have in common" {
             const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ common, k });
             _ = try t.getOrPut(tagOf(key), key, &.{});
         }
-        const parts = try Parts.init(a, a, &.{&t}, part_len, 1);
+        const parts = try KeyParts.init(a, a, &.{&t}, part_len, orders[0..1]);
         defer parts.deinit();
         var n: usize = 0;
-        for (0..parts.count()) |p| for (try parts.sorted(p, &scratch)) |e| {
+        for (0..parts.count()) |p| for (try parts.sorted(p, &scratch, &orders[0])) |e| {
             try std.testing.expectEqualStrings(want[n], keyOf(e.row)[common.len..]);
             n += 1;
         };
@@ -815,10 +867,10 @@ test "Parts: byte order of the keys, whatever they have in common" {
             const key = try std.fmt.bufPrint(&buf, "{d}-customer-{d}", .{ i % 7, i * 7919 % 3001 });
             _ = try t.getOrPut(tagOf(key), key, &.{});
         }
-        const parts = try Parts.init(a, a, &.{&t}, 1000, 1);
+        const parts = try KeyParts.init(a, a, &.{&t}, 1000, orders[0..1]);
         defer parts.deinit();
         var prev: []const u8 = "";
-        for (0..parts.count()) |p| for (try parts.sorted(p, &scratch)) |e| {
+        for (0..parts.count()) |p| for (try parts.sorted(p, &scratch, &orders[0])) |e| {
             try std.testing.expect(std.mem.lessThan(u8, prev, keyOf(e.row)));
             prev = keyOf(e.row);
         };
@@ -826,7 +878,7 @@ test "Parts: byte order of the keys, whatever they have in common" {
     // No rows at all.
     var t = Table.init(a, a, layout);
     defer t.deinit();
-    const parts = try Parts.init(a, a, &.{&t}, 10, 2);
+    const parts = try KeyParts.init(a, a, &.{&t}, 10, orders[0..2]);
     defer parts.deinit();
-    try std.testing.expectEqual(@as(usize, 0), (try parts.sorted(0, &scratch)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parts.sorted(0, &scratch, &orders[0])).len);
 }
