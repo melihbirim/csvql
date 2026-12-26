@@ -6,7 +6,7 @@ Full syntax reference and runnable examples for every SQL feature csvql supports
 
 | Feature       | Syntax                                                                  |
 | ------------- | ----------------------------------------------------------------------- |
-| **SELECT**    | `SELECT col1, col2` or `SELECT *`                                       |
+| **SELECT**    | `SELECT col1, col2` or `SELECT *`. `*` can stand beside other items (`SELECT *, price * qty AS total`), and `t.*` is every column of the table with the alias `t` |
 | **AS alias**  | `SELECT expr AS alias` — rename any column or expression in output; `AS` is optional (`SELECT expr alias` also works) |
 | **DISTINCT**  | `SELECT DISTINCT col1, col2` — deduplicates output rows, in no fixed order. `SELECT DISTINCT *` removes repeated rows and keeps the order of the file |
 | **Input files** | `.csv`, `.tsv` and `.xlsx`. The delimiter is `,` unless you pass `-d`, so a TSV needs `-d '\t'`; the file extension does not pick it. `.xlsx` reads the first worksheet only, entirely in memory: formulas give their saved value, dates come out as `YYYY-MM-DD`. Other sheets, `.xls` and `.xlsb` are not supported |
@@ -23,7 +23,7 @@ Full syntax reference and runnable examples for every SQL feature csvql supports
 | **IS NULL**   | `WHERE col IS NULL` / `WHERE col IS NOT NULL` — empty-field test; also usable as a SELECT expression (`SELECT col IS NOT NULL AS has_val`), returns `true`/`false` |
 | **NOT**       | `WHERE NOT expr` — logical negation of any condition. Binds tighter than AND and OR, as in SQL: `NOT a = 1 AND b = 2` is `(NOT a = 1) AND b = 2`; use parentheses for `NOT (a = 1 AND b = 2)`. An empty field is unknown, not false: `NOT age > 30`, `age != 30` and `age NOT IN (30)` all exclude a row with an empty `age`, same as `age > 30` does. Only `IS NULL`, `IS NOT NULL` and a comparison against `''` see the empty field itself |
 | **AND / OR**  | `WHERE cond1 AND cond2` / `WHERE cond1 OR cond2` — compound conditions  |
-| **JOIN**      | `FROM 'a.csv' a [INNER] JOIN 'b.csv' b ON a.key = b.key`               |
+| **JOIN**      | `FROM 'a.csv' a [INNER] JOIN 'b.csv' b ON a.key = b.key`. The `SELECT` list takes what it takes for one file: aliases, functions, arithmetic (`a.price * b.rate AS total`) and `b.*` |
 | **LEFT JOIN** | `FROM 'a.csv' a LEFT [OUTER] JOIN 'b.csv' b ON a.key = b.key` — every left row is kept; right columns are empty where nothing matched. Joins can be chained. `RIGHT`, `FULL` and `CROSS JOIN` are not supported |
 | **Arithmetic** | `+ - * /` with the usual precedence (`*` and `/` before `+` and `-`) and parentheses, in the `SELECT` list (`price * qty AS total`, `(a + b) / 2`), in `WHERE` (`WHERE price * qty > 100`), inside aggregates (`SUM(price * qty)`) and over aggregate results (`SUM(a) / COUNT(*)`). Division by zero gives an empty field (NULL), not an error. A non-numeric operand gives an empty field |
 | **Quoted identifiers** | A column name with spaces or a reserved word can be written `"First Name"`, `` `First Name` `` or `[First Name]`. Backticks and brackets are always identifiers. A double-quoted token is an identifier when it names a column; on the right side of a `WHERE` comparison it is a value if no column has that name. The output header is the column name without quotes |
@@ -50,7 +50,7 @@ Full syntax reference and runnable examples for every SQL feature csvql supports
 | **LEFT / RIGHT** | `SELECT LEFT(col, n)`, `RIGHT(col, n)` — the first or last `n` bytes. A negative `n` drops that many bytes from the other end (`LEFT('abcdef', -2)` is `abcd`, `RIGHT('abcdef', -2)` is `cdef`). `n` larger than the value returns the whole value; `0` returns an empty field. `n` is an integer literal. Counts are bytes, like `LENGTH` and `SUBSTR`, but a cut never lands inside a multi-byte character, so the result is always valid UTF-8 and can be shorter than `n`. An empty field stays empty |
 | **REPEAT** | `SELECT REPEAT(col, n)` — `col` repeated `n` times. `n` is an integer literal. `n` of `0` or less returns an empty field. A result longer than 1 MiB (1,048,576 bytes) is also an empty field, so a typo cannot allocate gigabytes; DuckDB would build it. An empty field stays empty |
 | **POSITION / INSTR** | `SELECT POSITION('sub' IN col)`, `INSTR(col, 'sub')` — the 1-based index of the first occurrence of the quoted literal `sub` in `col`, or `0` when it is absent, so a value from either can feed `SUBSTR`. Matching is case-sensitive and the index counts bytes, like `LENGTH` and `SUBSTR`, so it is larger than the character index after a multi-byte character. An empty `sub` gives `1`. An empty field stays empty. `sub` must be a quoted literal, not a column |
-| **SUBSTR**    | `SELECT SUBSTR(col, start, len)` — substring (1-based, `len` optional)  |
+| **SUBSTR**    | `SELECT SUBSTR(col, start, len)` — `len` bytes from byte `start`, counted from 1; without `len`, the rest. A negative `start` counts from the end, a negative `len` takes the bytes before `start`, and there is nothing at 0 or before it: `SUBSTR('hello', 0, 3)` is `he`. A cut never lands inside a multi-byte character, as with `LEFT` |
 | **REPLACE**   | `SELECT REPLACE(col, 'from', 'to')` — replace all occurrences of a substring |
 | **SPLIT_PART**| `SELECT SPLIT_PART(col, 'delim', n)` — n-th field (1-based) after splitting on delim |
 | **LPAD / RPAD** | `SELECT LPAD(col, n [, 'pad'])`, `RPAD(col, n [, 'pad'])` — pad a string to length `n` on the left/right; `pad` defaults to a single space when omitted. A longer value is truncated to `n`; an empty field stays empty |
@@ -70,12 +70,14 @@ Full syntax reference and runnable examples for every SQL feature csvql supports
 
 ## Known differences from DuckDB
 
-Two intentional differences, found via differential testing against DuckDB (see the [blog post](https://melihbirim.github.io/csvql/blog/what-one-comment-found.html)) and kept as-is rather than "fixed", documented here so they don't surprise anyone migrating queries:
+Intentional differences, found via differential testing against DuckDB (see the [blog post](https://melihbirim.github.io/csvql/blog/what-one-comment-found.html)) and kept as-is rather than "fixed", documented here so they don't surprise anyone migrating queries:
 
 | Behavior | csvql | DuckDB |
 | -------- | ----- | ------ |
 | `LENGTH(col)` on a unicode string | Byte length (UTF-8 bytes) | Character count (codepoints) |
-| `LEFT(col, n)` / `RIGHT(col, n)` on a unicode string | `n` counts bytes; a character that would be split is dropped | `n` counts codepoints |
+| `LEFT(col, n)` / `RIGHT(col, n)` / `SUBSTR` / `LPAD` / `RPAD` on a unicode string | Counts are bytes; a character that would be split is dropped | Counts are codepoints |
+| `UPPER` / `LOWER` | Change the letters A to Z only | Change every letter (`é` to `É`) |
+| `1` and `1.00` as `GROUP BY`, `DISTINCT`, `COUNT(DISTINCT)` or `JOIN` keys | Two values: keys compare as written | One value in a column of numbers |
 | `POSITION` / `INSTR` after a unicode character | The index counts bytes | The index counts codepoints |
 | Empty CSV field | Stays an empty string in output and in `GROUP BY`; in `WHERE` it behaves like `NULL` (no comparison, `!=`, `NOT` or `NOT IN` matches it, and neither does a `JOIN` key; `IS NULL` and `= ''` do) | Inferred as `NULL` |
 | `MODE(col)` with several equally frequent values | The smallest value | Not specified |
@@ -376,7 +378,7 @@ csvql "SELECT name FROM 'data.tsv'" -d '\t'
 
 **Join notes:**
 - Table aliases are required when using qualified column references (`alias.col`)
-- Unqualified column names are resolved from the left table first, then the right
+- A column name that more than one table has must be written with its table (`a.id`); alone it is an error
 - The right table is indexed in memory (the hash and place of each row, not the rows themselves); the left table is streamed. Put the smaller file on the right
 - An empty join key matches nothing, not even another empty key: it is NULL, as in SQL. A `LEFT JOIN` still keeps the row
 - Without `ORDER BY`, rows come out in the left table's order

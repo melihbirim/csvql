@@ -1176,7 +1176,8 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
         if (file_alias.alias.len > 0) {
             // Dealias "alias.col" -> "col" in SELECT columns (already parsed above).
             for (query.columns) |*col| {
-                const dealiased = try stripSingleAlias(alias_scratch.allocator(), col.*, file_alias.alias);
+                const all = col.len == file_alias.alias.len + 2 and std.ascii.startsWithIgnoreCase(col.*, file_alias.alias) and std.mem.endsWith(u8, col.*, ".*");
+                const dealiased = if (all) "*" else try stripSingleAlias(alias_scratch.allocator(), col.*, file_alias.alias);
                 if (dealiased.ptr != col.*.ptr) {
                     const owned = try allocator.dupe(u8, dealiased);
                     allocator.free(col.*);
@@ -1187,6 +1188,14 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             // before those clauses are parsed below. Lives in alias_scratch,
             // which outlives the rest of this function.
             rest = try stripSingleAlias(alias_scratch.allocator(), from_rest, file_alias.alias);
+            // SELECT t.* is SELECT *.
+            if (query.columns.len == 1 and std.mem.eql(u8, query.columns[0], "*")) {
+                const none = try allocator.alloc([]u8, 0);
+                allocator.free(query.columns[0]);
+                allocator.free(query.columns);
+                query.columns = none;
+                query.all_columns = true;
+            }
         } else {
             rest = from_rest;
         }

@@ -84,7 +84,7 @@ pub const ScalarSpec = union(enum) {
     pub const SubstrArgs = struct {
         col_idx: usize,
         start: i32, // 1-based; negative = count from end
-        len: i32, // -1 = to end of string
+        len: ?i32, // null = to end of string; negative = before `start`
     };
 
     pub const CountArgs = struct {
@@ -396,7 +396,10 @@ pub const OutputColumns = struct {
     /// A column without an alias keeps the name it has in the file, however
     /// the query spells it, as in DuckDB. Allocated from `a`, an arena.
     pub fn init(a: Allocator, query: parser.Query, header: []const []const u8, column_map: std.StringHashMap(usize)) !OutputColumns {
-        const n = if (query.all_columns) header.len else query.columns.len;
+        var n = if (query.all_columns) header.len else query.columns.len;
+        for (query.columns) |col| {
+            if (std.mem.eql(u8, col, "*")) n += header.len - 1;
+        }
         const specs = try a.alloc(OutputColSpec, n);
         const names = try a.alloc([]const u8, n);
         if (query.all_columns) {
@@ -406,16 +409,26 @@ pub const OutputColumns = struct {
             }
             return .{ .specs = specs, .names = names };
         }
-        for (query.columns, specs, names) |col, *spec, *name| {
-            const item = sql_text.splitAlias(col);
-            if (try tryParseScalarAt(item.expr, column_map, a, query.now_ts)) |function| {
-                spec.* = .{ .scalar = function };
-                name.* = item.alias orelse item.expr;
+        var i: usize = 0;
+        for (query.columns) |col| {
+            if (std.mem.eql(u8, col, "*")) { // beside other items
+                for (header, 0..) |h, c| {
+                    specs[i + c] = .{ .column = c };
+                    names[i + c] = std.mem.trim(u8, h, " \t\r\n");
+                }
+                i += header.len;
                 continue;
             }
-            const idx = column_map.get(try std.ascii.allocLowerString(a, item.expr)) orelse return columnLookupError(item.expr);
-            spec.* = .{ .column = idx };
-            name.* = item.alias orelse std.mem.trim(u8, header[idx], " \t\r\n");
+            const item = sql_text.splitAlias(col);
+            if (try tryParseScalarAt(item.expr, column_map, a, query.now_ts)) |function| {
+                specs[i] = .{ .scalar = function };
+                names[i] = item.alias orelse item.expr;
+            } else {
+                const idx = column_map.get(try std.ascii.allocLowerString(a, item.expr)) orelse return columnLookupError(item.expr);
+                specs[i] = .{ .column = idx };
+                names[i] = item.alias orelse std.mem.trim(u8, header[idx], " \t\r\n");
+            }
+            i += 1;
         }
         return .{ .specs = specs, .names = names };
     }
@@ -587,10 +600,10 @@ pub fn tryParseScalarAt(
         const len_str: ?[]const u8 = if (comma2) |c| std.mem.trim(u8, rest[c + 1 ..], &std.ascii.whitespace) else null;
 
         const start = std.fmt.parseInt(i32, start_str, 10) catch return null;
-        const len: i32 = if (len_str) |ls|
+        const len: ?i32 = if (len_str) |ls|
             std.fmt.parseInt(i32, ls, 10) catch return null
         else
-            -1;
+            null;
 
         return .{ .substr = .{ .col_idx = cidx, .start = start, .len = len } };
     }
@@ -1215,20 +1228,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
             const buf = arena.alloc(u8, 20) catch return "0";
             return std.fmt.bufPrint(buf, "{d}", .{v.len}) catch "0";
         },
-        .substr => |args| {
-            const v = field(record, args.col_idx);
-            if (v.len == 0) return v;
-            // SQL SUBSTR is 1-based; start <= 0 treated as 1.
-            const start0: usize = if (args.start >= 1)
-                @min(@as(usize, @intCast(args.start)) - 1, v.len)
-            else if (args.start < 0)
-                @intCast(@max(0, @as(i32, @intCast(v.len)) + args.start))
-            else
-                0;
-            if (args.len < 0) return v[start0..];
-            const end = @min(start0 + @as(usize, @intCast(args.len)), v.len);
-            return v[start0..end];
-        },
+        .substr => |args| return substrBytes(field(record, args.col_idx), args.start, args.len),
         .lpad => |args| return padTo(field(record, args.col_idx), args.target_len, args.pad.text, true, arena),
         .rpad => |args| return padTo(field(record, args.col_idx), args.target_len, args.pad.text, false, arena),
         .abs => |cidx| {
@@ -1543,6 +1543,47 @@ fn leftBytes(v: []const u8, n: i64) []const u8 {
     return v[0..end];
 }
 
+/// The bytes of `v` at the places `start` up to `start + len`, from 1, as in
+/// DuckDB: there is nothing at 0 and before, so `SUBSTR('abc', 0, 2)` is `a`. A
+/// negative `start` counts from the end; a negative `len` takes the bytes before
+/// `start`. The character-boundary rule is that of `leftBytes`.
+fn substrBytes(v: []const u8, start: i32, len: ?i32) []const u8 {
+    if (v.len == 0) return v;
+    const n: i64 = @intCast(v.len);
+    var from: i64 = if (start < 0) n + start else @as(i64, start) - 1;
+    var to: i64 = if (len) |l| from + l else n;
+    if (to < from) std.mem.swap(i64, &from, &to);
+    var a: usize = @intCast(std.math.clamp(from, 0, n));
+    var b: usize = @intCast(std.math.clamp(to, 0, n));
+    while (a < v.len and v[a] & 0xc0 == 0x80) a += 1;
+    while (b > a and b < v.len and v[b] & 0xc0 == 0x80) b -= 1;
+    return v[a..@max(a, b)];
+}
+
+test "SUBSTR: places before the text, negative lengths, and whole characters" {
+    const cases = [_]struct { v: []const u8, start: i32, len: ?i32, want: []const u8 }{
+        .{ .v = "hello", .start = 2, .len = 3, .want = "ell" },
+        .{ .v = "hello", .start = 2, .len = null, .want = "ello" },
+        .{ .v = "hello", .start = 0, .len = 3, .want = "he" },
+        .{ .v = "hello", .start = 0, .len = null, .want = "hello" },
+        .{ .v = "hello", .start = -3, .len = 2, .want = "ll" },
+        .{ .v = "hello", .start = -10, .len = 7, .want = "he" },
+        .{ .v = "hello", .start = -10, .len = 3, .want = "" },
+        .{ .v = "hello", .start = -10, .len = null, .want = "hello" },
+        .{ .v = "hello", .start = 1, .len = -1, .want = "" },
+        .{ .v = "hello", .start = 4, .len = -2, .want = "el" },
+        .{ .v = "hello", .start = 9, .len = 2, .want = "" },
+        .{ .v = "hello", .start = std.math.maxInt(i32), .len = std.math.maxInt(i32), .want = "" },
+        .{ .v = "hello", .start = std.math.minInt(i32), .len = std.math.minInt(i32), .want = "" },
+        .{ .v = "Zo\u{e9}!", .start = 1, .len = 3, .want = "Zo" },
+        .{ .v = "Zo\u{e9}!", .start = 3, .len = 1, .want = "" },
+        .{ .v = "Zo\u{e9}!", .start = 3, .len = 2, .want = "\u{e9}" },
+        .{ .v = "Zo\u{e9}!", .start = 4, .len = null, .want = "!" },
+        .{ .v = "", .start = 1, .len = 2, .want = "" },
+    };
+    for (cases) |c| try std.testing.expectEqualStrings(c.want, substrBytes(c.v, c.start, c.len));
+}
+
 /// The last `n` bytes of `v`; a negative `n` drops the first `-n` bytes. Same
 /// byte counting and character-boundary rule as `leftBytes`.
 fn rightBytes(v: []const u8, n: i64) []const u8 {
@@ -1603,7 +1644,50 @@ pub fn fmtNum(buf: []u8, n: f64) []const u8 {
     if (n == @trunc(n) and n >= -1e15 and n <= 1e15) {
         return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(n))}) catch buf[0..0];
     }
-    return std.fmt.bufPrint(buf, "{d}", .{n}) catch buf[0..0];
+    return fmtFraction(buf, n);
+}
+
+/// `n`, not a whole number, as `{d}` prints it: the shortest digits that read
+/// back as `n`. Nothing if they do not fit in `buf`.
+pub fn fmtFraction(buf: []u8, n: f64) []const u8 {
+    const d = decimalOf(n) orelse return std.fmt.bufPrint(buf, "{d}", .{n}) catch buf[0..0];
+    var text: [24]u8 = undefined; // 15 digits, a zero, a point and a sign at most
+    var at = text.len;
+    var units = @abs(d.units);
+    for (0..d.places) |_| {
+        at -= 1;
+        text[at] = '0' + @as(u8, @intCast(units % 10));
+        units /= 10;
+    }
+    at -= 1;
+    text[at] = '.';
+    while (true) {
+        at -= 1;
+        text[at] = '0' + @as(u8, @intCast(units % 10));
+        units /= 10;
+        if (units == 0) break;
+    }
+    if (n < 0) {
+        at -= 1;
+        text[at] = '-';
+    }
+    if (text.len - at > buf.len) return buf[0..0];
+    @memcpy(buf[0 .. text.len - at], text[at..]);
+    return buf[0 .. text.len - at];
+}
+
+/// `val` as a whole number of 10^-places, for the few decimals money and the
+/// like have; null if it takes more. The digits are the shortest that read
+/// back as `val`, those `{d}` prints: a decimal of up to 15 digits is the only
+/// one of that length that reads as its double. Several times as fast.
+fn decimalOf(val: f64) ?struct { units: i64, places: usize } {
+    if (!(@abs(val) < 1e13)) return null;
+    for ([_]f64{ 1e1, 1e2, 1e3, 1e4 }, 1..) |scale, places| {
+        const units = @round(val * scale);
+        if (@abs(units) >= 1e15) return null;
+        if (units / scale == val) return .{ .units = @intFromFloat(units), .places = places };
+    }
+    return null;
 }
 
 /// Like fmtNum but always emits a decimal point (e.g. "101055.0").
@@ -1612,7 +1696,7 @@ pub fn fmtFloat(buf: []u8, n: f64) []const u8 {
     if (n == @trunc(n) and n >= -1e15 and n <= 1e15) {
         return std.fmt.bufPrint(buf, "{d}.0", .{@as(i64, @intFromFloat(n))}) catch buf[0..0];
     }
-    return std.fmt.bufPrint(buf, "{d}", .{n}) catch buf[0..0];
+    return fmtFraction(buf, n);
 }
 
 /// Format a math function result. NaN and infinity become an empty field
