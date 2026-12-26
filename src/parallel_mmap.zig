@@ -10,7 +10,6 @@ const fast_sort = @import("fast_sort.zig");
 const row_sort = @import("row_sort.zig");
 const scalar = @import("scalar.zig");
 const TextCode = @import("text_code.zig").TextCode;
-const DistinctRows = @import("distinct_rows.zig").DistinctRows;
 const options_mod = @import("options.zig");
 const Allocator = std.mem.Allocator;
 
@@ -284,26 +283,12 @@ const RowRun = struct {
     /// With copy_out: the output columns that are not keys, in output order.
     rest_cols: []const usize = &.{},
     computed: []const scalar.ScalarSpec = &.{},
-    /// DISTINCT: the output rows met so far, of which only the first is kept.
-    seen: ?DistinctRows = null,
 
     fn deinit(self: *RowRun, gpa: Allocator) void {
-        if (self.seen) |*s| s.deinit();
-        self.clear(gpa);
+        if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys, self.output_indices.len);
         self.rows.deinit(gpa);
         self.arena.deinit();
         self.scratch.deinit();
-    }
-
-    fn clear(self: *RowRun, gpa: Allocator) void {
-        if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys, self.output_indices.len);
-        self.rows.clearRetainingCapacity();
-    }
-
-    /// No row after those kept can be in the output: a DISTINCT with a LIMIT
-    /// and no order has its first rows.
-    fn full(self: *const RowRun) bool {
-        return self.keys.len == 0 and self.cap != null and self.rows.items.len == self.cap.?;
     }
 
     fn add(self: *RowRun, ctx: *SortWorkerContext, line: []const u8, raw: []const []const u8) !void {
@@ -317,7 +302,7 @@ const RowRun = struct {
             fields = values;
         }
         // A full heap's worst row, which this one has to sort before.
-        const worst = if (self.cap != null and self.keys.len > 0 and self.rows.items.len == self.cap.? and self.cap.? > 0) self.rows.items[0] else null;
+        const worst = if (self.cap != null and self.rows.items.len == self.cap.? and self.cap.? > 0) self.rows.items[0] else null;
         var past = false;
         const key_vals = try sa.alloc([]const u8, self.keys.len);
         for (self.raw_keys, key_vals, 0..) |rk, *v, i| {
@@ -334,11 +319,6 @@ const RowRun = struct {
         }
         if (past) return;
         if (worst) |w| if (w.firstKeyBefore(self.keys, key_vals[0])) return;
-        if (self.seen) |*s| {
-            const out = try sa.alloc([]const u8, self.output_indices.len);
-            for (self.output_indices, out) |c, *v| v.* = self.value(sa, line, fields, c);
-            if (!try s.add(out)) return;
-        }
         const at = self.seq;
         self.seq += 1;
         if (self.cap) |cap| {
@@ -514,7 +494,7 @@ pub fn executeParallelMapped(
     // engine after this point, which only works while the header sits
     // unflushed in the writer's buffer. A header that could fill it goes
     // to the sequential engine now.
-    const by_rows = if (query.order_by) |ob| ob.secondary.len > 0 or computed.len > 0 else query.distinct and computed.len > 0;
+    const by_rows = if (query.order_by) |ob| ob.secondary.len > 0 or computed.len > 0 else false;
     if (by_rows) {
         var header_bytes: usize = 0;
         for (output_header) |h| header_bytes += 2 * h.len + 3;
@@ -1206,8 +1186,7 @@ fn resolveOrderRawIdx(
     return null;
 }
 
-/// ORDER BY on several keys, or with functions in SELECT, and DISTINCT with
-/// functions, into CSV. Up to max_multi_keys numeric columns are sorted as
+/// ORDER BY on several keys, or with functions in SELECT, into CSV. Up to max_multi_keys numeric columns are sorted as
 /// fixed-size entries, all else as rows (rowSort). For the entries each worker stores fixed-size entries (fast_sort.MultiKeyEntry) and
 /// radix-sorts them; the runs are merged in file order, so tied rows keep
 /// file order, as the sequential engine's stable sort does. Returns
@@ -1228,7 +1207,8 @@ fn executeMultiKeySort(
     writer: *csv.RecordWriter,
     output_file: std.fs.File,
 ) !void {
-    const num_keys = if (query.order_by) |ob| 1 + ob.secondary.len else 0;
+    const ob = query.order_by.?;
+    const num_keys = 1 + ob.secondary.len;
     if (opts.format != .csv or
         chunks.len < 2 or chunks.len > 256) // the merges take up to 256 runs
         return error.MultiKeyFallback;
@@ -1240,7 +1220,6 @@ fn executeMultiKeySort(
         defer allocator.free(cols);
         var functions = false;
         for (raw_keys, cols, 0..) |*rk, *col, i| {
-            const ob = query.order_by.?;
             const k: parser.OrderByKey = if (i == 0) .{ .column = ob.column, .order = ob.order, .nulls_first = ob.nulls_first } else ob.secondary[i - 1];
             col.* = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return error.MultiKeyFallback;
             rk.* = .{ .col = col.*, .order = k.order, .nulls_first = k.nulls_first, .text = false };
@@ -1292,9 +1271,8 @@ fn executeMultiKeySort(
 /// ORDER BY on any keys, into CSV: each worker keeps its rows that pass
 /// WHERE (RowRun) and sorts them; the runs are merged in parallel
 /// (row_sort.writeMergedRuns), earlier chunks first on ties, so tied rows
-/// keep file order, as all do without keys (DISTINCT alone). Rows sort as the
-/// sequential engine's MultiKeyCtx sorts them. For DISTINCT a worker keeps
-/// the first of its equal rows, and this thread the first of the workers'.
+/// keep file order. Rows sort as the sequential engine's MultiKeyCtx sorts
+/// them.
 fn rowSort(
     allocator: Allocator,
     query: parser.Query,
@@ -1330,9 +1308,8 @@ fn rowSort(
         };
         if (slot.* == .rest) try rest_cols.append(allocator, c);
     }
-    // A function's value is not in the file, and comparing rows for DISTINCT
-    // needs their values.
-    const copy_out = cap == null and chunks.len > 0 and (computed.len > 0 or query.distinct or
+    // A function's value is not in the file.
+    const copy_out = cap == null and chunks.len > 0 and (computed.len > 0 or
         try narrowOutput(allocator, data, chunks[0].start, data.len, rest_cols.items, opts.delimiter));
 
     const num_threads = chunks.len;
@@ -1358,7 +1335,6 @@ fn rowSort(
             .copy_out = copy_out,
             .rest_cols = rest_cols.items,
             .computed = computed,
-            .seen = if (query.distinct) DistinctRows.init(allocator) else null,
         };
         contexts[i] = SortWorkerContext{
             .data = data,
@@ -1366,7 +1342,7 @@ fn rowSort(
             .query = query,
             .lower_header = lower_header,
             .where_column_idx = where_column_idx,
-            .order_by_col_idx = 0, // for entries and top-K heaps, which a row sort has not
+            .order_by_col_idx = raw_keys[0].col,
             .result = std.ArrayList(SortLine){},
             .allocator = allocator,
             .delimiter = opts.delimiter,
@@ -1385,15 +1361,6 @@ fn rowSort(
     }
     for (threads) |t| t.join();
     for (contexts) |c| if (c.err) |e| return e;
-    // After a worker with all the rows the query takes, the others' do not
-    // count, nor where they started.
-    for (runs, 0..) |*r, i| if (r.full()) {
-        for (runs[i + 1 ..], contexts[i + 1 ..]) |*other, *c| {
-            other.clear(allocator);
-            c.stop = c.chunk.end;
-        }
-        break;
-    };
     if (!try plan.acceptWorkers(contexts)) return error.ChunkRetry; // the deferred deinit frees the rows
     try late.finish(opts);
 
@@ -1405,28 +1372,6 @@ fn rowSort(
     const values_src = row_sort.ValuesSource{ .n = output_indices.len, .delimiter = opts.delimiter };
     const kept_src = row_sort.KeptSource{ .slots = slots, .keys = keys, .delimiter = opts.delimiter };
     const src = if (copy_out) kept_src.source() else if (cap == null) line_src.source() else values_src.source();
-    if (query.distinct) {
-        const row = try allocator.alloc([]const u8, output_indices.len);
-        defer allocator.free(row);
-        var key_text: row_sort.Row.KeyText = undefined;
-        const seen = &runs[0].seen.?;
-        for (runs[1..]) |*r| {
-            r.seen.?.deinit();
-            r.seen = null;
-        }
-        for (runs[1..], lists[1..]) |*r, *l| {
-            var n: usize = 0;
-            for (r.rows.items) |x| {
-                if (copy_out) kept_src.values(x, row, &key_text);
-                if (try seen.add(if (copy_out) row else x.values(row.len))) {
-                    r.rows.items[n] = x;
-                    n += 1;
-                } else if (cap != null) RowRun.freeRow(allocator, x, keys, output_indices.len);
-            }
-            r.rows.shrinkRetainingCapacity(n);
-            l.* = r.rows.items;
-        }
-    }
     try writer.flush(); // the header goes out before any row
     return row_sort.writeMergedRuns(allocator, lists, keys, src, .init(query.offset, query.limit), num_threads, output_file);
 }
@@ -2078,10 +2023,6 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             }
             if (ctx.row_run) |run| {
                 try run.add(ctx, line, fields);
-                if (run.full()) {
-                    ctx.stop = ctx.chunk.end;
-                    return;
-                }
                 line_start += line_end + 1;
                 continue;
             }

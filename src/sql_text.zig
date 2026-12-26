@@ -159,6 +159,39 @@ test "CaseParts: keywords inside quotes are text" {
     try std.testing.expect(CaseParts.parse("case_id") == null);
 }
 
+/// Whether two expressions are the same but for letter case and spaces, which
+/// count only inside quotes.
+pub fn sameExpr(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    var quote: ?u8 = null;
+    while (true) {
+        if (quote == null) {
+            while (i < a.len and std.ascii.isWhitespace(a[i])) i += 1;
+            while (j < b.len and std.ascii.isWhitespace(b[j])) j += 1;
+        }
+        if (i == a.len or j == b.len) return i == a.len and j == b.len;
+        const c = a[i];
+        if (quote) |q| {
+            if (c != b[j]) return false;
+            if (c == q) quote = null;
+        } else {
+            if (std.ascii.toLower(c) != std.ascii.toLower(b[j])) return false;
+            if (c == '\'' or c == '"') quote = c;
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
+test "sameExpr ignores case and spaces outside quotes only" {
+    try std.testing.expect(sameExpr("UPPER( city )", "upper(City)"));
+    try std.testing.expect(sameExpr("STRFTIME('%Y', d)", "strftime('%Y',D)"));
+    try std.testing.expect(!sameExpr("STRFTIME('%Y', d)", "STRFTIME('%y', d)"));
+    try std.testing.expect(!sameExpr("REPLACE(a, ' ', '')", "REPLACE(a, '', '')"));
+    try std.testing.expect(!sameExpr("price*2", "price*20"));
+}
+
 /// A SELECT item's expression and its AS alias, if it has one. An AS inside
 /// parentheses or a text literal is part of the expression.
 pub fn splitAlias(expr: []const u8) struct { expr: []const u8, alias: ?[]const u8 } {

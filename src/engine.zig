@@ -855,12 +855,11 @@ fn bindToFile(arena: Allocator, expr: parser.Expression, path: []const u8, opts:
     return parser.bindColumns(arena, expr, FileColumns{ .gpa = arena, .header = header, .data = data, .start = hinfo.data_start, .opts = opts });
 }
 
-/// Whether a DISTINCT without GROUP BY runs as one. Not over functions, which
-/// GROUP BY does not evaluate, and not `SELECT DISTINCT *` unless it is
-/// sorted: whole rows are mostly unique, so the scans that write each new row
+/// Whether a DISTINCT without GROUP BY runs as one: all but
+/// `SELECT DISTINCT *`, unless it is sorted: whole rows are mostly unique, so the scans that write each new row
 /// as they meet it need less memory, and keep the order of the file.
 fn distinctAsGroupBy(query: parser.Query) bool {
-    if (!query.distinct or hasScalarSelectFunctions(query)) return false;
+    if (!query.distinct) return false;
     return !query.all_columns or query.order_by != null;
 }
 
@@ -868,7 +867,7 @@ fn distinctAsGroupBy(query: parser.Query) bool {
 /// early; a larger one is a parallel scan.
 const stream_limit = 100_000;
 
-/// DISTINCT without GROUP BY and without scalar functions is GROUP BY every
+/// DISTINCT without GROUP BY is GROUP BY every
 /// select column: the hash-based GROUP BY engine dedups in O(n). For `*` the
 /// list stays empty and executeGroupBy takes every column of the file.
 fn executeDistinctAsGroupBy(allocator: Allocator, query: parser.Query, output_file: std.fs.File, opts: options_mod.Options, preopened: ?std.fs.File) !void {
@@ -941,7 +940,7 @@ fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.
         return;
     }
 
-    // DISTINCT without GROUP BY and without scalar functions: equivalent to
+    // DISTINCT without GROUP BY: equivalent to
     // GROUP BY all select columns. Route through the fast parallel GROUP BY engine
     // for O(n) hash-based dedup instead of the O(n log n) sort-based fallback.
     if (distinctAsGroupBy(query)) return executeDistinctAsGroupBy(allocator, query, output_file, opts, null);
@@ -969,11 +968,9 @@ fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, o
 
     // Use parallel memory-mapped I/O for files over 1 MiB (2+ cores, no small
     // LIMIT unless ORDER BY). Of the parallel paths only the sorts apply
-    // OFFSET; a DISTINCT over functions is one of them. Up to 10 MiB the workers are fewer than the cores (scanWorkers).
+    // OFFSET. Up to 10 MiB the workers are fewer than the cores (scanWorkers).
     const scan_workers = scanWorkers(options_mod.effectiveThreadCount(opts), file_stat.size);
-    const functions = hasScalarSelectFunctions(query);
-    const sorts = query.order_by != null or (query.distinct and functions);
-    if (scan_workers > 1 and (sorts or (query.offset == 0 and (query.limit < 0 or query.limit > stream_limit)))) {
+    if (scan_workers > 1 and (query.order_by != null or (query.offset == 0 and (query.limit < 0 or query.limit > stream_limit)))) {
         var worker_opts = opts;
         worker_opts.threads = scan_workers;
         if (parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts)) |_| {
@@ -989,7 +986,7 @@ fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, o
     }
 
     // Use memory-mapped I/O for medium-large files
-    if (!multi_key_order and !functions and query.offset == 0 and file_stat.size > 5 * 1024 * 1024) {
+    if (!multi_key_order and !hasScalarSelectFunctions(query) and query.offset == 0 and file_stat.size > 5 * 1024 * 1024) {
         try mmap_engine.executeMapped(allocator, query, file, output_file, opts);
         return;
     }
@@ -3126,146 +3123,20 @@ const ColKind = union(enum) {
     }
 };
 
-/// Describes a STRFTIME('%Y-%m', col) GROUP BY / SELECT expression.
-const StrftimeSpec = struct {
-    col_idx: usize,
-    fmt: []const u8, // allocator-owned format string, e.g. "%Y-%m"
-    header: []const u8, // allocator-owned display name, e.g. "STRFTIME('%Y-%m', order_date)"
-};
-
-const SubstrSpec = struct {
-    col_idx: usize,
-    start: usize, // 1-based SQL start position
-    length: ?usize, // null = to end of string
-    header: []const u8, // allocator-owned display name
-};
-
 /// Describes how a single GROUP BY key is extracted from a CSV row.
 const GroupSpec = union(enum) {
     column: usize, // plain CSV column index
-    strftime: StrftimeSpec, // STRFTIME transform applied to a column value
-    substr: SubstrSpec, // SUBSTR(col, start[, length]) extraction
-    round: RoundGroupSpec, // ROUND(col[, digits]) applied to a numeric column value
-};
+    /// A function of the row, with its text in the query.
+    function: struct { spec: scalar.ScalarSpec, text: []const u8 },
 
-/// GROUP BY ROUND(col[, digits]) — rounds a numeric column value to form the key.
-const RoundGroupSpec = struct {
-    col_idx: usize,
-    digits: ?u8, // null => round to nearest integer
-    header: []const u8,
-};
-
-/// Parse a GROUP BY `ROUND(col[, digits])` expression. Returns an allocator-owned
-/// RoundGroupSpec (caller frees `.header`), or null if `raw` is not a ROUND call.
-fn parseRoundGroupRaw(allocator: Allocator, raw: []const u8, column_map: std.StringHashMap(usize)) !?RoundGroupSpec {
-    const t = std.mem.trim(u8, raw, &std.ascii.whitespace);
-    if (t.len < 8 or !std.ascii.startsWithIgnoreCase(t, "ROUND(")) return null;
-    const close = std.mem.lastIndexOfScalar(u8, t, ')') orelse return error.InvalidQuery;
-    if (close != t.len - 1) return null;
-    const inner = t[6..close]; // between ROUND( and )
-    var col_part = inner;
-    var digits: ?u8 = null;
-    if (std.mem.lastIndexOfScalar(u8, inner, ',')) |comma| {
-        col_part = inner[0..comma];
-        const digits_str = std.mem.trim(u8, inner[comma + 1 ..], &std.ascii.whitespace);
-        digits = std.fmt.parseInt(u8, digits_str, 10) catch return error.InvalidQuery;
+    /// The key `expr` stands for; null if it is no column and no function.
+    /// Allocated from `a`, an arena.
+    fn parse(a: Allocator, expr: []const u8, column_map: std.StringHashMap(usize), now_ts: i64) !?GroupSpec {
+        if (column_map.get(try std.ascii.allocLowerString(a, expr))) |i| return .{ .column = i };
+        const spec = try scalar.tryParseScalarAt(expr, column_map, a, now_ts) orelse return null;
+        return .{ .function = .{ .spec = spec, .text = expr } };
     }
-    const col_raw = std.mem.trim(u8, col_part, &std.ascii.whitespace);
-    const col_lower = try allocator.alloc(u8, col_raw.len);
-    defer allocator.free(col_lower);
-    _ = std.ascii.lowerString(col_lower, col_raw);
-    const col_idx = column_map.get(col_lower) orelse return error.ColumnNotFound;
-    return RoundGroupSpec{
-        .col_idx = col_idx,
-        .digits = digits,
-        .header = try allocator.dupe(u8, raw),
-    };
-}
-
-/// Round a numeric field value to form a group key. Writes into `buf` (64 bytes).
-/// Non-numeric input falls through as-is so it still groups deterministically.
-fn applyRoundKey(spec: RoundGroupSpec, s: []const u8, buf: *[64]u8) []const u8 {
-    const val = simd.parseFloatFast(std.mem.trim(u8, s, &std.ascii.whitespace)) catch return s;
-    const d = spec.digits orelse 0;
-    if (d == 0) {
-        return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(@round(val)))}) catch s;
-    }
-    return switch (d) {
-        1 => std.fmt.bufPrint(buf, "{d:.1}", .{val}),
-        2 => std.fmt.bufPrint(buf, "{d:.2}", .{val}),
-        3 => std.fmt.bufPrint(buf, "{d:.3}", .{val}),
-        4 => std.fmt.bufPrint(buf, "{d:.4}", .{val}),
-        5 => std.fmt.bufPrint(buf, "{d:.5}", .{val}),
-        else => std.fmt.bufPrint(buf, "{d:.6}", .{val}),
-    } catch s;
-}
-
-/// Parse a SUBSTR(col, start[, length]) expression. Returns an allocator-owned SubstrSpec
-/// on success, or null if `raw` is not a SUBSTR call.
-fn parseSubstrRaw(allocator: Allocator, raw: []const u8, column_map: std.StringHashMap(usize)) !?SubstrSpec {
-    if (raw.len < 8 or !std.ascii.startsWithIgnoreCase(raw, "SUBSTR(")) return null;
-    const after = raw[7..]; // skip "SUBSTR("
-    const close = std.mem.lastIndexOfScalar(u8, after, ')') orelse return error.InvalidQuery;
-    const inner = std.mem.trim(u8, after[0..close], &std.ascii.whitespace);
-    // Split arguments (col, start[, length]) — simple comma split safe here (no nested parens)
-    var args_it = std.mem.splitScalar(u8, inner, ',');
-    const col_raw_opt = args_it.next();
-    const start_raw_opt = args_it.next();
-    const length_raw_opt = args_it.next();
-    const col_raw = std.mem.trim(u8, col_raw_opt orelse return error.InvalidQuery, &std.ascii.whitespace);
-    const start_raw = std.mem.trim(u8, start_raw_opt orelse return error.InvalidQuery, &std.ascii.whitespace);
-    const col_lower = try allocator.alloc(u8, col_raw.len);
-    defer allocator.free(col_lower);
-    _ = std.ascii.lowerString(col_lower, col_raw);
-    const col_idx = column_map.get(col_lower) orelse return error.ColumnNotFound;
-    const start_1based = std.fmt.parseInt(usize, start_raw, 10) catch return error.InvalidQuery;
-    const length: ?usize = if (length_raw_opt) |lr| blk: {
-        const lt = std.mem.trim(u8, lr, &std.ascii.whitespace);
-        break :blk std.fmt.parseInt(usize, lt, 10) catch return error.InvalidQuery;
-    } else null;
-    return SubstrSpec{
-        .col_idx = col_idx,
-        .start = if (start_1based > 0) start_1based - 1 else 0, // convert to 0-based
-        .length = length,
-        .header = try allocator.dupe(u8, raw),
-    };
-}
-
-/// Apply SUBSTR extraction to a string value.
-fn applySubstr(spec: SubstrSpec, s: []const u8) []const u8 {
-    if (spec.start >= s.len) return "";
-    const tail = s[spec.start..];
-    if (spec.length) |len| return tail[0..@min(len, tail.len)];
-    return tail;
-}
-
-/// Parse a STRFTIME('fmt', col) or STRFTIME(col, 'fmt') expression.  Returns an allocator-owned StrftimeSpec
-/// on success, or null if `raw` is not a STRFTIME call.  The fmt and header fields
-/// must be freed by the caller via allocator.free when no longer needed.
-fn parseStrftimeRaw(allocator: Allocator, raw: []const u8, column_map: std.StringHashMap(usize)) !?StrftimeSpec {
-    if (raw.len < 11 or !std.ascii.startsWithIgnoreCase(raw, "STRFTIME(")) return null;
-    const after = raw[9..]; // skip "STRFTIME("
-    const close = std.mem.lastIndexOfScalar(u8, after, ')') orelse return error.InvalidQuery;
-    const args = try scalar.strftimeArgs(allocator, after[0..close]);
-    defer args.fmt.deinit(allocator);
-    const col_raw = args.col;
-    const col_lower = try allocator.alloc(u8, col_raw.len);
-    defer allocator.free(col_lower);
-    _ = std.ascii.lowerString(col_lower, col_raw);
-    const col_idx = column_map.get(col_lower) orelse return error.ColumnNotFound;
-    const fmt_copy = try allocator.dupe(u8, args.fmt.text);
-    errdefer allocator.free(fmt_copy);
-    return StrftimeSpec{
-        .col_idx = col_idx,
-        .fmt = fmt_copy,
-        .header = try allocator.dupe(u8, raw),
-    };
-}
-
-/// Apply a strftime format to an ISO-8601 datetime string (YYYY-MM-DD HH:MM:SS).
-/// Writes the result into `buf` (64 bytes) and returns the filled slice.
-/// Supported specifiers: %Y %m %d %H %M %S; all other characters are copied literally.
-const applyStrftime = datetime.applyStrftime;
+};
 
 /// Map a DATE_PART unit to the equivalent strftime specifier.
 fn datePartFmt(unit: []const u8) ?[]const u8 {
@@ -5084,6 +4955,9 @@ const GbWorkerCtx = struct {
     chunk_end: usize, // byte offset where this worker's chunk ends (exclusive)
     lower_header: []const []const u8,
     group_specs: []const GroupSpec,
+    /// Whether a key is a function, and a row's function values.
+    functions: bool,
+    scratch: std.heap.ArenaAllocator,
     agg_specs: []const AggSpec,
     where_col_idx: ?usize,
     where_expr: ?parser.Expression, // shallow copy — read-only
@@ -5575,13 +5449,11 @@ inline fn groupCacheSlot(key: []const u8) usize {
     return h % group_cache_slots;
 }
 
-/// The value of one GROUP BY key for a record.
-inline fn groupKeyValue(spec: GroupSpec, record: []const []const u8, buf: *[64]u8) []const u8 {
+/// The value of one GROUP BY key for a record; a function's may come from `a`.
+inline fn groupKeyValue(spec: GroupSpec, record: []const []const u8, a: Allocator) []const u8 {
     return switch (spec) {
         .column => |c| if (c < record.len) record[c] else "",
-        .strftime => |sf| if (sf.col_idx < record.len) applyStrftime(sf.fmt, record[sf.col_idx], buf) else "",
-        .substr => |ss| if (ss.col_idx < record.len) applySubstr(ss, record[ss.col_idx]) else "",
-        .round => |rg| if (rg.col_idx < record.len) applyRoundKey(rg, record[rg.col_idx], buf) else "",
+        .function => |f| scalar.eval(f.spec, record, a),
     };
 }
 
@@ -5625,6 +5497,7 @@ fn gbProcessRecordCore(
     // The key: the values with a NUL between each two. A single plain column
     // is the key as it stands, with no copy.
     const specs = ctx.group_specs;
+    if (ctx.functions) _ = ctx.scratch.reset(.retain_capacity);
     var key: []const u8 = undefined;
     ctx.key_ends.clearRetainingCapacity();
     if (specs.len == 1 and specs[0] == .column) {
@@ -5637,8 +5510,7 @@ fn gbProcessRecordCore(
                 try ctx.key_ends.append(aa, @intCast(key_buf.items.len));
                 try key_buf.append(aa, 0);
             }
-            var buf: [64]u8 = undefined;
-            try key_buf.appendSlice(aa, groupKeyValue(spec, record, &buf));
+            try key_buf.appendSlice(aa, groupKeyValue(spec, record, ctx.scratch.allocator()));
         }
         key = key_buf.items;
     }
@@ -6620,27 +6492,12 @@ fn executeGroupBy(
     // SELECT DISTINCT * ... ORDER BY: every column, by position,
     // as a header may repeat a name or hold one that reads as an expression.
     const every_column = query.all_columns and query.group_by.len == 0;
-    var group_specs = try allocator.alloc(GroupSpec, if (every_column) header.len else query.group_by.len);
-    var n_specs_init: usize = 0;
-    defer {
-        for (group_specs[0..n_specs_init]) |spec| {
-            switch (spec) {
-                .column => {},
-                .strftime => |sf| {
-                    allocator.free(sf.fmt);
-                    allocator.free(sf.header);
-                },
-                .substr => |ss| allocator.free(ss.header),
-                .round => |rg| allocator.free(rg.header),
-            }
-        }
-        allocator.free(group_specs);
-    }
+    var spec_arena = std.heap.ArenaAllocator.init(allocator);
+    defer spec_arena.deinit();
+    const group_specs = try spec_arena.allocator().alloc(GroupSpec, if (every_column) header.len else query.group_by.len);
     if (every_column) {
         for (group_specs, 0..) |*spec, cidx| spec.* = .{ .column = cidx };
-        n_specs_init = group_specs.len;
-    }
-    for (query.group_by, 0..) |raw_col, i| {
+    } else for (query.group_by, group_specs) |raw_col, *spec| {
         // Positional GROUP BY (e.g. "GROUP BY 1") resolves to the
         // corresponding SELECT column's expression — same convention
         // positional ORDER BY already supports (#136).
@@ -6651,55 +6508,15 @@ fn executeGroupBy(
             }
             break :blk raw_col;
         };
-        if (try parseStrftimeRaw(allocator, col, column_map)) |sf| {
-            group_specs[i] = .{ .strftime = sf };
-        } else if (try parseSubstrRaw(allocator, col, column_map)) |ss| {
-            group_specs[i] = .{ .substr = ss };
-        } else if (try parseRoundGroupRaw(allocator, col, column_map)) |rg| {
-            group_specs[i] = .{ .round = rg };
-        } else {
-            const lower = try allocator.alloc(u8, col.len);
-            defer allocator.free(lower);
-            _ = std.ascii.lowerString(lower, col);
-            if (column_map.get(lower)) |cidx| {
-                group_specs[i] = .{ .column = cidx };
-            } else {
-                // Try to resolve as a SELECT alias (e.g. GROUP BY month where SELECT STRFTIME(...) AS month)
-                const resolved: ?[]const u8 = blk: {
-                    if (!query.all_columns) {
-                        for (query.columns) |qcol| {
-                            const sa = splitAlias(qcol);
-                            if (sa.alias) |alias| {
-                                const lower_alias = try allocator.alloc(u8, alias.len);
-                                defer allocator.free(lower_alias);
-                                _ = std.ascii.lowerString(lower_alias, alias);
-                                if (std.mem.eql(u8, lower_alias, lower)) {
-                                    break :blk sa.expr;
-                                }
-                            }
-                        }
-                    }
-                    break :blk null;
-                };
-                if (resolved) |expr| {
-                    if (try parseStrftimeRaw(allocator, expr, column_map)) |sf| {
-                        group_specs[i] = .{ .strftime = sf };
-                    } else if (try parseSubstrRaw(allocator, expr, column_map)) |ss| {
-                        group_specs[i] = .{ .substr = ss };
-                    } else if (try parseRoundGroupRaw(allocator, expr, column_map)) |rg| {
-                        group_specs[i] = .{ .round = rg };
-                    } else {
-                        const lower2 = try allocator.alloc(u8, expr.len);
-                        defer allocator.free(lower2);
-                        _ = std.ascii.lowerString(lower2, expr);
-                        group_specs[i] = .{ .column = column_map.get(lower2) orelse return error.ColumnNotFound };
-                    }
-                } else {
-                    return error.ColumnNotFound;
-                }
-            }
-        }
-        n_specs_init += 1;
+        spec.* = try GroupSpec.parse(spec_arena.allocator(), col, column_map, query.now_ts) orelse blk: {
+            // A SELECT alias (e.g. GROUP BY month where SELECT STRFTIME(...) AS month)
+            if (!query.all_columns) for (query.columns) |qcol| {
+                const sa = splitAlias(qcol);
+                if (!std.ascii.eqlIgnoreCase(sa.alias orelse continue, col)) continue;
+                break :blk try GroupSpec.parse(spec_arena.allocator(), sa.expr, column_map, query.now_ts);
+            };
+            break :blk null;
+        } orelse return columnLookupError(col);
     }
 
     // -- Resolve SELECT columns into ColKind + AggSpec lists ---------------
@@ -6730,24 +6547,21 @@ fn executeGroupBy(
                     try col_kinds.append(allocator, .{ .regular = cidx });
                     try out_header_list.append(allocator, std.mem.trim(u8, header[cidx], " \t\r\n")); // (#101)
                 },
-                .strftime => |sf| {
+                .function => |f| {
                     try col_kinds.append(allocator, .{ .group_key = gi });
-                    try out_header_list.append(allocator, sf.header);
-                },
-                .substr => |ss| {
-                    try col_kinds.append(allocator, .{ .group_key = gi });
-                    try out_header_list.append(allocator, ss.header);
-                },
-                .round => |rg| {
-                    try col_kinds.append(allocator, .{ .group_key = gi });
-                    try out_header_list.append(allocator, rg.header);
+                    try out_header_list.append(allocator, f.text);
                 },
             }
         }
     } else {
-        for (query.columns) |col| {
+        columns: for (query.columns) |col| {
             const sa = splitAlias(col);
             const col_base = sa.expr;
+            for (group_specs, 0..) |spec, gi| if (spec == .function and sql_text.sameExpr(col_base, spec.function.text)) {
+                try col_kinds.append(allocator, .{ .group_key = gi });
+                try out_header_list.append(allocator, sa.alias orelse spec.function.text);
+                continue :columns;
+            };
             // Detect ROUND(inner_agg, n) wrapper — only when rounding an aggregate
             // (e.g. ROUND(AVG(x), 2)). ROUND(plain_col, n) is a GROUP BY key, not
             // a wrapper, and is resolved via the group-key match below.
@@ -6858,61 +6672,33 @@ fn executeGroupBy(
                     try col_kinds.append(allocator, .{ .regular = cidx });
                     try out_header_list.append(allocator, if (sa.alias) |a| a else std.mem.trim(u8, header[cidx], " \t\r\n")); // trim header whitespace (#101)
                 } else {
-                    // Maybe a STRFTIME/SUBSTR expression that also appears in GROUP BY
-                    var gi_found: ?usize = null;
-                    var fn_hdr: []const u8 = "";
-                    for (group_specs, 0..) |spec, gi| {
-                        switch (spec) {
-                            .strftime => |sf| if (std.ascii.eqlIgnoreCase(col_base, sf.header)) {
-                                gi_found = gi;
-                                fn_hdr = sf.header;
-                                break;
-                            },
-                            .substr => |ss| if (std.ascii.eqlIgnoreCase(col_base, ss.header)) {
-                                gi_found = gi;
-                                fn_hdr = ss.header;
-                                break;
-                            },
-                            .round => |rg| if (std.ascii.eqlIgnoreCase(col_base, rg.header)) {
-                                gi_found = gi;
-                                fn_hdr = rg.header;
-                                break;
-                            },
-                            else => {},
-                        }
-                    }
-                    if (gi_found) |gi| {
-                        try col_kinds.append(allocator, .{ .group_key = gi });
-                        try out_header_list.append(allocator, if (sa.alias) |a| a else fn_hdr);
-                    } else {
-                        // Try scalar function applied to a plain GROUP BY column
-                        // e.g. SELECT UPPER(city), COUNT(*) FROM x GROUP BY city
-                        if (try scalar.tryParseScalarAt(effective_col, column_map, allocator, query.now_ts)) |parsed_spec| {
-                            var sc_spec = parsed_spec;
-                            {
-                                errdefer sc_spec.deinit(allocator);
-                                if (sc_spec == .arith) return error.ArithmeticExpressionsNotSupported;
-                                // Find which group_spec slot contains this column
-                                const sc_col_idx = sc_spec.colIdx();
-                                // A clock keyword reads no column, so any key slot will do.
-                                var sc_gi: ?usize = if (sc_spec == .clock and group_specs.len > 0) 0 else null;
-                                for (group_specs, 0..) |spec, gi| {
-                                    if (sc_gi != null) break;
-                                    if (spec == .column and spec.column == sc_col_idx) {
-                                        sc_gi = gi;
-                                        break;
-                                    }
-                                }
-                                if (sc_gi) |gi| {
-                                    try out_header_list.append(allocator, if (sa.alias) |a| a else effective_col);
-                                    try col_kinds.append(allocator, .{ .group_key_scalar = .{ .gi = gi, .spec = sc_spec } });
-                                } else {
-                                    return columnLookupError(effective_col);
+                    // Try scalar function applied to a plain GROUP BY column
+                    // e.g. SELECT UPPER(city), COUNT(*) FROM x GROUP BY city
+                    if (try scalar.tryParseScalarAt(effective_col, column_map, allocator, query.now_ts)) |parsed_spec| {
+                        var sc_spec = parsed_spec;
+                        {
+                            errdefer sc_spec.deinit(allocator);
+                            if (sc_spec == .arith) return error.ArithmeticExpressionsNotSupported;
+                            // Find which group_spec slot contains this column
+                            const sc_col_idx = sc_spec.colIdx();
+                            // A clock keyword reads no column, so any key slot will do.
+                            var sc_gi: ?usize = if (sc_spec == .clock and group_specs.len > 0) 0 else null;
+                            for (group_specs, 0..) |spec, gi| {
+                                if (sc_gi != null) break;
+                                if (spec == .column and spec.column == sc_col_idx) {
+                                    sc_gi = gi;
+                                    break;
                                 }
                             }
-                        } else {
-                            return columnLookupError(effective_col);
+                            if (sc_gi) |gi| {
+                                try out_header_list.append(allocator, if (sa.alias) |a| a else effective_col);
+                                try col_kinds.append(allocator, .{ .group_key_scalar = .{ .gi = gi, .spec = sc_spec } });
+                            } else {
+                                return columnLookupError(effective_col);
+                            }
                         }
+                    } else {
+                        return columnLookupError(effective_col);
                     }
                 }
             }
@@ -7051,6 +6837,10 @@ fn executeGroupBy(
             .chunk_end = plan.end(i),
             .lower_header = lower_header,
             .group_specs = group_specs,
+            .functions = for (group_specs) |s| {
+                if (s == .function) break true;
+            } else false,
+            .scratch = std.heap.ArenaAllocator.init(allocator),
             .agg_specs = agg_specs.items,
             .where_col_idx = where_col_idx,
             .where_expr = query.where_expr,
@@ -7069,6 +6859,7 @@ fn executeGroupBy(
         defer for (workers) |*w| {
             w.groups.deinit();
             w.arena.deinit();
+            w.scratch.deinit();
         };
         if (n_threads == 1) {
             gbWorkerThread(&workers[0]);
@@ -7146,13 +6937,19 @@ fn resolveGroupOrder(a: Allocator, ob: parser.OrderBy, out: *const GroupOutput, 
     // Only the columns the keys read are typed.
     var cols: std.ArrayListUnmanaged(usize) = .empty;
     for (group_of) |g| if (g) |i| if (out.group_specs[i] == .column) try cols.append(a, out.group_specs[i].column);
-    const is_text = try text_columns.sampleScopedColumns(a, data, data_start, opts, opts.text_scope, cols.items);
+    // A function's type can be that of any column it reads.
+    const functions = for (group_of) |g| {
+        if (g != null and out.group_specs[g.?] == .function) break true;
+    } else false;
+    const is_text = if (functions)
+        try text_columns.sampleScoped(a, data, data_start, opts, opts.text_scope)
+    else
+        try text_columns.sampleScopedColumns(a, data, data_start, opts, opts.text_scope, cols.items);
     var late: std.ArrayListUnmanaged(@typeInfo(@FieldType(GroupOrder, "late")).pointer.child) = .empty;
     for (keys, group_of) |*k, group| {
         k.text = if (group) |g| switch (out.group_specs[g]) {
             .column => |c| text_columns.columnIsText(is_text, c),
-            .strftime, .substr => true,
-            .round => false,
+            .function => |f| f.spec.resultIsText(is_text),
         } else if (k.col_idx < n_out) switch (out.kinds[k.col_idx]) {
             .aggregate => |i| out.agg_specs[i].func_type == .min_text or out.agg_specs[i].func_type == .max_text,
             else => false,
