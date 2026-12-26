@@ -5350,6 +5350,7 @@ fn executeScalarAgg(
         num_cores_sa,
         opts.delimiter,
         lower_header.len > 1, // DuckDB skips blank lines unless there is one column
+        true, // data is the mapped file
     ) else null;
     if (fast_count_n) |n| {
         accum.count = @intCast(n);
