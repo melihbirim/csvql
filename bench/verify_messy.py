@@ -18,7 +18,9 @@ first), and text top-N, which csvql ordered by the first 8 bytes only. And
 JOIN, which ignored ORDER BY and DISTINCT. And numbers written `0b101`
 (binary, which csvql did not read) and `nan`, which DuckDB orders after
 every number (csvql dropped it from MAX and comparisons). And ORDER BY over
-stdin, which csvql ignored: it wrote the rows in input order.
+stdin, which csvql ignored: it wrote the rows in input order. And text
+literals in function calls: '''' is one quote, and a comma, THEN or ELSE
+inside quotes is text (#279).
 
 This script writes three files with the same messy content (quoted
 delimiters, "" escapes, quoted newlines, empty fields, needlessly quoted
@@ -43,7 +45,7 @@ import subprocess
 import sys
 import tempfile
 
-WORDS = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "Omega", "10", "9"]
+WORDS = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "Omega", "10", "9", "it's"]
 KEYS = ["red", "green", "blue", "cyan, dark", 'say "hi"', "multi\nline", "plain", ""]
 
 # (name, rows, min bytes, max bytes): one file per execution path.
@@ -108,6 +110,15 @@ QUERIES = [
     ("SELECT a.id, a.n FROM '{f}' a JOIN '{r}' b ON a.k = b.k ORDER BY a.n DESC, a.id", True),
     ("SELECT a.id FROM '{f}' a JOIN '{r}' b ON a.k = b.k ORDER BY b.score, a.id LIMIT 20 OFFSET 10", True),
     ("SELECT DISTINCT b.label, a.y FROM '{f}' a JOIN '{r}' b ON a.k = b.k", False),
+    # Text literals in function calls: a doubled quote is one quote, and a
+    # comma or keyword inside quotes is text.
+    ("SELECT id, REPLACE(s, '''', '_'), REPLACE(s, ' ', ''',''') FROM '{f}'", False),
+    ("SELECT id, SPLIT_PART(s, '''', 2), SPLIT_PART(s, ', ', 1) FROM '{f}'", False),
+    ("SELECT id, CONCAT('''', k, ''', '), COALESCE(k, 'n''a, b') FROM '{f}'", False),
+    ("SELECT id, CASE WHEN s = 'it''s' THEN 'a ELSE b' ELSE 'n''o THEN' END FROM '{f}'", False),
+    ("SELECT id, CONCAT(s, '''s') AS t FROM '{f}' ORDER BY t, id LIMIT 40", True),
+    ("SELECT SUM(CASE WHEN s = 'it''s' THEN 1 ELSE 0 END), COUNT(*) FROM '{f}'", False),
+    ("SELECT COUNT(*) FROM '{f}' WHERE s = 'it''s' OR s LIKE '%it''s 10%'", False),
     ("SELECT DISTINCT a.k FROM '{f}' a LEFT JOIN '{r}' b ON a.k = b.k ORDER BY a.k", True),
 ]
 
