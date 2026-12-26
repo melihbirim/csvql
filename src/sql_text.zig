@@ -101,13 +101,15 @@ pub const CaseParts = struct {
         const cond_and_rest = after_case[5..];
         const then_at = indexOfOutsideQuotes(cond_and_rest, " THEN ") orelse return null;
         const after_then = cond_and_rest[then_at + 6 ..];
-        const else_at = indexOfOutsideQuotes(after_then, " ELSE ") orelse return null;
-        const tail = after_then[else_at + 6 ..];
-        if (tail.len < 3 or !std.ascii.eqlIgnoreCase(tail[tail.len - 3 ..], "END")) return null;
+        if (after_then.len < 4 or !std.ascii.eqlIgnoreCase(after_then[after_then.len - 3 ..], "END")) return null;
+        const body = after_then[0 .. after_then.len - 3];
+        const else_at = indexOfOutsideQuotes(body, " ELSE ");
+        const then_end = else_at orelse body.len;
+        if (else_at == null and !std.ascii.isWhitespace(body[body.len - 1])) return null;
         return .{
             .cond = std.mem.trim(u8, cond_and_rest[0..then_at], ws),
-            .then = std.mem.trim(u8, after_then[0..else_at], ws),
-            .@"else" = std.mem.trim(u8, tail[0 .. tail.len - 3], ws),
+            .then = std.mem.trim(u8, body[0..then_end], ws),
+            .@"else" = if (else_at) |at| std.mem.trim(u8, body[at + 6 ..], ws) else "NULL",
         };
     }
 };
@@ -150,6 +152,9 @@ test "CaseParts: keywords inside quotes are text" {
     try std.testing.expectEqualStrings("s = 'x THEN y'", p.cond);
     try std.testing.expectEqualStrings("'a ELSE b'", p.then);
     try std.testing.expectEqualStrings("'it''s ELSE'", p.@"else");
-    try std.testing.expect(CaseParts.parse("CASE WHEN a = 1 THEN 2 END") == null);
+    const no_else = CaseParts.parse("CASE WHEN a = 1 THEN 2 END").?;
+    try std.testing.expectEqualStrings("2", no_else.then);
+    try std.testing.expectEqualStrings("NULL", no_else.@"else");
+    try std.testing.expect(CaseParts.parse("CASE WHEN a = 1 THEN weekEND") == null);
     try std.testing.expect(CaseParts.parse("case_id") == null);
 }
