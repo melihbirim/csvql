@@ -7389,7 +7389,7 @@ fn writeGroups(
     defer seen.deinit();
 
     if (out.order == null) {
-        if (threads > 1 and writer.* == .csv and query.limit < 0 and offset == 0) {
+        if (threads > 1 and writer.json == null and query.limit < 0 and offset == 0) {
             try writer.flush(); // the header
             var turns = PartTurns{};
             {
@@ -7435,7 +7435,7 @@ fn writeGroups(
     defer gpa.free(runs);
     for (workers, runs) |*w, *r| r.* = w.kept.?.rows.items;
     const kept_src = row_sort.KeptSource{ .slots = out.order.?.slots, .n_keys = out.order.?.keys.len, .delimiter = out.delimiter };
-    if (threads > 1 and writer.* == .csv and query.limit < 0 and offset == 0) {
+    if (threads > 1 and writer.json == null and query.limit < 0 and offset == 0) {
         try writer.flush(); // the header
         return row_sort.writeMergedRuns(gpa, runs, out.order.?.keys, kept_src.source(), threads, output_file);
     }
