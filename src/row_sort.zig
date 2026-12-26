@@ -94,17 +94,35 @@ pub const Row = struct {
         return .{ .v = fast_sort.multiKeyValue(num, desc), .ok = true, .exact = true };
     }
 
-    /// A key's value as a number for a sort that compares values only where
-    /// these are equal: fastKey's, and after every number for a value of a
-    /// number key that is not one.
-    pub fn sortCode(k: Key, v: []const u8) u64 {
-        const f = fastKey(k, v);
-        if (f.ok) return f.v;
-        return if (k.order == .desc) 1 else std.math.maxInt(u64) - 1;
-    }
+    /// Codes for a sort by several keys (group_table.Parts): `codes[i]` is
+    /// fastKey's prefix of key i's value, or a place after every number for a
+    /// value of a number key that is not one. Rows whose codes are all equal
+    /// are compared by value.
+    ///
+    /// Values with equal codes that are not exact can differ, and then the next
+    /// key's codes must not decide. Such a value goes after the exact one with
+    /// its code, if there is one (TextCode), so the next codes are the last
+    /// there are, or the first if key i is descending.
+    pub const Codes = struct {
+        /// What the codes after an inexact one are.
+        rest: ?u64 = null,
 
-    /// sortCode of a value whose text is that of the number `v`.
-    pub fn numberCode(k: Key, v: f64) u64 {
+        pub fn next(self: *Codes, k: Key, v: []const u8) u64 {
+            if (self.rest) |r| return r;
+            const f = fastKey(k, v);
+            if (!f.ok or !f.exact) self.rest = if (k.order == .desc) 0 else std.math.maxInt(u64);
+            if (f.ok) return f.v;
+            return if (k.order == .desc) 1 else std.math.maxInt(u64) - 1;
+        }
+
+        /// next, for a value whose text is that of the number `v`.
+        pub fn nextNumber(self: *Codes, k: Key, v: f64) u64 {
+            return self.rest orelse numberCode(k, v);
+        }
+    };
+
+    /// fastKey's prefix of a value whose text is that of the number `v`.
+    fn numberCode(k: Key, v: f64) u64 {
         return fast_sort.multiKeyValue(if (std.math.isNan(v)) std.math.inf(f64) else v, k.order == .desc);
     }
 

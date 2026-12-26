@@ -10,7 +10,8 @@
 //! with another byte gets the digit of the one below it, or 0, and all ones
 //! after it: no value with that digit is after it in code, and it is not in
 //! bytes. So every value sorts right against each with another code, and one
-//! with the same code is compared by its bytes. The sample decides how much a
+//! with the same code is compared by its bytes. Of values with one code at most
+//! one is exact, and it is the first of them. The sample decides how much a
 //! code tells, never whether it is right.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -34,8 +35,9 @@ pub const TextCode = struct {
         const other = 1 << 15;
     };
 
-    /// `n` is in [1, max]. If `exact`, only this value has this code, and
-    /// `text` gives it back.
+    /// `n` is in [1, max]. If `exact`, the values that are not exact and have
+    /// this code sort after this one, no other exact one has it, and `text`
+    /// gives the value back.
     pub const Code = struct { n: u64, exact: bool };
 
     pub const max: u64 = (1 << 62) - 1;
@@ -136,7 +138,7 @@ fn expectOrder(c: *const TextCode, values: []const []const u8) !void {
         }
         const want = std.mem.order(u8, x, y);
         if (cx.n != cy.n) try std.testing.expectEqual(want, std.math.order(cx.n, cy.n));
-        if (cx.n == cy.n and cx.exact and cy.exact) try std.testing.expectEqual(std.math.Order.eq, want);
+        if (cx.n == cy.n and cx.exact) try std.testing.expectEqual(if (cy.exact) std.math.Order.eq else std.math.Order.lt, want);
     };
 }
 

@@ -6065,12 +6065,13 @@ fn GroupSort(comptime n: usize) type {
 
         pub fn codesOf(self: *Self, row: group_table.Row) ![n]u64 {
             var c: [n]u64 = undefined;
+            var values = row_sort.Row.Codes{};
             self.maker.nextRow();
             for (&self.keys, &c) |k, *x| {
                 x.* = if (self.maker.number(row, k.col_idx)) |v|
-                    row_sort.Row.numberCode(k, v)
+                    values.nextNumber(k, v)
                 else
-                    row_sort.Row.sortCode(k, try self.maker.value(row, k.col_idx));
+                    values.next(k, try self.maker.value(row, k.col_idx));
             }
             return c;
         }

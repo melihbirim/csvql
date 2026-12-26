@@ -1485,6 +1485,7 @@ fn multiKeySortK(
         line.* = data[loc >> 24 ..][0 .. loc & 0xFFFFFF];
     }
     try writeLines(allocator, data, lines, output_indices, opts.delimiter, writer);
+    try writer.flush();
 }
 
 fn sortWorkerThread(ctx: *SortWorkerContext) void {
