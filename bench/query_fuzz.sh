@@ -150,8 +150,8 @@ BEGIN {
     split("name city department", string_cols, " ")
     split("id name age city salary department", all_cols_any, " ")
     split("COUNT SUM AVG MIN MAX VARIANCE STDDEV MEDIAN", aggs, " ")
-    split("= != > >= < <=", numeric_ops, " ")
-    split("= !=", string_ops, " ")
+    split("= != > >= < <= <>", numeric_ops, " ")
+    split("= != <>", string_ops, " ")
 
     # Sample real values per string column from the fixture (first 5000
     # rows) so string predicates have a realistic hit rate.
@@ -228,7 +228,7 @@ function gen_predicate() {
         return col ((myrand() < 0.5) ? " IS NULL" : " IS NOT NULL")
     } else if (r < 0.38) {
         col = pick(numeric_cols, 3)
-        op = pick(numeric_ops, 6)
+        op = pick(numeric_ops, 7)
         return col " " op " " rand_numeric_val(col)
     } else if (r < 0.48) {
         # BETWEEN low AND high (inclusive numeric range).
@@ -252,7 +252,7 @@ function gen_predicate() {
         return col " " kw " " sql_quote(pattern)
     } else if (r < 0.75) {
         col = pick(string_cols, 3)
-        op = pick(string_ops, 2)
+        op = pick(string_ops, 3)
         return col " " op " " sql_quote(rand_string_val(col))
     } else if (r < 0.87) {
         # IN / NOT IN over a literal list — numeric or string column.
@@ -271,7 +271,7 @@ function gen_predicate() {
         return col " " kw " (" list ")"
     } else {
         col = pick(string_cols, 3)
-        op = pick(string_ops, 2)
+        op = pick(string_ops, 3)
         return col " " op " " sql_quote(rand_string_val(col))
     }
 }
@@ -319,7 +319,7 @@ function emit_groupby_agg() {
         having_agg = pick(aggs, 8)
         having_col = pick(numeric_cols, 3)
         having_arg = (having_agg == "COUNT" && myrand() < 0.3) ? "*" : having_col
-        having_op = pick(numeric_ops, 6)
+        having_op = pick(numeric_ops, 7)
         having_val = rand_numeric_val(having_col)
         having = " HAVING " having_agg "(" having_arg ") " having_op " " having_val
     }

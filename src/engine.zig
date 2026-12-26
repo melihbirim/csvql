@@ -6426,10 +6426,13 @@ fn gbProcessRecordCore(
     const slot = &ctx.group_cache[groupCacheSlot(key)];
     if (slot.accum) |acc| if (std.mem.eql(u8, slot.key, key)) return gbApplyAggs(ctx, aa, acc, record);
 
+    // getOrPut grows a full map before it looks the key up, so even finding an
+    // existing key can move every value: forget them all when it did. An
+    // insert that did not grow the map moves nothing.
+    const capacity = ctx.partial_map.capacity();
     const gop = try ctx.partial_map.getOrPut(key);
+    if (ctx.partial_map.capacity() != capacity) ctx.group_cache = [_]GroupCacheSlot{.{}} ** group_cache_slots;
     if (!gop.found_existing) {
-        // The insert may have moved every value: forget them all.
-        ctx.group_cache = [_]GroupCacheSlot{.{}} ** group_cache_slots;
         gop.key_ptr.* = try aa.dupe(u8, key);
         var key_vals = try aa.alloc([]const u8, ctx.group_specs.len);
         for (ctx.group_specs, 0..) |spec, gi| {
@@ -13324,6 +13327,35 @@ test "CSV output quotes the delimiter and a lone empty field on every path" {
                 try std.testing.expectEqualStrings(c[1], got);
             }
         }
+    }
+}
+
+test "GROUP BY group cache: a lookup that grows the map does not lose a count" {
+    // getOrPut grows a full map even when the key is already there. Every
+    // k<n> here is followed by a key that exists and then by itself again, so
+    // whenever adding k<n> filled the map, "hot" grows it and the second k<n>
+    // would count into the copy of its group the map had moved away from.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n_keys = 70_000;
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        const pad = "padding-to-make-the-file-large-enough-for-workers";
+        try w.writeAll("k,v,pad\n");
+        for (0..n_keys) |i| try w.print("k{d},1,{s}\nhot,1,{s}\nk{d},1,{s}\n", .{ i, pad, pad, i, pad });
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
+    const sql = "SELECT k, COUNT(*) AS n FROM '{s}' GROUP BY k HAVING COUNT(*) != 2";
+    for ([_]usize{ 1, 2, 4 }) |threads| {
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings("k,n\nhot,70000\n", got);
     }
 }
 
