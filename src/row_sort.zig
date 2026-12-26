@@ -118,6 +118,17 @@ pub const Row = struct {
         return initIn(buf[n + 4 ..], keys, vals, at);
     }
 
+    /// A copy, made in `a`, of a row of `n` keys made with initRest.
+    pub fn dupeRest(self: Row, a: Allocator, n: usize) !Row {
+        const from = self.restFirst();
+        const blob = self.blobBytes(n);
+        const before_blob = @intFromPtr(self.blob) - @intFromPtr(from);
+        const copy = try a.dupe(u8, from[0 .. before_blob + blob.len]);
+        var r = self;
+        r.blob = copy.ptr + before_blob;
+        return r;
+    }
+
     /// Word `i` before the blob: its Source's data for the row.
     pub fn word(self: Row, i: usize) ?*const anyopaque {
         const p = self.blob - 8 * (i + 1);
@@ -333,12 +344,17 @@ pub const KeptSource = struct {
     fn write(ctx: *const anyopaque, s: *Scratch, row: Row, buf: *std.ArrayList(u8)) anyerror!void {
         const self: *const KeptSource = @ptrCast(@alignCast(ctx));
         try s.out.resize(s.gpa, self.slots.len);
+        self.values(row, s.out.items);
+        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
+    }
+
+    /// The row's output values, one per slot.
+    pub fn values(self: *const KeptSource, row: Row, out: [][]const u8) void {
         var p = row.restFirst();
-        for (self.slots, s.out.items) |slot, *v| v.* = switch (slot) {
+        for (self.slots, out) |slot, *v| v.* = switch (slot) {
             .key => |i| row.key(self.n_keys, i),
             .rest => Row.restNext(&p),
         };
-        try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
     }
 };
 
@@ -361,6 +377,117 @@ pub const LineSource = struct {
         try csv.appendCsvRecord(buf, s.gpa, s.out.items, self.delimiter);
     }
 };
+
+/// Collects rows made by initRest for a sort: all of them, or the first `k`
+/// in sort order (a LIMIT), dropping the others as it goes.
+pub const Keeper = struct {
+    gpa: Allocator,
+    keys: []const Key,
+    k: ?usize,
+    rows: std.ArrayListUnmanaged(Row) = .empty,
+    /// The kept rows' bytes.
+    arena: std.heap.ArenaAllocator,
+    /// A row that may not be kept.
+    trial: std.heap.ArenaAllocator,
+    /// The last of `k` rows: one after it is dropped.
+    worst: ?Row = null,
+
+    pub fn init(gpa: Allocator, keys: []const Key, k: ?usize) Keeper {
+        return .{ .gpa = gpa, .keys = keys, .k = k, .arena = std.heap.ArenaAllocator.init(gpa), .trial = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    pub fn deinit(self: *Keeper) void {
+        self.rows.deinit(self.gpa);
+        self.arena.deinit();
+        self.trial.deinit();
+    }
+
+    /// Row.initRest's arguments.
+    pub fn add(self: *Keeper, vals: []const []const u8, at: u64, rest: []const []const u8) !void {
+        const k = self.k orelse return self.rows.append(self.gpa, try Row.initRest(self.arena.allocator(), self.keys, vals, at, rest));
+        if (k == 0) return;
+        if (self.worst) |w| {
+            _ = self.trial.reset(.retain_capacity);
+            if (!Row.before(self.keys, try Row.initRest(self.trial.allocator(), self.keys, vals, at, rest), w)) return;
+        }
+        try self.rows.append(self.gpa, try Row.initRest(self.arena.allocator(), self.keys, vals, at, rest));
+        if (self.rows.items.len < @max(1024, 2 * k)) return;
+        self.finish();
+        self.worst = self.rows.items[k - 1];
+        // The dropped rows' bytes are half the arena or more: copy the kept
+        // ones out and let it go.
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        for (self.rows.items) |*r| r.* = try r.dupeRest(arena.allocator(), self.keys.len);
+        self.worst = self.rows.items[k - 1];
+        self.arena.deinit();
+        self.arena = arena;
+    }
+
+    /// Sort what was kept, down to the first `k`.
+    pub fn finish(self: *Keeper) void {
+        Row.sort(self.keys, self.rows.items);
+        if (self.k) |k| if (self.rows.items.len > k) self.rows.shrinkRetainingCapacity(k);
+    }
+};
+
+/// Sorted runs of rows, one row at a time in merged order. On ties a lower
+/// run goes first.
+pub const Merge = struct {
+    gpa: Allocator,
+    runs: []const []const Row,
+    keys: []const Key,
+    heads: []usize,
+
+    pub fn init(gpa: Allocator, runs: []const []const Row, keys: []const Key) !Merge {
+        const heads = try gpa.alloc(usize, runs.len);
+        @memset(heads, 0);
+        return .{ .gpa = gpa, .runs = runs, .keys = keys, .heads = heads };
+    }
+
+    pub fn deinit(self: *Merge) void {
+        self.gpa.free(self.heads);
+    }
+
+    pub fn next(self: *Merge) ?Row {
+        var best: ?usize = null;
+        for (self.runs, self.heads, 0..) |run, h, r| {
+            if (h == run.len) continue;
+            if (best == null or Row.order(self.keys, run[h], self.runs[best.?][self.heads[best.?]]) == .lt) best = r;
+        }
+        const b = best orelse return null;
+        self.heads[b] += 1;
+        return self.runs[b][self.heads[b] - 1];
+    }
+};
+
+test "Keeper keeps the first k rows of the whole sort, ties in input order" {
+    const gpa = std.testing.allocator;
+    const keys = [_]Key{ .{ .col_idx = 0, .order = .desc }, .{ .col_idx = 1, .order = .asc, .text = true } };
+    for ([_]?usize{ null, 0, 1, 10, 700, 5000 }) |k| {
+        // Falling and rising values: in one half every row beats those before.
+        var all = Keeper.init(gpa, &keys, null);
+        defer all.deinit();
+        var some = Keeper.init(gpa, &keys, k);
+        defer some.deinit();
+        for (0..6000) |i| {
+            var b: [3][16]u8 = undefined;
+            const n = if (i < 3000) i / 3 else 6000 - i;
+            const v = [_][]const u8{ try std.fmt.bufPrint(&b[0], "{d}", .{n}), try std.fmt.bufPrint(&b[1], "t{d}", .{i % 5}) };
+            const rest = [_][]const u8{try std.fmt.bufPrint(&b[2], "{d}", .{i})};
+            try all.add(&v, i, &rest);
+            try some.add(&v, i, &rest);
+        }
+        all.finish();
+        some.finish();
+        try std.testing.expectEqual(@min(k orelse 6000, 6000), some.rows.items.len);
+        for (all.rows.items[0..some.rows.items.len], some.rows.items) |a, b| {
+            var pa = a.restFirst();
+            var pb = b.restFirst();
+            try std.testing.expectEqualStrings(Row.restNext(&pa), Row.restNext(&pb));
+        }
+    }
+}
 
 /// How far ahead in a run writeMergedRuns asks for a row's blob and words,
 /// and for its record in the file. Per run, so with a run per thread the
