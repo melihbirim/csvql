@@ -12,34 +12,7 @@ pub const DateTime = struct {
 
     /// Convert DateTime to Unix timestamp (seconds since 1970-01-01 00:00:00 UTC)
     pub fn toTimestamp(self: DateTime) i64 {
-        // Days since epoch calculation
-        var days: i64 = 0;
-
-        // Add years (accounting for leap years, handles pre-1970 dates)
-        if (self.year >= 1970) {
-            var year: i32 = 1970;
-            while (year < self.year) : (year += 1) {
-                days += if (isLeapYear(year)) 366 else 365;
-            }
-        } else {
-            var year: i32 = 1969;
-            while (year >= self.year) : (year -= 1) {
-                days -= if (isLeapYear(year)) 366 else 365;
-            }
-        }
-
-        // Add months
-        const days_in_month = [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-        var month: u8 = 1;
-        while (month < self.month) : (month += 1) {
-            days += days_in_month[month - 1];
-            if (month == 2 and isLeapYear(self.year)) {
-                days += 1; // Leap year February
-            }
-        }
-
-        // Add days
-        days += self.day - 1;
+        const days = daysFromDate(self.year, self.month, self.day);
 
         // Convert to seconds and add time components
         return days * 86400 + @as(i64, self.hour) * 3600 + @as(i64, self.minute) * 60 + @as(i64, self.second);
@@ -47,64 +20,48 @@ pub const DateTime = struct {
 
     /// Create DateTime from Unix timestamp
     pub fn fromTimestamp(timestamp: i64) DateTime {
-        var remaining_seconds = timestamp;
-
-        // Calculate days since epoch
-        const days_since_epoch = @divFloor(remaining_seconds, 86400);
-        remaining_seconds = @mod(remaining_seconds, 86400);
-
-        // Calculate time components
-        const hour = @as(u8, @intCast(@divFloor(remaining_seconds, 3600)));
-        remaining_seconds = @mod(remaining_seconds, 3600);
-        const minute = @as(u8, @intCast(@divFloor(remaining_seconds, 60)));
-        const second = @as(u8, @intCast(@mod(remaining_seconds, 60)));
-
-        // Calculate date from days (handles negative/pre-epoch timestamps)
-        var year: i32 = 1970;
-        var remaining_days = days_since_epoch;
-
-        if (remaining_days >= 0) {
-            while (true) {
-                const days_in_year: i64 = if (isLeapYear(year)) 366 else 365;
-                if (remaining_days < days_in_year) break;
-                remaining_days -= days_in_year;
-                year += 1;
-            }
-        } else {
-            year = 1969;
-            while (true) {
-                const days_in_year: i64 = if (isLeapYear(year)) 366 else 365;
-                remaining_days += days_in_year;
-                if (remaining_days >= 0) break;
-                year -= 1;
-            }
-        }
-
-        // Find month and day
-        const days_in_month = [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-        var month: u8 = 1;
-        var day_in_month: i64 = remaining_days;
-
-        for (days_in_month) |days| {
-            var month_days = @as(i64, days);
-            if (month == 2 and isLeapYear(year)) {
-                month_days += 1;
-            }
-            if (day_in_month < month_days) break;
-            day_in_month -= month_days;
-            month += 1;
-        }
-
+        const date = dateFromDays(@divFloor(timestamp, 86400));
+        const seconds = @mod(timestamp, 86400);
         return DateTime{
-            .year = year,
-            .month = month,
-            .day = @as(u8, @intCast(day_in_month + 1)),
-            .hour = hour,
-            .minute = minute,
-            .second = second,
+            .year = date.year,
+            .month = date.month,
+            .day = date.day,
+            .hour = @intCast(@divFloor(seconds, 3600)),
+            .minute = @intCast(@divFloor(@mod(seconds, 3600), 60)),
+            .second = @intCast(@mod(seconds, 60)),
         };
     }
 };
+
+// Dates to days since 1970-01-01 and back, in 400-year cycles of years that
+// start in March, so that a leap day is a year's last.
+const days_per_cycle = 146097;
+const days_to_1970 = 719468; // from 0000-03-01
+
+fn daysFromDate(year: i32, month: u8, day: u8) i64 {
+    const y = @as(i64, year) - @intFromBool(month <= 2);
+    const cycle = @divFloor(y, 400);
+    const year_of_cycle = y - cycle * 400;
+    const month_from_march: i64 = if (month > 2) month - 3 else month + 9;
+    const day_of_year = @divFloor(153 * month_from_march + 2, 5) + day - 1;
+    const day_of_cycle = year_of_cycle * 365 + @divFloor(year_of_cycle, 4) - @divFloor(year_of_cycle, 100) + day_of_year;
+    return cycle * days_per_cycle + day_of_cycle - days_to_1970;
+}
+
+fn dateFromDays(days: i64) struct { year: i32, month: u8, day: u8 } {
+    const z = days + days_to_1970;
+    const cycle = @divFloor(z, days_per_cycle);
+    const day_of_cycle = z - cycle * days_per_cycle;
+    const year_of_cycle = @divFloor(day_of_cycle - @divFloor(day_of_cycle, 1460) + @divFloor(day_of_cycle, 36524) - @divFloor(day_of_cycle, 146096), 365);
+    const day_of_year = day_of_cycle - (365 * year_of_cycle + @divFloor(year_of_cycle, 4) - @divFloor(year_of_cycle, 100));
+    const month_from_march = @divFloor(5 * day_of_year + 2, 153);
+    const month: u8 = @intCast(if (month_from_march < 10) month_from_march + 3 else month_from_march - 9);
+    return .{
+        .year = std.math.lossyCast(i32, year_of_cycle + cycle * 400 + @intFromBool(month <= 2)),
+        .month = month,
+        .day = @intCast(day_of_year - @divFloor(153 * month_from_march + 2, 5) + 1),
+    };
+}
 
 fn isLeapYear(year: i32) bool {
     return (@rem(year, 4) == 0 and @rem(year, 100) != 0) or (@rem(year, 400) == 0);
@@ -122,6 +79,12 @@ fn daysInMonth(month: u8, year: i32) u8 {
 /// Parse a date/datetime string in various formats, auto-detecting the format
 /// Returns Unix timestamp (seconds since epoch)
 pub fn parseDateTime(s: []const u8) !i64 {
+    return (try parseParts(s)).toTimestamp();
+}
+
+/// As parseDateTime, but the date and time as written.
+fn parseParts(s: []const u8) !DateTime {
+    if (parseFixedISO(s)) |dt| return dt;
     if (s.len == 0) return error.InvalidDate;
 
     // Try different formats based on separators
@@ -151,8 +114,37 @@ pub fn parseDateTime(s: []const u8) !i64 {
     return error.UnknownDateFormat;
 }
 
+/// A valid YYYY-MM-DD, alone or followed by a space or `T` and HH:MM:SS: what
+/// nearly every value is. Null for any other, which parseParts tries further.
+fn parseFixedISO(s: []const u8) ?DateTime {
+    if (s.len != 10 and s.len != 19) return null;
+    if (s[4] != '-' or s[7] != '-') return null;
+    const century = twoDigits(s[0..2]) orelse return null;
+    const year = twoDigits(s[2..4]) orelse return null;
+    var dt = DateTime{
+        .year = @as(i32, century) * 100 + year,
+        .month = twoDigits(s[5..7]) orelse return null,
+        .day = twoDigits(s[8..10]) orelse return null,
+    };
+    if (dt.day < 1 or dt.day > daysInMonth(dt.month, dt.year)) return null;
+    if (s.len == 10) return dt;
+    if ((s[10] != ' ' and s[10] != 'T') or s[13] != ':' or s[16] != ':') return null;
+    dt.hour = twoDigits(s[11..13]) orelse return null;
+    dt.minute = twoDigits(s[14..16]) orelse return null;
+    dt.second = twoDigits(s[17..19]) orelse return null;
+    if (dt.hour > 23 or dt.minute > 59 or dt.second > 59) return null;
+    return dt;
+}
+
+inline fn twoDigits(s: *const [2]u8) ?u8 {
+    const a = s[0] -% '0';
+    const b = s[1] -% '0';
+    if (a > 9 or b > 9) return null;
+    return a * 10 + b;
+}
+
 /// Parse ISO-8601 format: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS or YYYY-MM-DD HH:MM:SS
-fn parseISO(s: []const u8) !i64 {
+fn parseISO(s: []const u8) !DateTime {
     // Find date/time separator (T or space); explicit ?usize so null propagates correctly
     const time_sep_idx: ?usize = std.mem.indexOf(u8, s, "T") orelse std.mem.indexOf(u8, s, " ");
 
@@ -209,11 +201,11 @@ fn parseISO(s: []const u8) !i64 {
         if (dt.second > 59) return error.InvalidSecond;
     }
 
-    return dt.toTimestamp();
+    return dt;
 }
 
 /// Parse US format: MM/DD/YYYY or MM/DD/YYYY HH:MM:SS
-fn parseSlashDate(s: []const u8) !i64 {
+fn parseSlashDate(s: []const u8) !DateTime {
     const space_idx = std.mem.indexOf(u8, s, " ");
     const date_part = if (space_idx) |idx| s[0..idx] else s;
     const time_part = if (space_idx) |idx|
@@ -258,11 +250,11 @@ fn parseSlashDate(s: []const u8) !i64 {
         if (dt.second > 59) return error.InvalidSecond;
     }
 
-    return dt.toTimestamp();
+    return dt;
 }
 
 /// Parse EU/Windows format: DD.MM.YYYY or DD.MM.YYYY HH:MM:SS
-fn parseDotDate(s: []const u8) !i64 {
+fn parseDotDate(s: []const u8) !DateTime {
     const space_idx = std.mem.indexOf(u8, s, " ");
     const date_part = if (space_idx) |idx| s[0..idx] else s;
     const time_part = if (space_idx) |idx|
@@ -307,11 +299,11 @@ fn parseDotDate(s: []const u8) !i64 {
         if (dt.second > 59) return error.InvalidSecond;
     }
 
-    return dt.toTimestamp();
+    return dt;
 }
 
 /// Parse compact format: YYYYMMDD or YYYYMMDDHHMMSS
-fn parseCompact(s: []const u8) !i64 {
+fn parseCompact(s: []const u8) !DateTime {
     if (s.len < 8) return error.InvalidDate;
 
     const year = try std.fmt.parseInt(i32, s[0..4], 10);
@@ -338,7 +330,7 @@ fn parseCompact(s: []const u8) !i64 {
         if (dt.second > 59) return error.InvalidSecond;
     }
 
-    return dt.toTimestamp();
+    return dt;
 }
 
 /// Format a Unix timestamp as ISO-8601: YYYY-MM-DD HH:MM:SS
@@ -372,8 +364,8 @@ pub fn applyStrftime(fmt: []const u8, date_str: []const u8, buf: *[64]u8) []cons
     // An empty value is NULL, and so is STRFTIME of it: not the format's
     // literal characters (`/` for '%m/%d').
     if (date_str.len == 0) return "";
-    if (parseDateTime(date_str)) |ts| {
-        return applyStrftimeParsed(fmt, DateTime.fromTimestamp(ts), buf);
+    if (parseParts(date_str)) |dt| {
+        return applyStrftimeParsed(fmt, dt, buf);
     } else |_| {
         return applyStrftimeRawFallback(fmt, date_str, buf);
     }
@@ -386,12 +378,16 @@ fn applyStrftimeParsed(fmt: []const u8, dt: DateTime, buf: *[64]u8) []const u8 {
         if (fmt[fi] == '%' and fi + 1 < fmt.len) {
             fi += 1;
             const written = switch (fmt[fi]) {
-                'Y' => std.fmt.bufPrint(buf[pos..], "{d:0>4}", .{@as(u32, @intCast(if (dt.year >= 0) dt.year else -dt.year))}) catch "",
-                'm' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.month}) catch "",
-                'd' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.day}) catch "",
-                'H' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.hour}) catch "",
-                'M' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.minute}) catch "",
-                'S' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.second}) catch "",
+                'Y' => if (dt.year >= 0 and dt.year <= 9999) blk: {
+                    _ = putTwoDigits(buf[pos..][0..2], @intCast(@divFloor(dt.year, 100)));
+                    _ = putTwoDigits(buf[pos + 2 ..][0..2], @intCast(@mod(dt.year, 100)));
+                    break :blk buf[pos..][0..4];
+                } else std.fmt.bufPrint(buf[pos..], "{d:0>4}", .{@abs(dt.year)}) catch "",
+                'm' => putTwoDigits(buf[pos..][0..2], dt.month),
+                'd' => putTwoDigits(buf[pos..][0..2], dt.day),
+                'H' => putTwoDigits(buf[pos..][0..2], dt.hour),
+                'M' => putTwoDigits(buf[pos..][0..2], dt.minute),
+                'S' => putTwoDigits(buf[pos..][0..2], dt.second),
                 else => blk: {
                     if (pos + 2 > buf.len) break :blk "";
                     buf[pos] = '%';
@@ -406,6 +402,11 @@ fn applyStrftimeParsed(fmt: []const u8, dt: DateTime, buf: *[64]u8) []const u8 {
         }
     }
     return buf[0..pos];
+}
+
+fn putTwoDigits(buf: *[2]u8, n: u8) []const u8 {
+    buf.* = std.fmt.digits2(n);
+    return buf;
 }
 
 /// Original fixed-offset ISO-8601 (YYYY-MM-DD HH:MM:SS) byte slicing —
@@ -527,6 +528,43 @@ pub fn queryInstant() error{InvalidClockOverride}!i64 {
 }
 
 // Tests
+test "days since 1970 and dates, one by one" {
+    // Every day from 1599 to 2401: both leap-century kinds, before and after 1970.
+    var date = DateTime{ .year = 1599, .month = 1, .day = 1 };
+    var ts: i64 = -135_505 * 86400;
+    while (date.year < 2402) : (ts += 86400) {
+        try std.testing.expectEqual(ts, date.toTimestamp());
+        try std.testing.expectEqual(date, DateTime.fromTimestamp(ts));
+        try std.testing.expectEqual(DateTime{ .year = date.year, .month = date.month, .day = date.day, .hour = 23, .minute = 59, .second = 59 }, DateTime.fromTimestamp(ts + 86399));
+        date.day += 1;
+        if (date.day > daysInMonth(date.month, date.year)) {
+            date.day = 1;
+            date.month += 1;
+        }
+        if (date.month > 12) {
+            date.month = 1;
+            date.year += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 0), (DateTime{ .year = 1970, .month = 1, .day = 1 }).toTimestamp());
+}
+
+test "parseFixedISO reads what parseISO reads" {
+    const values = [_][]const u8{
+        "2024-02-29",          "2023-02-29",          "2024-13-01",          "2024-00-10",          "2024-01-00",          "2024-01-32",          "0001-01-01",          "9999-12-31",
+        "2024-02-29 23:59:59", "2024-02-29T00:00:00", "2024-02-29 24:00:00", "2024-02-29 23:60:00", "2024-02-29 23:59:60", "2024-02-29x00:00:00", "2024-02-29 00-00:00", "2024-02-29 00:00.00",
+        "2024-02-29 0a:00:00", "202a-02-29",          "+024-02-29",          "2024/02/29",          "2_24-02-29",          "2024-2-029",          "2024-02-29 00:00:0Z", "2024-01-05 1:02:03",
+        "",
+    };
+    var fixed: usize = 0;
+    for (values) |v| {
+        const got = parseFixedISO(v) orelse continue;
+        fixed += 1;
+        try std.testing.expectEqual(try parseISO(v), got);
+    }
+    try std.testing.expectEqual(@as(usize, 5), fixed);
+}
+
 test "parse ISO-8601 date" {
     const ts = try parseDateTime("2026-01-15");
     const dt = DateTime.fromTimestamp(ts);

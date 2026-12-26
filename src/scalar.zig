@@ -18,6 +18,8 @@ const Allocator = std.mem.Allocator;
 const datetime = @import("datetime.zig");
 const arith = @import("arith.zig");
 const csv_mod = @import("csv.zig");
+const sql_text = @import("sql_text.zig");
+const Literal = sql_text.Literal;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -68,13 +70,13 @@ pub const ScalarSpec = union(enum) {
 
     pub const ReplaceArgs = struct {
         col_idx: usize,
-        from: []const u8, // slice into the query expr (query-lifetime)
-        to: []const u8,
+        from: Literal,
+        to: Literal,
     };
 
     pub const SplitPartArgs = struct {
         col_idx: usize,
-        delim: []const u8, // slice into the query expr
+        delim: Literal,
         n: usize, // 1-based field index
     };
 
@@ -91,14 +93,13 @@ pub const ScalarSpec = union(enum) {
 
     pub const PositionArgs = struct {
         col_idx: usize,
-        needle: []const u8, // without the quotes, doubled quotes collapsed (#257)
-        needle_owned: bool = false, // true when `needle` was allocated to collapse a doubled quote
+        needle: Literal,
     };
 
     pub const PadArgs = struct {
         col_idx: usize,
         target_len: usize,
-        pad: []const u8, // slice into the query expr; defaults to " " when omitted
+        pad: Literal, // defaults to " " when omitted
     };
 
     pub const ModArgs = struct {
@@ -136,8 +137,8 @@ pub const ScalarSpec = union(enum) {
 
     pub const NullifArgs = struct {
         col_idx: usize,
-        /// A quoted literal, without the quotes: compared byte for byte.
-        literal: []const u8,
+        /// A quoted literal: compared byte for byte.
+        literal: Literal,
         /// Set for a bare numeric literal: the field is compared as a number
         /// instead, so `NULLIF(age, 30)` also matches `30.0`.
         numeric: ?f64,
@@ -147,7 +148,7 @@ pub const ScalarSpec = union(enum) {
     pub const CoalesceArgs = struct {
         cols_buf: [8]usize = undefined,
         cols_len: usize,
-        fallback: []const u8,
+        fallback: Literal,
 
         pub fn cols(self: *const CoalesceArgs) []const usize {
             return self.cols_buf[0..self.cols_len];
@@ -176,7 +177,7 @@ pub const ScalarSpec = union(enum) {
     };
 
     pub const StrftimeArgs = struct {
-        fmt: []const u8, // e.g. "%Y-%m" — slice into the query expr
+        fmt: Literal, // e.g. "%Y-%m"
         date_col: usize,
     };
 
@@ -189,16 +190,20 @@ pub const ScalarSpec = union(enum) {
     /// string literal, a bare numeric literal, a column reference, or any
     /// other scalar expression such as UPPER(s) or NOW() (#258).
     pub const CaseValue = union(enum) {
-        string_lit: []const u8,
+        string_lit: Literal,
         numeric_lit: f64,
         col_idx: usize,
         scalar: *const ScalarSpec,
 
         pub fn deinit(self: CaseValue, allocator: Allocator) void {
-            if (self == .scalar) {
-                const inner = @constCast(self.scalar);
-                inner.deinit(allocator);
-                allocator.destroy(inner);
+            switch (self) {
+                .scalar => |s| {
+                    const inner = @constCast(s);
+                    inner.deinit(allocator);
+                    allocator.destroy(inner);
+                },
+                .string_lit => |l| l.deinit(allocator),
+                .numeric_lit, .col_idx => {},
             }
         }
     };
@@ -208,7 +213,7 @@ pub const ScalarSpec = union(enum) {
     /// One CONCAT argument: either a column reference or a string literal.
     pub const ConcatPart = union(enum) {
         col_idx: usize,
-        literal: []const u8, // slice into the query expr (query-lifetime)
+        literal: Literal,
     };
 
     /// Up to 8 args for CONCAT.
@@ -218,6 +223,10 @@ pub const ScalarSpec = union(enum) {
 
         pub fn parts(self: *const ConcatArgs) []const ConcatPart {
             return self.parts_buf[0..self.parts_len];
+        }
+
+        pub fn deinit(self: *const ConcatArgs, allocator: Allocator) void {
+            for (self.parts()) |p| if (p == .literal) p.literal.deinit(allocator);
         }
     };
 
@@ -244,8 +253,7 @@ pub const ScalarSpec = union(enum) {
         cond_col_idx: usize,
         op: CaseOp,
         rhs_numeric: ?f64, // set when the WHEN condition's RHS is numeric
-        rhs_string: ?[]const u8, // set when the WHEN condition's RHS is a string literal
-        rhs_owned: bool = false, // rhs_string was allocated (a clock keyword), free on deinit
+        rhs_string: ?Literal, // set when the WHEN condition's RHS is a string literal
         then_val: CaseValue,
         else_val: CaseValue,
         /// Text the literal slices point into when the caller built it
@@ -311,11 +319,11 @@ pub const ScalarSpec = union(enum) {
             .cast_int, .cast_float, .datediff, .extract, .round_op, .arith, .is_null_check => false,
             .coalesce => |a| for (a.cols()) |c| {
                 if (colText(is_text, c)) break true;
-            } else litText(a.fallback),
+            } else litText(a.fallback.text),
             .nullif => |a| colText(is_text, a.col_idx),
             .greatest, .least => |a| for (a.parts()) |p| switch (p) {
                 .col_idx => |c| if (colText(is_text, c)) break true,
-                .literal => |l| if (litText(l)) break true,
+                .literal => |l| if (litText(l.text)) break true,
             } else false,
             .nested => |a| a.outer_fn != .length,
             .case_when => |a| caseValueText(a.then_val, is_text) or caseValueText(a.else_val, is_text),
@@ -341,11 +349,21 @@ pub const ScalarSpec = union(enum) {
             },
             .clock => |text| allocator.free(text),
             .arith => |e| e.deinit(allocator),
-            .position => |a| if (a.needle_owned) allocator.free(a.needle),
+            .position => |a| a.needle.deinit(allocator),
+            .lpad, .rpad => |a| a.pad.deinit(allocator),
+            .replace => |a| {
+                a.from.deinit(allocator);
+                a.to.deinit(allocator);
+            },
+            .split_part => |a| a.delim.deinit(allocator),
+            .coalesce => |a| a.fallback.deinit(allocator),
+            .nullif => |a| a.literal.deinit(allocator),
+            .strftime => |a| a.fmt.deinit(allocator),
+            .concat, .greatest, .least => |a| a.deinit(allocator),
             .case_when => |a| {
                 a.then_val.deinit(allocator);
                 a.else_val.deinit(allocator);
-                if (a.rhs_owned) allocator.free(a.rhs_string.?);
+                if (a.rhs_string) |r| r.deinit(allocator);
                 if (a.owned_text) |txt| allocator.free(txt);
             },
             else => {},
@@ -412,11 +430,11 @@ pub fn tryParseScalarAt(
 
     // col IS NULL / col IS NOT NULL as a SELECT expression has no wrapping
     // parens either, so it must be checked before the paren-based dispatch.
-    if (std.ascii.indexOfIgnoreCase(t, " is not null")) |idx| {
+    if (sql_text.indexOfOutsideQuotes(t, " is not null")) |idx| {
         const cidx = try resolveCol(t[0..idx], column_map, allocator) orelse return error.ColumnNotFound;
         return .{ .is_null_check = .{ .col_idx = cidx, .negate = true } };
     }
-    if (std.ascii.indexOfIgnoreCase(t, " is null")) |idx| {
+    if (sql_text.indexOfOutsideQuotes(t, " is null")) |idx| {
         const cidx = try resolveCol(t[0..idx], column_map, allocator) orelse return error.ColumnNotFound;
         return .{ .is_null_check = .{ .col_idx = cidx, .negate = false } };
     }
@@ -554,20 +572,20 @@ pub fn tryParseScalarAt(
     // ── INSTR(col, 'sub') and POSITION('sub' IN col) ───────────────────────
     if (std.mem.eql(u8, fn_lower, "instr")) {
         const parts = try splitTwoArgs(args_str);
-        if (!isQuoted(parts[1])) return error.InvalidQuery;
+        if (!sql_text.isQuoted(parts[1])) return error.InvalidQuery;
         const cidx = try resolveCol(parts[0], column_map, allocator) orelse
             return error.ColumnNotFound;
-        return try positionSpec(allocator, cidx, parts[1][1 .. parts[1].len - 1]);
+        return .{ .position = .{ .col_idx = cidx, .needle = (try Literal.parse(allocator, parts[1])).? } };
     }
     if (std.mem.eql(u8, fn_lower, "position")) {
         if (args_str.len < 2 or args_str[0] != '\'') return error.InvalidQuery;
-        const close = closingQuote(args_str, 1) orelse return error.InvalidQuery;
+        const close = sql_text.closingQuote(args_str, 1) orelse return error.InvalidQuery;
         const rest = std.mem.trim(u8, args_str[close + 1 ..], &std.ascii.whitespace);
         if (rest.len < 3 or !std.ascii.eqlIgnoreCase(rest[0..2], "in") or !std.ascii.isWhitespace(rest[2]))
             return error.InvalidQuery;
         const cidx = try resolveCol(rest[2..], column_map, allocator) orelse
             return error.ColumnNotFound;
-        return try positionSpec(allocator, cidx, args_str[1..close]);
+        return .{ .position = .{ .col_idx = cidx, .needle = (try Literal.parse(allocator, args_str[0 .. close + 1])).? } };
     }
 
     // ── LPAD / RPAD(col, len[, pad]) ────────────────────────────────────────
@@ -583,11 +601,10 @@ pub fn tryParseScalarAt(
         const len_str = if (comma2) |c| std.mem.trim(u8, rest[0..c], &std.ascii.whitespace) else rest;
         const target_len = std.fmt.parseInt(usize, len_str, 10) catch return null;
 
-        const pad: []const u8 = if (comma2) |c| blk: {
-            const pad_raw = std.mem.trim(u8, rest[c + 1 ..], &std.ascii.whitespace);
-            if (pad_raw.len < 2 or pad_raw[0] != '\'' or pad_raw[pad_raw.len - 1] != '\'') return null;
-            break :blk pad_raw[1 .. pad_raw.len - 1];
-        } else " ";
+        const pad: Literal = if (comma2) |c|
+            try Literal.parse(allocator, std.mem.trim(u8, rest[c + 1 ..], &std.ascii.whitespace)) orelse return null
+        else
+            .{ .text = " " };
 
         if (std.mem.eql(u8, fn_lower, "lpad"))
             return .{ .lpad = .{ .col_idx = cidx, .target_len = target_len, .pad = pad } };
@@ -596,119 +613,80 @@ pub fn tryParseScalarAt(
 
     // ── REPLACE(col, 'from', 'to') ─────────────────────────────────────────
     if (std.mem.eql(u8, fn_lower, "replace")) {
-        // col is up to the first comma (column names have no commas); the two
-        // string literals may themselves contain commas, so scan by quotes.
-        const comma1 = std.mem.indexOfScalar(u8, args_str, ',') orelse return null;
-        const col_str = std.mem.trim(u8, args_str[0..comma1], &std.ascii.whitespace);
-        const cidx = try resolveCol(col_str, column_map, allocator) orelse
+        var args = sql_text.ArgIterator.init(args_str);
+        const cidx = try resolveCol(args.next().?, column_map, allocator) orelse
             return error.ColumnNotFound;
-
-        const rest = args_str[comma1 + 1 ..];
-        const q1 = std.mem.indexOfScalar(u8, rest, '\'') orelse return null;
-        const q2 = std.mem.indexOfScalarPos(u8, rest, q1 + 1, '\'') orelse return null;
-        const from = rest[q1 + 1 .. q2];
-        if (from.len == 0) return null; // empty search would be a no-op / infinite
-
-        const after = rest[q2 + 1 ..];
-        const sep = std.mem.indexOfScalar(u8, after, ',') orelse return null;
-        const tail = after[sep + 1 ..];
-        const q3 = std.mem.indexOfScalar(u8, tail, '\'') orelse return null;
-        const q4 = std.mem.indexOfScalarPos(u8, tail, q3 + 1, '\'') orelse return null;
-        const to = tail[q3 + 1 .. q4];
-
+        const from = try Literal.parse(allocator, args.next() orelse return null) orelse return null;
+        var keep = false;
+        defer if (!keep) from.deinit(allocator);
+        if (from.text.len == 0) return null; // empty search would be a no-op / infinite
+        const to = try Literal.parse(allocator, args.next() orelse return null) orelse return null;
+        if (args.next() != null) {
+            to.deinit(allocator);
+            return null;
+        }
+        keep = true;
         return .{ .replace = .{ .col_idx = cidx, .from = from, .to = to } };
     }
 
     // ── SPLIT_PART(col, 'delim', n) ────────────────────────────────────────
     if (std.mem.eql(u8, fn_lower, "split_part")) {
-        const comma1 = std.mem.indexOfScalar(u8, args_str, ',') orelse return null;
-        const col_str = std.mem.trim(u8, args_str[0..comma1], &std.ascii.whitespace);
-        const cidx = try resolveCol(col_str, column_map, allocator) orelse
+        var args = sql_text.ArgIterator.init(args_str);
+        const cidx = try resolveCol(args.next().?, column_map, allocator) orelse
             return error.ColumnNotFound;
-        const rest = args_str[comma1 + 1 ..];
-        const q1 = std.mem.indexOfScalar(u8, rest, '\'') orelse return null;
-        const q2 = std.mem.indexOfScalarPos(u8, rest, q1 + 1, '\'') orelse return null;
-        const delim = rest[q1 + 1 .. q2];
-        if (delim.len == 0) return null;
-        const after = rest[q2 + 1 ..];
-        const sep = std.mem.indexOfScalar(u8, after, ',') orelse return null;
-        const n_str = std.mem.trim(u8, after[sep + 1 ..], &std.ascii.whitespace);
-        const n = std.fmt.parseInt(usize, n_str, 10) catch return null;
-        if (n == 0) return null; // SPLIT_PART is 1-based
+        const delim_str = args.next() orelse return null;
+        const n = std.fmt.parseInt(usize, args.next() orelse return null, 10) catch return null;
+        if (n == 0 or args.next() != null) return null; // SPLIT_PART is 1-based
+        const delim = try Literal.parse(allocator, delim_str) orelse return null;
+        if (delim.text.len == 0) return null;
         return .{ .split_part = .{ .col_idx = cidx, .delim = delim, .n = n } };
     }
 
     // ── GREATEST / LEAST(a, b, ...) — columns and/or numeric literals (#134) ─
     if (std.mem.eql(u8, fn_lower, "greatest") or std.mem.eql(u8, fn_lower, "least")) {
         var v = ScalarSpec.ConcatArgs{ .parts_len = 0 };
-        // Quote-aware top-level comma split (a literal arg could itself be a
-        // quoted string containing a comma), same technique as CONCAT.
-        var start: usize = 0;
-        var in_quote = false;
-        var i: usize = 0;
-        while (i <= args_str.len) : (i += 1) {
-            const at_end = i == args_str.len;
-            const c: u8 = if (at_end) ',' else args_str[i];
-            if (!at_end and c == '\'') {
-                in_quote = !in_quote;
-                continue;
-            }
-            if (in_quote) continue;
-            if (c == ',') {
-                const arg = std.mem.trim(u8, args_str[start..i], &std.ascii.whitespace);
-                start = i + 1;
-                if (arg.len == 0) continue;
-                if (v.parts_len >= v.parts_buf.len) return error.TooManyArgs;
-                if (arg.len >= 2 and arg[0] == '\'' and arg[arg.len - 1] == '\'') {
-                    v.parts_buf[v.parts_len] = .{ .literal = arg[1 .. arg.len - 1] };
-                } else if (try resolveCol(arg, column_map, allocator)) |cidx| {
-                    v.parts_buf[v.parts_len] = .{ .col_idx = cidx };
-                } else if (std.fmt.parseFloat(f64, arg)) |_| {
-                    // Bare numeric literal, e.g. GREATEST(age, 30). Only
-                    // numeric — an unquoted non-numeric, non-column token
-                    // (likely a typo) still errors instead of silently
-                    // becoming a literal string.
-                    v.parts_buf[v.parts_len] = .{ .literal = arg };
-                } else |_| {
-                    return error.ColumnNotFound;
-                }
-                v.parts_len += 1;
-            }
+        var keep = false;
+        defer if (!keep) v.deinit(allocator);
+        var args = sql_text.ArgIterator.init(args_str);
+        while (args.next()) |arg| {
+            if (arg.len == 0) continue;
+            if (v.parts_len >= v.parts_buf.len) return error.TooManyArgs;
+            v.parts_buf[v.parts_len] = if (try Literal.parse(allocator, arg)) |lit|
+                .{ .literal = lit }
+            else if (try resolveCol(arg, column_map, allocator)) |cidx|
+                .{ .col_idx = cidx }
+            else if (std.fmt.parseFloat(f64, arg)) |_|
+                // Bare numeric literal, e.g. GREATEST(age, 30). Only
+                // numeric — an unquoted non-numeric, non-column token
+                // (likely a typo) still errors instead of silently
+                // becoming a literal string.
+                .{ .literal = .{ .text = arg } }
+            else |_|
+                return error.ColumnNotFound;
+            v.parts_len += 1;
         }
         if (v.parts_len < 2) return null;
+        keep = true;
         return if (std.mem.eql(u8, fn_lower, "greatest")) .{ .greatest = v } else .{ .least = v };
     }
 
     // ── CONCAT(a, b, ...) — column refs and/or 'string' literals ────────────
     if (std.mem.eql(u8, fn_lower, "concat")) {
         var v = ScalarSpec.ConcatArgs{ .parts_len = 0 };
-        var start: usize = 0;
-        var in_quote = false;
-        var i: usize = 0;
-        while (i <= args_str.len) : (i += 1) {
-            const at_end = i == args_str.len;
-            const c: u8 = if (at_end) ',' else args_str[i];
-            if (!at_end and c == '\'') {
-                in_quote = !in_quote;
-                continue;
-            }
-            if (in_quote) continue;
-            if (c == ',') {
-                const arg = std.mem.trim(u8, args_str[start..i], &std.ascii.whitespace);
-                start = i + 1;
-                if (arg.len == 0) continue;
-                if (v.parts_len >= v.parts_buf.len) return error.TooManyArgs;
-                if (arg.len >= 2 and arg[0] == '\'' and arg[arg.len - 1] == '\'') {
-                    v.parts_buf[v.parts_len] = .{ .literal = arg[1 .. arg.len - 1] };
-                } else {
-                    const cidx = try resolveCol(arg, column_map, allocator) orelse
-                        return error.ColumnNotFound;
-                    v.parts_buf[v.parts_len] = .{ .col_idx = cidx };
-                }
-                v.parts_len += 1;
-            }
+        var keep = false;
+        defer if (!keep) v.deinit(allocator);
+        var args = sql_text.ArgIterator.init(args_str);
+        while (args.next()) |arg| {
+            if (arg.len == 0) continue;
+            if (v.parts_len >= v.parts_buf.len) return error.TooManyArgs;
+            v.parts_buf[v.parts_len] = if (try Literal.parse(allocator, arg)) |lit|
+                .{ .literal = lit }
+            else
+                .{ .col_idx = try resolveCol(arg, column_map, allocator) orelse return error.ColumnNotFound };
+            v.parts_len += 1;
         }
         if (v.parts_len < 1) return null;
+        keep = true;
         return .{ .concat = v };
     }
 
@@ -779,17 +757,19 @@ pub fn tryParseScalarAt(
 
     // ── COALESCE ───────────────────────────────────────────────────────────
     if (std.mem.eql(u8, fn_lower, "coalesce")) {
-        var args = ScalarSpec.CoalesceArgs{ .cols_len = 0, .fallback = "" };
-        var fallback: []const u8 = "";
+        var args = ScalarSpec.CoalesceArgs{ .cols_len = 0, .fallback = .{ .text = "" } };
+        var keep = false;
+        defer if (!keep) args.fallback.deinit(allocator);
 
-        var it = std.mem.splitScalar(u8, args_str, ',');
-        while (it.next()) |token| {
-            const arg = std.mem.trim(u8, token, &std.ascii.whitespace);
-            if (arg.len >= 2 and arg[0] == '\'' and arg[arg.len - 1] == '\'') {
-                fallback = arg[1 .. arg.len - 1];
+        var it = sql_text.ArgIterator.init(args_str);
+        while (it.next()) |arg| {
+            if (try Literal.parse(allocator, arg)) |lit| {
+                args.fallback.deinit(allocator);
+                args.fallback = lit;
             } else if (std.fmt.parseFloat(f64, arg)) |_| {
                 // Bare numeric literal fallback, e.g. COALESCE(a, 999) (#109).
-                fallback = arg;
+                args.fallback.deinit(allocator);
+                args.fallback = .{ .text = arg };
             } else |_| {
                 if (args.cols_len >= args.cols_buf.len) return error.TooManyArgs;
                 const cidx = try resolveCol(arg, column_map, allocator) orelse
@@ -800,24 +780,24 @@ pub fn tryParseScalarAt(
         }
 
         if (args.cols_len == 0) return null;
-        args.fallback = fallback;
+        keep = true;
         return .{ .coalesce = args };
     }
 
     // ── IFNULL(col, fallback) — COALESCE with exactly two arguments ────────
     if (std.mem.eql(u8, fn_lower, "ifnull")) {
         const parts = try splitTwoArgs(args_str);
-        var args = ScalarSpec.CoalesceArgs{ .cols_len = 1, .fallback = "" };
+        var args = ScalarSpec.CoalesceArgs{ .cols_len = 1, .fallback = .{ .text = "" } };
         // COALESCE tries its columns before the fallback whatever their order
         // in the call, so a literal first argument would silently change the
         // result. Require the column first.
         args.cols_buf[0] = try resolveCol(parts[0], column_map, allocator) orelse
             return error.ColumnNotFound;
         const second = parts[1];
-        if (isQuoted(second)) {
-            args.fallback = second[1 .. second.len - 1];
+        if (try Literal.parse(allocator, second)) |lit| {
+            args.fallback = lit;
         } else if (std.fmt.parseFloat(f64, second)) |_| {
-            args.fallback = second;
+            args.fallback = .{ .text = second };
         } else |_| {
             args.cols_buf[1] = try resolveCol(second, column_map, allocator) orelse
                 return error.ColumnNotFound;
@@ -832,14 +812,14 @@ pub fn tryParseScalarAt(
         const cidx = try resolveCol(parts[0], column_map, allocator) orelse
             return error.ColumnNotFound;
         const lit = parts[1];
-        if (isQuoted(lit)) {
-            return .{ .nullif = .{ .col_idx = cidx, .literal = lit[1 .. lit.len - 1], .numeric = null } };
+        if (try Literal.parse(allocator, lit)) |text| {
+            return .{ .nullif = .{ .col_idx = cidx, .literal = text, .numeric = null } };
         }
         // An unquoted token must be a finite number; anything else is more
         // likely a mistyped column or a forgotten quote than a literal.
         const n = std.fmt.parseFloat(f64, lit) catch return error.InvalidQuery;
         if (!std.math.isFinite(n)) return error.InvalidQuery;
-        return .{ .nullif = .{ .col_idx = cidx, .literal = lit, .numeric = n } };
+        return .{ .nullif = .{ .col_idx = cidx, .literal = .{ .text = lit }, .numeric = n } };
     }
 
     // ── CAST ───────────────────────────────────────────────────────────────
@@ -938,7 +918,8 @@ pub fn tryParseScalarAt(
 
     // ── STRFTIME('fmt', date_col) (#133), or DuckDB's STRFTIME(date_col, 'fmt')
     if (std.mem.eql(u8, fn_lower, "strftime")) {
-        const a = try strftimeArgs(args_str);
+        const a = try strftimeArgs(allocator, args_str);
+        errdefer a.fmt.deinit(allocator);
         const date_col = try resolveCol(a.col, column_map, allocator) orelse
             return error.ColumnNotFound;
         return .{ .strftime = .{ .fmt = a.fmt, .date_col = date_col } };
@@ -952,25 +933,8 @@ pub fn tryParseScalarAt(
 /// already known to start with "CASE" (case-insensitive).
 /// Single condition, no AND/OR/nesting — same scope as the aggregate version.
 fn tryParseCaseWhen(t: []const u8, column_map: std.StringHashMap(usize), allocator: Allocator, now_ts: i64) !?ScalarSpec.CaseWhenArgs {
-    const after_case = std.mem.trim(u8, t[4..], &std.ascii.whitespace);
-    if (after_case.len < 5 or !std.ascii.eqlIgnoreCase(after_case[0..5], "WHEN ")) return null;
-    const cond_and_rest = after_case[5..];
-
-    const then_idx = std.ascii.indexOfIgnoreCase(cond_and_rest, " THEN ") orelse return null;
-    const cond_str = std.mem.trim(u8, cond_and_rest[0..then_idx], &std.ascii.whitespace);
-    const after_then = cond_and_rest[then_idx + 6 ..];
-
-    const else_idx = std.ascii.indexOfIgnoreCase(after_then, " ELSE ") orelse return null;
-    const then_str = std.mem.trim(u8, after_then[0..else_idx], &std.ascii.whitespace);
-    const after_else = after_then[else_idx + 6 ..];
-
-    const else_str = blk: {
-        const trimmed_end = std.mem.trim(u8, after_else, &std.ascii.whitespace);
-        if (trimmed_end.len >= 3 and std.ascii.eqlIgnoreCase(trimmed_end[trimmed_end.len - 3 ..], "END")) {
-            break :blk std.mem.trim(u8, trimmed_end[0 .. trimmed_end.len - 3], &std.ascii.whitespace);
-        }
-        return null;
-    };
+    const parts = sql_text.CaseParts.parse(t) orelse return null;
+    const cond_str = parts.cond;
 
     // Condition: "<col> <op> <value>" — single comparison, matching the
     // aggregate CASE WHEN's scope. Find the operator by scanning for the
@@ -1005,33 +969,30 @@ fn tryParseCaseWhen(t: []const u8, column_map: std.StringHashMap(usize), allocat
         return error.ColumnNotFound;
 
     var rhs_numeric: ?f64 = null;
-    var rhs_string: ?[]const u8 = null;
-    var rhs_owned = false;
-    if (rhs_str.len >= 2 and rhs_str[0] == '\'' and rhs_str[rhs_str.len - 1] == '\'') {
-        rhs_string = rhs_str[1 .. rhs_str.len - 1];
+    var rhs_string: ?Literal = null;
+    if (try Literal.parse(allocator, rhs_str)) |lit| {
+        rhs_string = lit;
     } else if (std.fmt.parseFloat(f64, rhs_str)) |v| {
         rhs_numeric = v;
     } else |_| if (datetime.matchClockKeyword(rhs_str)) |m| {
         // WHEN s < NOW(): the clock becomes a string literal, same as in WHERE (#258).
         if (m.len != rhs_str.len) return null;
         var buf: [19]u8 = undefined;
-        rhs_string = try allocator.dupe(u8, try datetime.formatClock(&buf, m.kind, now_ts));
-        rhs_owned = true;
+        rhs_string = .{ .text = try allocator.dupe(u8, try datetime.formatClock(&buf, m.kind, now_ts)), .owned = true };
     } else {
         return null; // unrecognized RHS — not a column ref, matches aggregate CASE's scope
     }
-    errdefer if (rhs_owned) allocator.free(rhs_string.?);
+    errdefer if (rhs_string) |r| r.deinit(allocator);
 
-    const then_val = try parseCaseValue(then_str, column_map, allocator, now_ts);
+    const then_val = try parseCaseValue(parts.then, column_map, allocator, now_ts);
     errdefer then_val.deinit(allocator);
-    const else_val = try parseCaseValue(else_str, column_map, allocator, now_ts);
+    const else_val = try parseCaseValue(parts.@"else", column_map, allocator, now_ts);
 
     return ScalarSpec.CaseWhenArgs{
         .cond_col_idx = cond_col_idx,
         .op = op,
         .rhs_numeric = rhs_numeric,
         .rhs_string = rhs_string,
-        .rhs_owned = rhs_owned,
         .then_val = then_val,
         .else_val = else_val,
     };
@@ -1040,9 +1001,7 @@ fn tryParseCaseWhen(t: []const u8, column_map: std.StringHashMap(usize), allocat
 /// THEN/ELSE branch: quoted string literal, numeric literal, column reference,
 /// or any scalar expression (UPPER(s), NOW(), a nested CASE) (#258).
 fn parseCaseValue(s: []const u8, column_map: std.StringHashMap(usize), allocator: Allocator, now_ts: i64) !ScalarSpec.CaseValue {
-    if (s.len >= 2 and s[0] == '\'' and s[s.len - 1] == '\'') {
-        return .{ .string_lit = s[1 .. s.len - 1] };
-    }
+    if (try Literal.parse(allocator, s)) |lit| return .{ .string_lit = lit };
     if (std.fmt.parseFloat(f64, s)) |v| {
         return .{ .numeric_lit = v };
     } else |_| {}
@@ -1087,7 +1046,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
         .position => |args| {
             const v = field(record, args.col_idx);
             if (v.len == 0) return v; // an empty field is NULL
-            const pos = if (std.mem.indexOf(u8, v, args.needle)) |i| i + 1 else 0;
+            const pos = if (std.mem.indexOf(u8, v, args.needle.text)) |i| i + 1 else 0;
             const buf = arena.alloc(u8, 20) catch return "0";
             return std.fmt.bufPrint(buf, "{d}", .{pos}) catch "0";
         },
@@ -1116,15 +1075,17 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
         },
         .replace => |args| {
             const v = field(record, args.col_idx);
-            if (args.from.len == 0 or std.mem.indexOf(u8, v, args.from) == null) return v;
-            const size = std.mem.replacementSize(u8, v, args.from, args.to);
+            const from = args.from.text;
+            const to = args.to.text;
+            if (from.len == 0 or std.mem.indexOf(u8, v, from) == null) return v;
+            const size = std.mem.replacementSize(u8, v, from, to);
             const buf = arena.alloc(u8, size) catch return v;
-            _ = std.mem.replace(u8, v, args.from, args.to, buf);
+            _ = std.mem.replace(u8, v, from, to, buf);
             return buf;
         },
         .split_part => |args| {
             const v = field(record, args.col_idx);
-            var it = std.mem.splitSequence(u8, v, args.delim);
+            var it = std.mem.splitSequence(u8, v, args.delim.text);
             var i: usize = 1;
             while (it.next()) |part| : (i += 1) {
                 if (i == args.n) return part;
@@ -1158,7 +1119,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
             for (args.parts(), 0..) |p, idx| {
                 vals[idx] = switch (p) {
                     .col_idx => |ci| field(record, ci),
-                    .literal => |lit| lit,
+                    .literal => |lit| lit.text,
                 };
             }
             return pickExtremeValues(vals[0..args.parts().len], true);
@@ -1168,7 +1129,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
             for (args.parts(), 0..) |p, idx| {
                 vals[idx] = switch (p) {
                     .col_idx => |ci| field(record, ci),
-                    .literal => |lit| lit,
+                    .literal => |lit| lit.text,
                 };
             }
             return pickExtremeValues(vals[0..args.parts().len], false);
@@ -1178,7 +1139,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
             for (args.parts()) |p| {
                 total += switch (p) {
                     .col_idx => |ci| field(record, ci).len,
-                    .literal => |lit| lit.len,
+                    .literal => |lit| lit.text.len,
                 };
             }
             const buf = arena.alloc(u8, total) catch return "";
@@ -1186,7 +1147,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
             for (args.parts()) |p| {
                 const s = switch (p) {
                     .col_idx => |ci| field(record, ci),
-                    .literal => |lit| lit,
+                    .literal => |lit| lit.text,
                 };
                 @memcpy(buf[off .. off + s.len], s);
                 off += s.len;
@@ -1219,8 +1180,8 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
             const end = @min(start0 + @as(usize, @intCast(args.len)), v.len);
             return v[start0..end];
         },
-        .lpad => |args| return padTo(field(record, args.col_idx), args.target_len, args.pad, true, arena),
-        .rpad => |args| return padTo(field(record, args.col_idx), args.target_len, args.pad, false, arena),
+        .lpad => |args| return padTo(field(record, args.col_idx), args.target_len, args.pad.text, true, arena),
+        .rpad => |args| return padTo(field(record, args.col_idx), args.target_len, args.pad.text, false, arena),
         .abs => |cidx| {
             const v = field(record, cidx);
             const n = std.fmt.parseFloat(f64, v) catch return v;
@@ -1261,7 +1222,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
                 const v = field(record, cidx);
                 if (std.mem.trim(u8, v, &std.ascii.whitespace).len > 0) return v;
             }
-            return args.fallback;
+            return args.fallback.text;
         },
         .nullif => |args| {
             const v = field(record, args.col_idx);
@@ -1269,7 +1230,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
                 const n = std.fmt.parseFloat(f64, std.mem.trim(u8, v, &std.ascii.whitespace)) catch return v;
                 return if (n == want) "" else v;
             }
-            return if (std.mem.eql(u8, v, args.literal)) "" else v;
+            return if (std.mem.eql(u8, v, args.literal.text)) "" else v;
         },
         .cast_int => |cidx| {
             const v = field(record, cidx);
@@ -1389,7 +1350,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
         .strftime => |args| {
             const date_val = field(record, args.date_col);
             var stack_buf: [64]u8 = undefined;
-            const formatted = datetime.applyStrftime(args.fmt, date_val, &stack_buf);
+            const formatted = datetime.applyStrftime(args.fmt.text, date_val, &stack_buf);
             const buf = arena.alloc(u8, formatted.len) catch return "";
             @memcpy(buf, formatted);
             return buf;
@@ -1409,9 +1370,9 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
                     .lt => val < threshold,
                     .le => val <= threshold,
                 };
-            } else if (args.rhs_string) |rhs| {
+            } else if (args.rhs_string) |lit| {
                 // Byte order, same as WHERE on two strings: right for ISO dates.
-                const ord = std.mem.order(u8, fv, rhs);
+                const ord = std.mem.order(u8, fv, lit.text);
                 matches = switch (args.op) {
                     .eq => ord == .eq,
                     .ne => ord != .eq,
@@ -1428,7 +1389,7 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
 
 fn resolveCaseValue(v: ScalarSpec.CaseValue, record: []const []const u8, arena: Allocator) []const u8 {
     return switch (v) {
-        .string_lit => |s| s,
+        .string_lit => |s| s.text,
         .col_idx => |idx| field(record, idx),
         .numeric_lit => |n| blk: {
             const buf = arena.alloc(u8, 32) catch break :blk "";
@@ -1554,62 +1515,23 @@ inline fn field(record: []const []const u8, idx: usize) []const u8 {
     return if (idx < record.len) record[idx] else "";
 }
 
-/// Index of the quote that closes a literal whose content starts at `from`.
-/// A doubled quote inside the literal is an escaped quote, not the end.
-fn closingQuote(s: []const u8, from: usize) ?usize {
-    var i = from;
-    while (i < s.len) : (i += 1) {
-        if (s[i] != '\'') continue;
-        if (i + 1 < s.len and s[i + 1] == '\'') {
-            i += 1;
-            continue;
-        }
-        return i;
-    }
-    return null;
-}
-
-/// POSITION/INSTR spec for the literal `raw` (the text between the quotes).
-/// A doubled quote in `raw` stands for one quote, so the needle is an owned
-/// copy with each pair collapsed; otherwise it borrows `raw` (#257).
-fn positionSpec(allocator: Allocator, col_idx: usize, raw: []const u8) !ScalarSpec {
-    if (std.mem.indexOf(u8, raw, "''") == null) return .{ .position = .{ .col_idx = col_idx, .needle = raw } };
-    const needle = try std.mem.replaceOwned(u8, allocator, raw, "''", "'");
-    return .{ .position = .{ .col_idx = col_idx, .needle = needle, .needle_owned = true } };
-}
-
 /// STRFTIME's two arguments in either order: SQLite's `('fmt', col)` or
-/// DuckDB's `(col, 'fmt')`. The quoted one is the format, returned without
-/// its quotes.
-pub fn strftimeArgs(args_str: []const u8) error{InvalidQuery}!struct { fmt: []const u8, col: []const u8 } {
+/// DuckDB's `(col, 'fmt')`. The quoted one is the format; the caller frees it.
+pub fn strftimeArgs(allocator: Allocator, args_str: []const u8) !struct { fmt: Literal, col: []const u8 } {
     const ab = try splitTwoArgs(args_str);
-    if (isQuoted(ab[0])) return .{ .fmt = ab[0][1 .. ab[0].len - 1], .col = ab[1] };
-    if (isQuoted(ab[1])) return .{ .fmt = ab[1][1 .. ab[1].len - 1], .col = ab[0] };
+    if (try Literal.parse(allocator, ab[0])) |fmt| return .{ .fmt = fmt, .col = ab[1] };
+    if (try Literal.parse(allocator, ab[1])) |fmt| return .{ .fmt = fmt, .col = ab[0] };
     return error.InvalidQuery;
-}
-
-fn isQuoted(s: []const u8) bool {
-    return s.len >= 2 and s[0] == '\'' and s[s.len - 1] == '\'';
 }
 
 /// Split a two-argument call's argument list at its one top-level comma. A
 /// comma inside a quoted literal does not count. Any other argument count, or
 /// an empty argument, is a malformed query.
 fn splitTwoArgs(args_str: []const u8) error{InvalidQuery}![2][]const u8 {
-    var comma: ?usize = null;
-    var in_quote = false;
-    for (args_str, 0..) |c, i| {
-        if (c == '\'') {
-            in_quote = !in_quote;
-        } else if (c == ',' and !in_quote) {
-            if (comma != null) return error.InvalidQuery;
-            comma = i;
-        }
-    }
-    const at = comma orelse return error.InvalidQuery;
-    const a = std.mem.trim(u8, args_str[0..at], &std.ascii.whitespace);
-    const b = std.mem.trim(u8, args_str[at + 1 ..], &std.ascii.whitespace);
-    if (a.len == 0 or b.len == 0) return error.InvalidQuery;
+    var args = sql_text.ArgIterator.init(args_str);
+    const a = args.next().?;
+    const b = args.next() orelse return error.InvalidQuery;
+    if (args.next() != null or a.len == 0 or b.len == 0) return error.InvalidQuery;
     return .{ a, b };
 }
 
@@ -2565,4 +2487,52 @@ test "POSITION/INSTR: a doubled single quote in the literal is one quote (#257)"
         defer spec.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(c.want, eval(spec, &.{c.input}, arena.allocator()));
     }
+}
+
+test "a doubled quote in any function's literal is one quote (#279)" {
+    // The testing allocator reports any literal that deinit does not free.
+    const allocator = std.testing.allocator;
+    var cm = std.StringHashMap(usize).init(allocator);
+    defer cm.deinit();
+    try cm.put("s", 0);
+    try cm.put("e", 1);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const row = [_][]const u8{ "it's", "", "x THEN y" };
+    try cm.put("k", 2);
+
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        .{ .sql = "REPLACE(s, '''', '_')", .want = "it_s" },
+        .{ .sql = "REPLACE(s, 'i', '''')", .want = "'t's" },
+        .{ .sql = "REPLACE(s, 'i', 'a''b,c')", .want = "a'b,ct's" },
+        .{ .sql = "REPLACE(s, ' is null', 'x')", .want = "it's" },
+        .{ .sql = "SPLIT_PART(s, '''', 2)", .want = "s" },
+        .{ .sql = "CONCAT('''', s, ''',''')", .want = "'it's','" },
+        .{ .sql = "UPPER(CONCAT(s, '''s'))", .want = "IT'S'S" },
+        .{ .sql = "LPAD(s, 6, 'a''')", .want = "a'it's" },
+        .{ .sql = "RPAD(s, 7, '''b')", .want = "it's'b'" },
+        .{ .sql = "COALESCE(e, 'n''a')", .want = "n'a" },
+        .{ .sql = "COALESCE(e, 'a,b')", .want = "a,b" },
+        .{ .sql = "IFNULL(e, '''')", .want = "'" },
+        .{ .sql = "NULLIF(s, 'it''s')", .want = "" },
+        .{ .sql = "GREATEST(s, 'z''z')", .want = "z'z" },
+        .{ .sql = "LEAST(s, 'a''a')", .want = "a'a" },
+        .{ .sql = "CASE WHEN s = 'it''s' THEN 'y''s' ELSE 'n''o' END", .want = "y's" },
+        .{ .sql = "CASE WHEN s <> 'it''s' THEN 'y''s' ELSE 'n''o' END", .want = "n'o" },
+        .{ .sql = "CASE WHEN k = 'x THEN y' THEN 'a ELSE b' ELSE 'c' END", .want = "a ELSE b" },
+    };
+    for (cases) |c| {
+        var spec = (try tryParseScalar(c.sql, cm, allocator)).?;
+        defer spec.deinit(allocator);
+        try std.testing.expectEqualStrings(c.want, eval(spec, &row, arena.allocator()));
+    }
+
+    // A call rejected after a literal was collapsed must free it.
+    try std.testing.expectError(error.ColumnNotFound, tryParseScalar("CONCAT('''', nope)", cm, allocator));
+    try std.testing.expectError(error.ColumnNotFound, tryParseScalar("COALESCE(e, '''', nope)", cm, allocator));
+    try std.testing.expectError(error.ColumnNotFound, tryParseScalar("STRFTIME('%Y''', nope)", cm, allocator));
+    try std.testing.expectError(error.ColumnNotFound, tryParseScalar("CASE WHEN s = '''' THEN '''' ELSE nope END", cm, allocator));
+    try std.testing.expect((try tryParseScalar("REPLACE(s, '''', 'a', 'b')", cm, allocator)) == null);
+    try std.testing.expect((try tryParseScalar("REPLACE(s, '''', x)", cm, allocator)) == null);
+    try std.testing.expect((try tryParseScalar("GREATEST('''')", cm, allocator)) == null);
 }

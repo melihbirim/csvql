@@ -1,4 +1,5 @@
 const std = @import("std");
+const sql_text = @import("sql_text.zig");
 const Allocator = std.mem.Allocator;
 
 /// Aggregate function types
@@ -118,11 +119,8 @@ pub fn parseAggregateFunc(allocator: Allocator, expr: []const u8) !?AggregateFun
         if (std.mem.indexOfScalar(u8, column_part, ',')) |c| {
             actual_column_part = std.mem.trim(u8, column_part[0..c], &std.ascii.whitespace);
             const sep_raw = std.mem.trim(u8, column_part[c + 1 ..], &std.ascii.whitespace);
-            const sep_str = if (sep_raw.len >= 2 and sep_raw[0] == '\'' and sep_raw[sep_raw.len - 1] == '\'')
-                sep_raw[1 .. sep_raw.len - 1]
-            else
-                sep_raw;
-            gc_sep = try allocator.dupe(u8, sep_str);
+            const sep = try sql_text.Literal.parse(allocator, sep_raw) orelse sql_text.Literal{ .text = sep_raw };
+            gc_sep = if (sep.owned) sep.text else try allocator.dupe(u8, sep.text);
         } else {
             gc_sep = try allocator.dupe(u8, ",");
         }
