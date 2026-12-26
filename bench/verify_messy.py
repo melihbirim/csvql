@@ -300,6 +300,7 @@ def main():
                 sql = sql_t.format(f=path, r=rpath)
                 # Every ordered query also reads the file from stdin, once.
                 variants = THREADS + ([["stdin"]] if ordered and "{r}" not in sql_t else [])
+                rc2, o2, e2 = run([args.duckdb, "-csv", "-c", sql])  # the same for every variant
                 for threads in variants:
                     total += 1
                     label = f"{name}.csv {' '.join(threads) or 'default threads'}: {sql_t}"
@@ -308,7 +309,6 @@ def main():
                             rc1, o1, e1 = run([args.csvql, sql_t.format(f="-", r=rpath)], stdin=fin)
                     else:
                         rc1, o1, e1 = run([args.csvql] + threads + [sql])
-                    rc2, o2, e2 = run([args.duckdb, "-csv", "-c", sql])
                     if rc1 or rc2:
                         fails += 1
                         print(f"FAIL {label}\n  csvql exit {rc1}: {e1.strip()[:300]}\n  duckdb exit {rc2}: {e2.strip()[:300]}")
