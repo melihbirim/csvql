@@ -25,6 +25,7 @@ const row_sort = @import("row_sort.zig");
 const ResolvedOrderKey = row_sort.Key;
 const JoinSortRow = row_sort.Row;
 const writeMergedJoinRuns = row_sort.writeMergedRuns;
+const PartTurns = row_sort.PartTurns;
 
 /// macOS libc sysctl accessor — resolved at link time via linkLibC().
 extern fn sysctlbyname(
@@ -3014,7 +3015,7 @@ fn executeJoinImpl(
                 for (workers, runs) |wk, *r| r.* = wk.rows.items;
                 try writer.flush(); // the header
                 const line_src = JoinLineSource{ .data = base_data, .base_w = base_w, .total_w = total_w, .right_ws = right_ws, .output_indices = output_indices.items, .delimiter = opts.delimiter };
-                const kept_src = row_sort.KeptSource{ .slots = slots, .n_keys = join_keys.items.len, .delimiter = opts.delimiter };
+                const kept_src = row_sort.KeptSource{ .slots = slots, .keys = join_keys.items, .delimiter = opts.delimiter };
                 const src = if (keep_values) kept_src.source() else line_src.source();
                 if (query.limit < 0 and query.offset <= 0) {
                     try writeMergedJoinRuns(allocator, runs, join_keys.items, src, nthreads, output_file);
@@ -7177,37 +7178,6 @@ fn aggText(a: Allocator, L: *const GroupLayout, spec: AggSpec, row: group_table.
 /// nothing next to it, few enough that a thread's part stays a few MB.
 const group_part_rows = 64 * 1024;
 
-/// Which part of an output is next to format, and which to write.
-const PartTurns = struct {
-    next: std.atomic.Value(usize) = .init(0),
-    mutex: std.Thread.Mutex = .{},
-    moved: std.Thread.Condition = .{},
-    writing: usize = 0,
-    failed: bool = false,
-
-    fn take(self: *PartTurns, parts: usize) ?usize {
-        const p = self.next.fetchAdd(1, .monotonic);
-        return if (p < parts) p else null;
-    }
-
-    /// Wait until part `p` is the one to write. False if an earlier part
-    /// failed: nothing more is written.
-    fn wait(self: *PartTurns, p: usize) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        while (self.writing != p and !self.failed) self.moved.wait(&self.mutex);
-        return !self.failed;
-    }
-
-    fn done(self: *PartTurns, ok: bool) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.writing += 1;
-        if (!ok) self.failed = true;
-        self.moved.broadcast();
-    }
-};
-
 /// An output thread of a GROUP BY: sorts parts of the groups and writes their
 /// rows to `buf`, or, under ORDER BY, keeps them in `kept`.
 const GroupPartWorker = struct {
@@ -7395,7 +7365,7 @@ fn writeGroups(
     const runs = try gpa.alloc([]const row_sort.Row, threads);
     defer gpa.free(runs);
     for (workers, runs) |*w, *r| r.* = w.kept.?.rows.items;
-    const kept_src = row_sort.KeptSource{ .slots = out.order.?.slots, .n_keys = out.order.?.keys.len, .delimiter = out.delimiter };
+    const kept_src = row_sort.KeptSource{ .slots = out.order.?.slots, .keys = out.order.?.keys, .delimiter = out.delimiter };
     if (threads > 1 and writer.json == null and query.limit < 0 and offset == 0) {
         try writer.flush(); // the header
         return row_sort.writeMergedRuns(gpa, runs, out.order.?.keys, kept_src.source(), threads, output_file);
@@ -7404,11 +7374,12 @@ fn writeGroups(
     defer merge.deinit();
     const row = try gpa.alloc([]const u8, out.kinds.len);
     defer gpa.free(row);
+    var key_text: row_sort.Row.KeyText = undefined;
     var n: usize = 0;
     while (n < window) : (n += 1) {
         const r = merge.next() orelse break;
         if (n < offset) continue;
-        kept_src.values(r, row);
+        kept_src.values(r, row, &key_text);
         try writer.writeRecord(row);
     }
 }

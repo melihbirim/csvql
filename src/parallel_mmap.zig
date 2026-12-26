@@ -7,6 +7,7 @@ const text_columns = @import("text_columns.zig");
 const simd = @import("simd.zig");
 const fast_sort = @import("fast_sort.zig");
 const row_sort = @import("row_sort.zig");
+const TextCode = @import("text_code.zig").TextCode;
 const options_mod = @import("options.zig");
 const Allocator = std.mem.Allocator;
 
@@ -162,7 +163,7 @@ const RowRun = struct {
     rest_cols: []const usize = &.{},
 
     fn deinit(self: *RowRun, gpa: Allocator) void {
-        if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys.len, self.output_indices.len);
+        if (self.cap != null) for (self.rows.items) |r| freeRow(gpa, r, self.keys, self.output_indices.len);
         self.rows.deinit(gpa);
         self.arena.deinit();
         self.scratch.deinit();
@@ -209,11 +210,12 @@ const RowRun = struct {
         const h = self.rows.items;
         // Rows come in input order: one that ties the worst kept is later
         // and loses, as a stable sort would place it.
+        const p = row_sort.Row.pack(self.keys, key_vals);
         if (h.len == cap) {
-            const blob = try self.scratch.allocator().alloc(u8, row_sort.Row.blobLen(key_vals));
-            if (!worse(self.keys, h[0], row_sort.Row.initIn(blob, self.keys, key_vals, at))) return;
+            const blob = try self.scratch.allocator().alloc(u8, p.len);
+            if (!worse(self.keys, h[0], row_sort.Row.initIn(blob, p, at))) return;
         }
-        const owned = try ownRow(gpa, self.keys, key_vals, out, at);
+        const owned = try ownRow(gpa, p, out, at);
         if (h.len < cap) {
             try self.rows.append(gpa, owned);
             const items = self.rows.items;
@@ -226,7 +228,7 @@ const RowRun = struct {
             }
             return;
         }
-        freeRow(gpa, h[0], self.keys.len, self.output_indices.len);
+        freeRow(gpa, h[0], self.keys, self.output_indices.len);
         h[0] = owned;
         var i: usize = 0;
         while (true) {
@@ -242,12 +244,11 @@ const RowRun = struct {
 
     /// A row owning one allocation: its output value slices, then their
     /// bytes, then a word pointing to the slices, then its key blob.
-    fn ownRow(gpa: Allocator, keys: []const row_sort.Key, key_vals: []const []const u8, out: []const []const u8, at: u64) !row_sort.Row {
+    fn ownRow(gpa: Allocator, keys: row_sort.Row.Packed, out: []const []const u8, at: u64) !row_sort.Row {
         var bytes: usize = 0;
         for (out) |v| bytes += v.len;
         const head = out.len * @sizeOf([]const u8);
-        const blob_len = row_sort.Row.blobLen(key_vals);
-        const buf = try gpa.alignedAlloc(u8, .@"16", head + bytes + 8 + blob_len);
+        const buf = try gpa.alignedAlloc(u8, .@"16", head + bytes + 8 + keys.len);
         const vals: [][]const u8 = @as([*][]const u8, @ptrCast(buf.ptr))[0..out.len];
         var pos = head;
         for (out, vals) |v, *d| {
@@ -255,17 +256,17 @@ const RowRun = struct {
             d.* = buf[pos..][0..v.len];
             pos += v.len;
         }
-        const r = row_sort.Row.initIn(buf[pos + 8 ..][0..blob_len], keys, key_vals, at);
+        const r = row_sort.Row.initIn(buf[pos + 8 ..], keys, at);
         r.setWord(0, @ptrCast(vals.ptr));
         return r;
     }
 
-    fn freeRow(gpa: Allocator, r: row_sort.Row, nk: usize, n_out: usize) void {
+    fn freeRow(gpa: Allocator, r: row_sort.Row, keys: []const row_sort.Key, n_out: usize) void {
         const vals = r.values(n_out);
         var bytes: usize = 0;
         for (vals) |v| bytes += v.len;
         const base: [*]align(16) u8 = @ptrCast(@alignCast(@constCast(vals.ptr)));
-        gpa.free(base[0 .. n_out * @sizeOf([]const u8) + bytes + 8 + r.blobBytes(nk).len]);
+        gpa.free(base[0 .. n_out * @sizeOf([]const u8) + bytes + 8 + r.blobBytes(keys).len]);
     }
 };
 
@@ -1256,6 +1257,9 @@ fn rowSort(
     const keys = try allocator.alloc(row_sort.Key, raw_keys.len);
     defer allocator.free(keys);
     for (raw_keys, keys) |rk, *k| k.* = .{ .col_idx = rk.col, .order = rk.order, .nulls_first = rk.nulls_first, .text = rk.text };
+    var code_arena = std.heap.ArenaAllocator.init(allocator);
+    defer code_arena.deinit();
+    if (chunks.len > 0) try fitTextCodes(code_arena.allocator(), keys, data, chunks[0].start, opts.delimiter);
     const cap: ?usize = if (query.limit >= 0) @as(usize, @intCast(query.offset)) + @as(usize, @intCast(query.limit)) else null;
     // Each output column is a key's value or one kept besides the keys.
     const slots = try allocator.alloc(row_sort.Slot, output_indices.len);
@@ -1330,7 +1334,7 @@ fn rowSort(
 
     const line_src = row_sort.LineSource{ .data = data, .output_indices = output_indices, .delimiter = opts.delimiter };
     const values_src = row_sort.ValuesSource{ .n = output_indices.len, .delimiter = opts.delimiter };
-    const kept_src = row_sort.KeptSource{ .slots = slots, .n_keys = keys.len, .delimiter = opts.delimiter };
+    const kept_src = row_sort.KeptSource{ .slots = slots, .keys = keys, .delimiter = opts.delimiter };
     const src = if (copy_out) kept_src.source() else if (cap == null) line_src.source() else values_src.source();
     try writer.flush(); // the header goes out before any row
     if (query.limit < 0 and query.offset == 0)
@@ -1778,6 +1782,29 @@ const SampleRows = struct {
         return null;
     }
 };
+
+/// Give the text keys codes fitted to sampled rows' values. Allocated from `a`.
+fn fitTextCodes(a: Allocator, keys: []row_sort.Key, data: []const u8, start: usize, delimiter: u8) !void {
+    const any = for (keys) |k| {
+        if (k.text) break true;
+    } else false;
+    if (!any) return;
+    var splitter = simd.FieldSplitter.init(a);
+    const values = try a.alloc(std.ArrayListUnmanaged([]const u8), keys.len);
+    @memset(values, .empty);
+    var sample = SampleRows{ .data = data, .start = start, .end = data.len, .delimiter = delimiter };
+    while (sample.next()) |line| {
+        const fields = try splitter.split(line, delimiter);
+        for (keys, values) |k, *v| {
+            if (k.text and k.col_idx < fields.len) try v.append(a, fields[k.col_idx]);
+        }
+    }
+    for (keys, values) |*k, v| if (k.text) {
+        const code = try a.create(TextCode);
+        code.* = try TextCode.fit(a, v.items);
+        k.code = code;
+    };
+}
 
 /// Whether sampled rows' output values that are not keys (`rest_cols`;
 /// the keys are kept anyway) take at most half the bytes of their lines,
