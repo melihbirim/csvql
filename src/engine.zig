@@ -19,6 +19,7 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
 const text_columns = @import("text_columns.zig");
+const group_table = @import("group_table.zig");
 const row_sort = @import("row_sort.zig");
 const ResolvedOrderKey = row_sort.Key;
 const JoinSortRow = row_sort.Row;
@@ -3694,7 +3695,6 @@ const CaseWhenSpec = struct {
 /// the matching aggregate exists, in which case the array is allocated per group
 /// as before.
 const OptionalSlots = struct {
-    distinct: ?[]?std.StringHashMap(void) = null,
     values: ?[]?std.ArrayList(f64) = null,
     modes: ?[]?std.StringHashMap(u64) = null,
     concat: ?[]?std.ArrayList([]const u8) = null,
@@ -3705,7 +3705,6 @@ const OptionalSlots = struct {
 
     /// Build the shared all-null arrays for whichever kinds `specs` never uses.
     fn forSpecs(ka: Allocator, specs: []const AggSpec, n_aggs: usize) !OptionalSlots {
-        var needs_distinct = false;
         var needs_values = false;
         var needs_modes = false;
         var needs_concat = false;
@@ -3716,7 +3715,6 @@ const OptionalSlots = struct {
         for (specs) |spec| switch (spec.func_type) {
             .min_text => needs_text_mins = true,
             .max_text => needs_text_maxs = true,
-            .count_distinct => needs_distinct = true,
             .median, .quantile => needs_values = true,
             .mode => needs_modes = true,
             .group_concat => needs_concat = true,
@@ -3725,11 +3723,6 @@ const OptionalSlots = struct {
             else => {},
         };
         var opt = OptionalSlots{};
-        if (!needs_distinct) {
-            const d = try ka.alloc(?std.StringHashMap(void), n_aggs);
-            for (d) |*x| x.* = null;
-            opt.distinct = d;
-        }
         if (!needs_values) {
             const v = try ka.alloc(?std.ArrayList(f64), n_aggs);
             for (v) |*x| x.* = null;
@@ -3771,7 +3764,6 @@ const CompactAccum = struct {
     sum_counts: []i64, // non-null input count per agg (for AVG), arena-alloc
     mins: []f64, // min[i], arena-alloc, init to +inf
     maxs: []f64, // max[i], arena-alloc, init to -inf
-    distinct_sets: []?std.StringHashMap(void), // per-slot distinct-value set for COUNT(DISTINCT)
     value_lists: []?std.ArrayList(f64), // per-slot numeric values for MEDIAN and QUANTILE (buffers all values)
     mode_counts: []?std.StringHashMap(u64), // per-slot value -> occurrences for MODE (O(distinct) per group)
     concat_lists: []?std.ArrayList([]const u8), // per-slot string values for GROUP_CONCAT
@@ -3787,11 +3779,6 @@ const CompactAccum = struct {
         // MEDIAN, GROUP_CONCAT and COUNT(DISTINCT) slots stay null for the whole
         // query unless some aggregate actually uses them, so every group can
         // share one all-null array instead of allocating three of its own.
-        const distinct_sets = opt.distinct orelse blk: {
-            const d = try ka.alloc(?std.StringHashMap(void), n_aggs);
-            for (d) |*ds| ds.* = null;
-            break :blk d;
-        };
         const value_lists = opt.values orelse blk: {
             const v = try ka.alloc(?std.ArrayList(f64), n_aggs);
             for (v) |*vl| vl.* = null;
@@ -3836,7 +3823,6 @@ const CompactAccum = struct {
             .sum_counts = sum_counts,
             .mins = mins,
             .maxs = maxs,
-            .distinct_sets = distinct_sets,
             .value_lists = value_lists,
             .mode_counts = mode_counts,
             .concat_lists = concat_lists,
@@ -4655,6 +4641,7 @@ fn fmtMode(allocator: Allocator, mc: ?std.StringHashMap(u64)) ![]u8 {
 /// Add a partial MODE multiset into `dst`, copying new keys into `ka`.
 fn mergeModeCounts(ka: Allocator, dst: *?std.StringHashMap(u64), src: std.StringHashMap(u64)) !void {
     if (dst.* == null) dst.* = std.StringHashMap(u64).init(ka);
+    try reserveForMerge(&dst.*.?, &src);
     var it = src.iterator();
     while (it.next()) |e| {
         const gop_e = try dst.*.?.getOrPut(e.key_ptr.*);
@@ -4689,10 +4676,15 @@ inline fn needsVariance(t: aggregation.AggregateType) bool {
 /// with --threads (#185). Carrying the rounding error keeps every partial sum
 /// close to exact, so the totals agree however the rows are split.
 inline fn sumAdd(sums: []f64, comps: []f64, i: usize, val: f64) void {
-    const s = sums[i];
+    compAdd(&sums[i], &comps[i], val);
+}
+
+/// sumAdd on a sum and its compensation wherever they are.
+inline fn compAdd(sum: *align(4) f64, comp: *align(4) f64, val: f64) void {
+    const s = sum.*;
     const t = s + val;
-    comps[i] += if (@abs(s) >= @abs(val)) (s - t) + val else (val - t) + s;
-    sums[i] = t;
+    comp.* += if (@abs(s) >= @abs(val)) (s - t) + val else (val - t) + s;
+    sum.* = t;
 }
 
 /// Fold a worker's compensated partial (`src_sum`, `src_comp`) into slot `i`.
@@ -4705,8 +4697,12 @@ inline fn sumMerge(sums: []f64, comps: []f64, src_sum: f64, src_comp: f64, i: us
 /// running sum overflowed to infinity (inf - inf), so fall back to the plain
 /// sum in that case to keep SUM returning inf/nan as before.
 inline fn sumTotal(sums: []const f64, comps: []const f64, i: usize) f64 {
-    const r = sums[i] + comps[i];
-    return if (std.math.isFinite(r)) r else sums[i];
+    return compTotal(sums[i], comps[i]);
+}
+
+inline fn compTotal(sum: f64, comp: f64) f64 {
+    const r = sum + comp;
+    return if (std.math.isFinite(r)) r else sum;
 }
 
 /// One Welford step for slot `i`. Call AFTER sum_counts[i] has been incremented
@@ -4718,10 +4714,14 @@ inline fn sumTotal(sums: []const f64, comps: []const f64, i: usize) f64 {
 /// away: on a column of unix timestamps it was 84% low, and at 1e9 it returned
 /// exactly 0 (#190). Welford never forms those two large terms at all.
 inline fn welfordAdd(means: []f64, m2: []f64, n_after: i64, i: usize, val: f64) void {
+    welfordStep(&means[i], &m2[i], n_after, val);
+}
+
+inline fn welfordStep(mean: *align(4) f64, m2: *align(4) f64, n_after: i64, val: f64) void {
     const n: f64 = @floatFromInt(n_after);
-    const delta = val - means[i];
-    means[i] += delta / n;
-    m2[i] += delta * (val - means[i]);
+    const delta = val - mean.*;
+    mean.* += delta / n;
+    m2.* += delta * (val - mean.*);
 }
 
 /// Chan's parallel merge: combine two Welford accumulators. `n_a`/`n_b` are the
@@ -4904,12 +4904,68 @@ fn hasRegularColumns(query: parser.Query) bool {
 /// Format an f64 for aggregate output.
 /// Whole numbers print as integers; fractional values use Zig's shortest
 /// round-trip decimal representation (Ryu algorithm via `{d}`).
-inline fn formatF64(alloc: Allocator, val: f64) ![]u8 {
+fn formatF64(alloc: Allocator, val: f64) ![]u8 {
     const as_int: i64 = @intFromFloat(val);
-    if (@as(f64, @floatFromInt(as_int)) == val) {
-        return std.fmt.allocPrint(alloc, "{d}", .{as_int});
+    if (@as(f64, @floatFromInt(as_int)) == val) return formatInt(alloc, as_int);
+    if (decimalOf(val)) |d| {
+        // `units` has d.places digits after the point; print one more digit
+        // than that so there is always one before it.
+        var buf: [24]u8 = undefined;
+        const digits = std.fmt.bufPrint(&buf, "{d}", .{@abs(d.units)}) catch unreachable;
+        const zeros = (d.places + 1) -| digits.len;
+        const neg = @intFromBool(val < 0);
+        const out = try alloc.alloc(u8, neg + zeros + digits.len + 1);
+        if (neg == 1) out[0] = '-';
+        const all = out[neg..];
+        @memset(all[0..zeros], '0');
+        const whole = zeros + digits.len - d.places;
+        // Digits before the point, then the point, then the rest.
+        for (digits, zeros..) |c, k| all[if (k < whole) k else k + 1] = c;
+        if (zeros > whole) std.mem.copyBackwards(u8, all[whole + 1 .. zeros + 1], all[whole..zeros]);
+        all[whole] = '.';
+        return out;
     }
     return std.fmt.allocPrint(alloc, "{d}", .{val});
+}
+
+fn formatInt(alloc: Allocator, v: i64) ![]u8 {
+    var buf: [24]u8 = undefined;
+    return alloc.dupe(u8, buf[0..std.fmt.printInt(&buf, v, 10, .lower, .{})]);
+}
+
+/// `val` as a whole number of 10^-places, for the few decimals money and the
+/// like have; null if it takes more. The digits are the shortest that read
+/// back as `val`, those `{d}` prints: a decimal of up to 15 digits is the only
+/// one of that length that reads as its double. Several times as fast.
+fn decimalOf(val: f64) ?struct { units: i64, places: usize } {
+    if (!(@abs(val) < 1e13)) return null;
+    for ([_]f64{ 1e1, 1e2, 1e3, 1e4 }, 1..) |scale, places| {
+        const units = @round(val * scale);
+        if (@abs(units) >= 1e15) return null;
+        if (units / scale == val) return .{ .units = @intFromFloat(units), .places = places };
+    }
+    return null;
+}
+
+test "formatF64 prints the shortest digits that read back" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    const fixed = [_]f64{ 0.1, -0.1, 0.05, 0.0001, -0.0123, 1.5, 12.34, 99.99, 0.3, 0.1 + 0.2, 1.0 / 3.0, 123456789012.3, 1e12 + 0.5, 9999999999999.9, 99999999999.9999, 0.00001, 1e-7, 4503599627370497.5, -7.25, 10, -3 };
+    for (0..200_000 + fixed.len) |i| {
+        const v: f64 = if (i < fixed.len) fixed[i] else switch (i % 4) {
+            0 => @as(f64, @floatFromInt(r.intRangeAtMost(i64, -1_000_000_000, 1_000_000_000))) / 100.0,
+            1 => @as(f64, @floatFromInt(r.intRangeAtMost(i64, -999, 999))) / 10000.0,
+            2 => (r.float(f64) - 0.5) * 1e6,
+            // A neighbour of a short decimal is not that decimal.
+            else => std.math.nextAfter(f64, @as(f64, @floatFromInt(r.int(u32))) / 1000.0, std.math.inf(f64)),
+        };
+        const got = try formatF64(a, v);
+        defer a.free(got);
+        const want = try std.fmt.allocPrint(a, "{d}", .{v});
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 /// Execute SELECT DISTINCT query.
@@ -5435,12 +5491,6 @@ fn executeScalarAgg(
     const opt_slots = try OptionalSlots.forSpecs(ka.allocator(), agg_specs.items, n_aggs);
     var accum = try CompactAccum.init(ka.allocator(), empty_keys, n_aggs, opt_slots);
 
-    // COUNT(DISTINCT) on the parallel path counts through a shared sharded set
-    // rather than accum.distinct_sets; non-null here means "use this instead".
-    const distinct_counts = try allocator.alloc(?usize, n_aggs);
-    defer allocator.free(distinct_counts);
-    for (distinct_counts) |*c| c.* = null;
-
     var splitter = simd.FieldSplitter.init(allocator);
     defer splitter.deinit();
 
@@ -5477,20 +5527,8 @@ fn executeScalarAgg(
         var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
         defer plan.deinit();
         retry: while (true) {
-            const shared_sets = try allocator.alloc(?*ShardedDistinctSet, n_aggs);
-            defer allocator.free(shared_sets);
-            for (shared_sets) |*sp| sp.* = null;
-            defer for (shared_sets) |sp| if (sp) |set| {
-                set.deinit();
-                allocator.destroy(set);
-            };
-            for (agg_specs.items, 0..) |spec, i| {
-                if (spec.func_type == .count_distinct) {
-                    const set = try allocator.create(ShardedDistinctSet);
-                    set.* = try ShardedDistinctSet.init(allocator);
-                    shared_sets[i] = set;
-                }
-            }
+            var distinct = try SharedDistinct.init(allocator, agg_specs.items, 0, n_threads);
+            defer distinct.deinit();
 
             var thread_ctxs = try allocator.alloc(ScalarAggWorkerCtx, n_threads);
             defer allocator.free(thread_ctxs);
@@ -5516,7 +5554,7 @@ fn executeScalarAgg(
                     .text_opts = late.opts(opts, i),
                     .arena = std.heap.ArenaAllocator.init(allocator),
                     .partial_accum = undefined,
-                    .shared_distinct = shared_sets,
+                    .distinct = distinct.worker(i),
                     .err = null,
                 };
                 threads[i] = try std.Thread.spawn(.{}, scalarAggWorkerThread, .{&thread_ctxs[i]});
@@ -5538,12 +5576,6 @@ fn executeScalarAgg(
                 return e;
             };
 
-            // Shared distinct sets need no merge — every worker inserted into the
-            // same shards, so the count is final the moment the last worker joins.
-            for (shared_sets, 0..) |sp, i| {
-                if (sp) |set| distinct_counts[i] = set.count();
-            }
-
             // Merge partial accumulators into the single `accum`
             for (thread_ctxs) |*ctx| {
                 defer ctx.arena.deinit();
@@ -5556,18 +5588,6 @@ fn executeScalarAgg(
                     numMin(&accum.mins[i], partial.mins[i]);
                     numMax(&accum.maxs[i], partial.maxs[i]);
                     try textMerge(ka.allocator(), &accum, partial, i);
-                    // Union distinct sets for COUNT(DISTINCT)
-                    if (partial.distinct_sets[i] != null) {
-                        if (accum.distinct_sets[i] == null)
-                            accum.distinct_sets[i] = std.StringHashMap(void).init(ka.allocator());
-                        var partial_set = partial.distinct_sets[i].?;
-                        var it = partial_set.iterator();
-                        while (it.next()) |entry| {
-                            const gop_e = try accum.distinct_sets[i].?.getOrPut(entry.key_ptr.*);
-                            if (!gop_e.found_existing)
-                                gop_e.key_ptr.* = try ka.allocator().dupe(u8, entry.key_ptr.*);
-                        }
-                    }
                     // Concatenate MEDIAN value lists
                     if (partial.value_lists[i]) |pl| {
                         if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
@@ -5585,6 +5605,8 @@ fn executeScalarAgg(
         }
     } else {
         // -- Sequential scan --
+        var distinct = try SharedDistinct.init(allocator, agg_specs.items, 0, 1);
+        defer distinct.deinit();
         var scan_pos: usize = hinfo.data_start;
         var unescape_arena = std.heap.ArenaAllocator.init(allocator);
         defer unescape_arena.deinit();
@@ -5653,12 +5675,7 @@ fn executeScalarAgg(
                     },
                     .count_distinct => {
                         if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const ds_ptr = &accum.distinct_sets[i];
-                                if (ds_ptr.* == null) ds_ptr.* = std.StringHashMap(void).init(ka.allocator());
-                                const gop_e = try ds_ptr.*.?.getOrPut(record[cidx]);
-                                if (!gop_e.found_existing) gop_e.key_ptr.* = try ka.allocator().dupe(u8, record[cidx]);
-                            }
+                            if (cidx < record.len) accum.sum_counts[i] += try distinct.worker(0)[i].?.addValue(record[cidx]);
                         }
                     },
                     .median, .quantile => {
@@ -5771,11 +5788,8 @@ fn executeScalarAgg(
             else
                 // COUNT(*): all rows
                 try std.fmt.allocPrint(allocator, "{d}", .{accum.count}),
-            .count_distinct => blk: {
-                const cnt: usize = distinct_counts[i] orelse
-                    if (accum.distinct_sets[i]) |ds| ds.count() else 0;
-                break :blk try std.fmt.allocPrint(allocator, "{d}", .{cnt});
-            },
+            // The values each worker was the first to see.
+            .count_distinct => try formatInt(allocator, accum.sum_counts[i]),
             .sum => blk: {
                 // SQL semantics: SUM over zero matching rows is NULL, not 0 (issue #104).
                 // COUNT is the only aggregate where "no rows" and "0" coincide.
@@ -5879,31 +5893,26 @@ const GbWorkerCtx = struct {
     agg_specs: []const AggSpec,
     where_col_idx: ?usize,
     where_expr: ?parser.Expression, // shallow copy — read-only
-    n_aggs: usize,
     delimiter: u8,
     strict: bool,
     /// For text values past the type sample (see text_columns.lateText).
     text_opts: options_mod.Options = .{},
     // Per-thread outputs (all arena-owned, freed together after merge)
     arena: std.heap.ArenaAllocator,
-    /// Shared all-null slot arrays for aggregate kinds this query never uses.
-    opt_slots: OptionalSlots = .{},
-    /// Groups shared across workers, used once this worker's own map crosses
-    /// shared_groups_threshold. Null keeps the worker-local behaviour.
-    shared_groups: ?*SharedGroups = null,
-    spilled_to_shared: bool = false,
-    /// Set for a GROUP BY with no aggregates (what SELECT DISTINCT becomes):
-    /// workers only need the key set, so they share one instead of each
-    /// building a private map for the main thread to merge.
-    distinct_keys: ?*ShardedDistinctSet = null,
-    /// Worker-local keys, used before the shared set. A DISTINCT over a column
-    /// with few values sends every row to the same handful of shards, and the
-    /// mutex contention made 12 threads slower than 4. Accumulating locally
-    /// first means a low-cardinality DISTINCT never touches a lock.
-    local_distinct: ?std.StringHashMap(void) = null,
-    partial_map: std.StringHashMap(CompactAccum),
-    /// Recent groups of partial_map, so a query with few groups skips the
-    /// hash map on most rows (see gbProcessRecordCore).
+    layout: *const GroupLayout,
+    /// This worker's groups. Past `local_max` of them they are folded into
+    /// `shards` and the table starts over, so it stays small enough to be in
+    /// cache and each group is built once however many workers see it.
+    groups: group_table.Table,
+    shards: *group_table.Shards,
+    distinct: []?DistinctValues,
+    /// Where in the hash order this worker starts folding (Shards.absorb).
+    fold_from: f32 = 0,
+    folded: bool = false,
+    local_max: usize = local_groups_max,
+    key_ends: std.ArrayListUnmanaged(u32) = .empty,
+    /// Recent groups, so a query with few of them skips the hash table on
+    /// most rows (see gbProcessRecordCore).
     group_cache: [group_cache_slots]GroupCacheSlot = [_]GroupCacheSlot{.{}} ** group_cache_slots,
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
@@ -5928,433 +5937,383 @@ fn gbProcessRecord(
     try gbProcessRecordCore(ctx, aa, key_buf, record);
 }
 
-/// Same as gbProcessRecord but takes an already-split, already-unescaped
-/// record — used by the fused single-pass scan path, which builds `record`
-/// directly from comma positions found during record-end detection instead
-/// of re-scanning the line for quotes and delimiters.
-/// Emit the rows of a GROUP BY that has no aggregates, straight from the shared
-/// key set. Keys are NUL-separated group values, in the same order as the SELECT
-/// list, so a key splits back into its output row. Sorted for the same
-/// deterministic output order the group-map path produces.
-fn emitDistinctKeys(
-    allocator: Allocator,
-    set: *ShardedDistinctSet,
-    writer: *csv.RecordWriter,
-    query: parser.Query,
-    opts: options_mod.Options,
-) !void {
-    var keys = try std.ArrayListUnmanaged([]const u8).initCapacity(allocator, set.count());
-    defer keys.deinit(allocator);
-    for (set.shards) |*sh| {
-        var it = sh.set.keyIterator();
-        while (it.next()) |k| keys.appendAssumeCapacity(k.*);
-    }
-    std.mem.sort([]const u8, keys.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
-
-    const fields = try allocator.alloc([]const u8, query.columns.len);
-    defer allocator.free(fields);
-
-    var emitted: i64 = 0;
-    var skipped: u32 = 0;
-    for (keys.items) |key| {
-        if (skipped < query.offset) {
-            skipped += 1;
-            continue;
-        }
-        if (query.limit >= 0 and emitted >= query.limit) break;
-        var it = std.mem.splitScalar(u8, key, 0);
-        for (fields) |*f| f.* = it.next() orelse "";
-        try writer.writeRecord(fields);
-        emitted += 1;
-    }
-    try writer.finish();
-    try writer.flush();
-    _ = opts;
+/// Make room in `dst` for every key of `src` before copying them over.
+///
+/// Iterating a hash map yields its keys in slot order, which is their order in
+/// any map with the same hash. Copied into a map that grows as it fills, they
+/// all land in the same stretch of slots and each insert walks to its end:
+/// 350,000 keys took 2.6 s, against 14 ms with the room made first.
+fn reserveForMerge(dst: anytype, src: anytype) !void {
+    try dst.ensureUnusedCapacity(src.count());
 }
 
-/// Fold one worker's partial group into a destination map. Split out of the
-/// merge loop so the merge can run on several threads, each owning a slice of
-/// the key space and therefore its own destination map.
-fn foldPartialGroup(
-    dst: *std.StringHashMap(CompactAccum),
-    ka: Allocator,
-    key: []const u8,
-    partial: *const CompactAccum,
-    n_aggs: usize,
-) !void {
-    const gop = try dst.getOrPut(key);
-    if (!gop.found_existing) {
-        // New group: copy key + accum arrays into main arena (ka)
-        gop.key_ptr.* = try ka.dupe(u8, key);
-        var key_vals = try ka.alloc([]const u8, partial.key_values.len);
-        for (partial.key_values, 0..) |kv, ki| {
-            key_vals[ki] = try ka.dupe(u8, kv);
-        }
-        const new_ds = try ka.alloc(?std.StringHashMap(void), n_aggs);
-        for (new_ds) |*d| d.* = null;
-        for (new_ds, 0..) |*nd, i| {
-            if (partial.distinct_sets[i] != null) {
-                var new_set = std.StringHashMap(void).init(ka);
-                var partial_set = partial.distinct_sets[i].?;
-                var ds_it = partial_set.iterator();
-                while (ds_it.next()) |e| {
-                    try new_set.put(try ka.dupe(u8, e.key_ptr.*), {});
-                }
-                nd.* = new_set;
+/// One worker's values of a COUNT(DISTINCT), each after the key of the group
+/// it is in if there is a GROUP BY. An empty value is NULL and not counted.
+///
+/// A worker keeps few of them. When its table is full it puts them in one that
+/// all workers share, and there each value is new to one worker, which adds 1
+/// to its count. So a value is kept once however many workers see it, and the
+/// counts of the workers add up like those of a COUNT(*).
+const DistinctValues = struct {
+    table: group_table.Table,
+    /// Null if there is one worker: what is new to its table is new.
+    shared: ?*group_table.Shards,
+    from: f32,
+    key: std.ArrayListUnmanaged(u8) = .empty,
+    ends: std.ArrayListUnmanaged(u32) = .empty,
+
+    /// Time to `share`.
+    fn full(self: *const DistinctValues) bool {
+        return self.table.count >= local_groups_max and self.shared != null;
+    }
+
+    /// Share what the worker has, if there are others, and start over. For
+    /// `added` see Shards.absorbKeys.
+    fn share(self: *DistinctValues, ctx: anytype, comptime added: fn (@TypeOf(ctx), []const group_table.Row) anyerror!void) !void {
+        const shared = self.shared orelse return;
+        try shared.absorbKeys(&self.table, self.from, ctx, added);
+        self.table.clear();
+    }
+
+    /// Add a value, in no group. Returns how many new ones there are to count.
+    fn addValue(self: *DistinctValues, value: []const u8) !i64 {
+        if (value.len == 0) return 0;
+        const new = if (self.full()) try self.shareValues() else 0;
+        return new + try self.put(value, &.{});
+    }
+
+    fn shareValues(self: *DistinctValues) !i64 {
+        const Counter = struct {
+            fn added(n: *i64, rows: []const group_table.Row) anyerror!void {
+                n.* += @intCast(rows.len);
             }
-        }
-        const new_vl = try ka.alloc(?std.ArrayList(f64), n_aggs);
-        for (new_vl) |*v| v.* = null;
-        for (new_vl, 0..) |*nv, i| {
-            if (partial.value_lists[i]) |pl| {
-                var lst = std.ArrayList(f64){};
-                try lst.appendSlice(ka, pl.items);
-                nv.* = lst;
-            }
-        }
-        const new_mc = try ka.alloc(?std.StringHashMap(u64), n_aggs);
-        for (new_mc) |*m| m.* = null;
-        for (new_mc, 0..) |*nm, i| {
-            if (partial.mode_counts[i]) |pm| try mergeModeCounts(ka, nm, pm);
-        }
-        const new_cl = try ka.alloc(?std.ArrayList([]const u8), n_aggs);
-        for (new_cl) |*c| c.* = null;
-        for (new_cl, 0..) |*nc, i| {
-            if (partial.concat_lists[i]) |pl| {
-                var lst = std.ArrayList([]const u8){};
-                for (pl.items) |s| try lst.append(ka, try ka.dupe(u8, s));
-                nc.* = lst;
-            }
-        }
-        gop.value_ptr.* = CompactAccum{
-            .key_values = key_vals,
-            .count = partial.count,
-            .sums = try ka.dupe(f64, partial.sums),
-            .sum_comps = try ka.dupe(f64, partial.sum_comps),
-            .sum_sqs = try ka.dupe(f64, partial.sum_sqs),
-            .means = try ka.dupe(f64, partial.means),
-            .sum_counts = try ka.dupe(i64, partial.sum_counts),
-            .mins = try ka.dupe(f64, partial.mins),
-            .maxs = try ka.dupe(f64, partial.maxs),
-            .distinct_sets = new_ds,
-            .value_lists = new_vl,
-            .mode_counts = new_mc,
-            .concat_lists = new_cl,
-            .text_mins = try nullTexts(ka, n_aggs),
-            .text_maxs = try nullTexts(ka, n_aggs),
         };
-        for (0..n_aggs) |i| try textMerge(ka, gop.value_ptr, partial, i);
-    } else {
-        // Existing group: fold arithmetic values
-        const accum = gop.value_ptr;
-        accum.count += partial.count;
-        for (0..n_aggs) |i| {
-            sumMerge(accum.sums, accum.sum_comps, partial.sums[i], partial.sum_comps[i], i);
-            welfordMerge(&accum.means[i], &accum.sum_sqs[i], accum.sum_counts[i], partial.means[i], partial.sum_sqs[i], partial.sum_counts[i]);
-            accum.sum_counts[i] += partial.sum_counts[i];
-            numMin(&accum.mins[i], partial.mins[i]);
-            numMax(&accum.maxs[i], partial.maxs[i]);
-            try textMerge(ka, accum, partial, i);
-            // Union distinct sets for COUNT(DISTINCT)
-            if (partial.distinct_sets[i] != null) {
-                if (accum.distinct_sets[i] == null)
-                    accum.distinct_sets[i] = std.StringHashMap(void).init(ka);
-                var partial_set = partial.distinct_sets[i].?;
-                var ds_it = partial_set.iterator();
-                while (ds_it.next()) |e| {
-                    const gop_e = try accum.distinct_sets[i].?.getOrPut(e.key_ptr.*);
-                    if (!gop_e.found_existing)
-                        gop_e.key_ptr.* = try ka.dupe(u8, e.key_ptr.*);
-                }
-            }
-            if (partial.value_lists[i]) |pl| {
-                if (accum.value_lists[i] == null) accum.value_lists[i] = std.ArrayList(f64){};
-                try accum.value_lists[i].?.appendSlice(ka, pl.items);
-            }
-            if (partial.mode_counts[i]) |pm| try mergeModeCounts(ka, &accum.mode_counts[i], pm);
-            if (partial.concat_lists[i]) |pl| {
-                if (accum.concat_lists[i] == null) accum.concat_lists[i] = std.ArrayList([]const u8){};
-                for (pl.items) |s| try accum.concat_lists[i].?.append(ka, try ka.dupe(u8, s));
-            }
+        var n: i64 = 0;
+        try self.share(&n, Counter.added);
+        return n;
+    }
+
+    /// Add a value of `group`, a row of a table laid out as `groups`. Returns
+    /// 1 if it is to be counted now.
+    fn addInGroup(self: *DistinctValues, groups: group_table.Layout, group: group_table.Row, value: []const u8) !i64 {
+        if (value.len == 0) return 0;
+        const gpa = self.table.gpa;
+        const of = group_table.keyOf(group);
+        self.key.clearRetainingCapacity();
+        try self.key.ensureTotalCapacity(gpa, of.len + 1 + value.len);
+        self.key.appendSliceAssumeCapacity(of);
+        self.key.appendAssumeCapacity(0);
+        self.key.appendSliceAssumeCapacity(value);
+        self.ends.clearRetainingCapacity();
+        try self.ends.appendSlice(gpa, groups.ends(group));
+        try self.ends.append(gpa, @intCast(of.len));
+        return self.put(self.key.items, self.ends.items);
+    }
+
+    fn put(self: *DistinctValues, key: []const u8, ends: []const u32) !i64 {
+        const f = try self.table.getOrPut(group_table.tagOf(key), key, ends);
+        return @intFromBool(f.is_new and self.shared == null);
+    }
+};
+
+/// The DistinctValues of a query's workers and what they share.
+const SharedDistinct = struct {
+    gpa: Allocator,
+    /// One for each aggregate; null if it is no COUNT(DISTINCT).
+    shards: []?group_table.Shards,
+    /// Those of worker 0, then those of worker 1, and so on.
+    values: []?DistinctValues,
+
+    fn init(gpa: Allocator, specs: []const AggSpec, group_cols: usize, workers: usize) !SharedDistinct {
+        const pages = std.heap.page_allocator;
+        const layout = group_table.Layout{ .initial = "", .key_cols = group_cols + 1, .flat = true };
+        const wanted = for (specs) |s| {
+            if (s.func_type == .count_distinct) break true;
+        } else false;
+        const n = if (wanted) specs.len else 0;
+        const shards = try gpa.alloc(?group_table.Shards, if (workers > 1) n else 0);
+        @memset(shards, null);
+        var self = SharedDistinct{ .gpa = gpa, .shards = shards, .values = &.{} };
+        errdefer self.deinit();
+        for (shards, specs[0..shards.len]) |*s, spec| {
+            if (spec.func_type == .count_distinct) s.* = try .init(gpa, pages, layout, workers);
         }
-    }
-}
-
-/// One output group: its key, its accumulator, and the first eight bytes of the
-/// key as a big-endian integer so most comparisons in `sortGroups` never leave
-/// the array being sorted.
-const SortedGroup = struct {
-    prefix: u64,
-    key: []const u8,
-    accum: *CompactAccum,
-
-    fn init(key: []const u8, accum: *CompactAccum) SortedGroup {
-        var buf = [_]u8{0} ** 8;
-        const n = @min(key.len, buf.len);
-        @memcpy(buf[0..n], key[0..n]);
-        return .{ .prefix = std.mem.readInt(u64, &buf, .big), .key = key, .accum = accum };
+        self.values = try gpa.alloc(?DistinctValues, n * workers);
+        for (self.values, 0..) |*v, k| v.* = if (specs[k % n].func_type != .count_distinct) null else .{
+            .table = .init(gpa, pages, layout),
+            .shared = if (workers > 1) &shards[k % n].? else null,
+            .from = @as(f32, @floatFromInt(k / n)) / @as(f32, @floatFromInt(workers)),
+        };
+        return self;
     }
 
-    /// Byte-wise lexicographic order on the key, identical to `std.mem.order`.
-    /// Zero padding makes the prefix comparison agree with it; equal prefixes
-    /// (including a short key against a longer one that starts with it) fall
-    /// back to the full comparison.
-    fn lessThan(_: void, a: SortedGroup, b: SortedGroup) bool {
-        if (a.prefix != b.prefix) return a.prefix < b.prefix;
-        return std.mem.order(u8, a.key, b.key) == .lt;
+    fn deinit(self: *SharedDistinct) void {
+        for (self.values) |*v| if (v.*) |*values| {
+            values.table.deinit();
+            values.key.deinit(self.gpa);
+            values.ends.deinit(self.gpa);
+        };
+        self.gpa.free(self.values);
+        for (self.shards) |*s| if (s.*) |*shards| shards.deinit();
+        self.gpa.free(self.shards);
     }
-};
 
-/// Sort output groups by key. With millions of groups this was the largest
-/// single phase of a high-cardinality GROUP BY: every comparison chased two
-/// pointers into key storage scattered across the shard arenas, and each of
-/// those was a cache miss. Carrying the accumulator pointer also spares the
-/// emit loop a second hash lookup per group.
-fn sortGroups(groups: []SortedGroup) void {
-    std.sort.pdq(SortedGroup, groups, {}, SortedGroup.lessThan);
-}
-
-test "sortGroups matches byte-wise order, including short keys and shared prefixes" {
-    var accum: CompactAccum = undefined; // never dereferenced
-    const input = [_][]const u8{ "b", "abcdefgh2", "", "abcdefgh", "ab", "ab\x00", "abcdefgh10", "a", "\xff", "abcdefg", "abcdefgh1" };
-    const expected = [_][]const u8{ "", "a", "ab", "ab\x00", "abcdefg", "abcdefgh", "abcdefgh1", "abcdefgh10", "abcdefgh2", "b", "\xff" };
-    var groups: [input.len]SortedGroup = undefined;
-    for (input, &groups) |k, *g| g.* = SortedGroup.init(k, &accum);
-    sortGroups(&groups);
-    for (expected, groups) |e, g| try std.testing.expectEqualStrings(e, g.key);
-}
-
-/// Which merge shard owns a key. Hash, not range, so groups spread evenly no
-/// matter what the key values look like.
-fn mergeShardOf(key: []const u8, n_shards: usize) usize {
-    return @intCast(std.hash.Wyhash.hash(0, key) % @as(u64, n_shards));
-}
-
-/// Below this many groups the merge is trivial and thread spawn costs more
-/// than it saves — an 8-group GROUP BY must not pay for 12 threads.
-const parallel_merge_min_groups: usize = 100_000;
-
-const MergeShard = struct {
-    mutex: std.Thread.Mutex = .{},
-    map: std.StringHashMap(CompactAccum),
-    arena: std.heap.ArenaAllocator,
-    /// Built once per shard: groups created here cannot borrow a worker's.
-    opt_slots: OptionalSlots = .{},
-};
-
-/// Groups shared by all workers, owned shard by shard so two workers only ever
-/// contend when their keys hash together.
-///
-/// Workers start with a private map because that is free of locks and is all a
-/// low-cardinality GROUP BY ever needs. The private map is also what makes a
-/// high-cardinality one collapse: every worker sees every key, so all 12 build
-/// all 5M groups — 60M accumulator constructions for 5M results, which `sample`
-/// showed as CompactAccum.init plus getOrPut dominating the scan. Past
-/// `shared_groups_threshold` a worker stops growing its own map and switches
-/// here, so each group is built once no matter how many workers saw it.
-const SharedGroups = struct {
-    shards: []MergeShard,
-
-    fn shardFor(self: *SharedGroups, key: []const u8) *MergeShard {
-        return &self.shards[mergeShardOf(key, self.shards.len)];
+    /// Worker `i`'s values, by aggregate. Empty if there is nothing to count.
+    fn worker(self: *const SharedDistinct, i: usize) []?DistinctValues {
+        const n = if (self.shards.len > 0) self.shards.len else self.values.len;
+        return self.values[@min(i * n, self.values.len)..@min((i + 1) * n, self.values.len)];
     }
 };
 
-/// Fewest shards the shared map is split into, however few threads run.
-///
-/// One shard per thread meant two workers routinely wanted the same lock:
-/// at 14 threads on 20M rows and 5.7M distinct keys, `sample` showed about a
-/// quarter of all worker time parked in `__ulock_wait2`. Sweeping the shard
-/// count there (scan phase, median of 4 runs) gave 14: 2.0s, 32: 1.8s, 48: 1.7s,
-/// 64: 1.6s, 96: 1.5s, 128: 1.6s, 256: 1.8s, 1024: 3.3s, so more shards help
-/// until the per-shard tables stop fitting the cache.
-const min_merge_shards: usize = 64;
+/// Most groups a worker's own table holds before they are folded into the
+/// shared ones: about what stays in a core's L2 cache.
+const local_groups_max: usize = 16 * 1024;
 
-/// A worker keeps its own map until it holds this many groups. Low-cardinality
-/// GROUP BY never reaches it and never takes a lock.
-const shared_groups_threshold: usize = 50_000;
+/// The same for GROUP_CONCAT, which lists values in file order as long as no
+/// worker folds before the end.
+const local_groups_max_ordered: usize = 50_000;
 
-const MergeWorkerCtx = struct {
-    shard_idx: usize,
-    n_shards: usize,
-    partials: []const *std.StringHashMap(CompactAccum),
-    shard: *MergeShard,
-    n_aggs: usize,
-    err: ?anyerror = null,
-};
+/// What a group keeps for one aggregate, by the kind of aggregate. These are
+/// packed into group_table rows, so a query pays only for what it asks:
+/// COUNT(*) keeps 8 bytes a group and SUM 16.
+const GroupState = struct {
+    /// COUNT(*): rows. COUNT(col): values that are not empty. COUNT(DISTINCT):
+    /// see DistinctValues.
+    const Count = extern struct { n: i64 align(4) = 0 };
 
-fn mergeWorkerThread(ctx: *MergeWorkerCtx) void {
-    mergeWorkerScan(ctx) catch |e| {
-        ctx.err = e;
+    /// SUM. No count: `sum` holds `none`, which no addition gives, until the
+    /// first value, and SUM over no values is NULL (#104).
+    const Sum = extern struct {
+        sum: f64 align(4) = @bitCast(none),
+        comp: f64 align(4) = 0,
+
+        const none: u64 = 0x7ff8_0000_c57a_11e5; // a NaN with a payload
+
+        fn empty(self: *align(4) const Sum) bool {
+            return @as(u64, @bitCast(self.sum)) == none;
+        }
+
+        fn add(self: *align(4) Sum, v: f64) void {
+            if (self.empty()) self.sum = 0;
+            compAdd(&self.sum, &self.comp, v);
+        }
+
+        fn merge(self: *align(4) Sum, o: *align(4) const Sum) void {
+            if (o.empty()) return;
+            self.add(o.sum);
+            self.comp += o.comp;
+        }
     };
+
+    const Avg = extern struct {
+        sum: f64 align(4) = 0,
+        comp: f64 align(4) = 0,
+        n: i64 align(4) = 0,
+    };
+
+    /// VARIANCE and STDDEV: Welford's running mean and squared deviations.
+    const Moments = extern struct {
+        mean: f64 align(4) = 0,
+        m2: f64 align(4) = 0,
+        n: i64 align(4) = 0,
+    };
+
+    const Min = extern struct { v: f64 align(4) = std.math.inf(f64) };
+    const Max = extern struct { v: f64 align(4) = -std.math.inf(f64) };
+
+    /// States of no fixed size: a pointer into the arena of the group's table.
+    fn Ref(comptime T: type) type {
+        return extern struct {
+            p: ?*T align(4) = null,
+
+            fn get(self: *align(4) @This(), a: Allocator, init: T) !*T {
+                return self.p orelse {
+                    const p = try a.create(T);
+                    p.* = init;
+                    self.p = p;
+                    return p;
+                };
+            }
+
+            fn value(self: *align(4) const @This()) ?T {
+                return if (self.p) |p| p.* else null;
+            }
+        };
+    }
+    const Values = Ref(std.ArrayList(f64)); // MEDIAN, QUANTILE
+    const Tally = Ref(std.StringHashMap(u64)); // MODE
+    const Strings = Ref(std.ArrayList([]const u8)); // GROUP_CONCAT
+    const Text = Ref(?std.ArrayListUnmanaged(u8)); // MIN and MAX of a text column
+};
+
+/// Where each aggregate's state is in a group's row.
+const GroupLayout = struct {
+    table: group_table.Layout,
+    off: []const usize,
+
+    fn init(a: Allocator, specs: []const AggSpec, key_cols: usize) !GroupLayout {
+        var bytes: std.ArrayList(u8) = .empty;
+        const off = try a.alloc(usize, specs.len);
+        var flat = true;
+        for (specs, off) |spec, *o| {
+            o.* = bytes.items.len;
+            switch (spec.func_type) {
+                .count, .count_distinct => try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Count{})),
+                .sum => try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Sum{})),
+                .avg => try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Avg{})),
+                .variance, .stddev, .variance_samp, .stddev_samp => try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Moments{})),
+                .min => try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Min{})),
+                .max => try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Max{})),
+                .median, .quantile, .mode, .group_concat, .min_text, .max_text => {
+                    flat = false;
+                    try bytes.appendSlice(a, std.mem.asBytes(&GroupState.Values{}));
+                },
+            }
+        }
+        return .{ .table = .{ .initial = bytes.items, .key_cols = key_cols, .flat = flat }, .off = off };
+    }
+
+    inline fn at(self: *const GroupLayout, comptime T: type, row: group_table.Row, i: usize) *align(4) T {
+        return self.table.state(T, row, self.off[i]);
+    }
+};
+
+/// The number a numeric aggregate takes from a record, null if it has none.
+inline fn aggNumber(spec: AggSpec, record: []const []const u8) ?f64 {
+    if (spec.case_when) |cw| {
+        const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
+        return if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
+    }
+    if (spec.col_idx) |c| return if (c < record.len) parseNumericFast(record[c]) catch null else null;
+    if (spec.arith) |ex| return ex.eval(record);
+    return null;
 }
 
-fn mergeWorkerScan(ctx: *MergeWorkerCtx) !void {
-    const ka = ctx.shard.arena.allocator();
-    for (ctx.partials) |pm| {
-        var it = pm.iterator();
-        while (it.next()) |entry| {
-            if (mergeShardOf(entry.key_ptr.*, ctx.n_shards) != ctx.shard_idx) continue;
-            try foldPartialGroup(&ctx.shard.map, ka, entry.key_ptr.*, entry.value_ptr, ctx.n_aggs);
+/// Add a record to its group. `a` is the arena of the group's table.
+fn gbApplyAggs(ctx: *GbWorkerCtx, a: Allocator, row: group_table.Row, record: []const []const u8) !void {
+    const L = ctx.layout;
+    for (ctx.agg_specs, 0..) |spec, i| {
+        const field: []const u8 = if (spec.col_idx) |c| (if (c < record.len) record[c] else "") else "";
+        switch (spec.func_type) {
+            .count => if (spec.col_idx == null or field.len > 0) {
+                L.at(GroupState.Count, row, i).n += 1;
+            },
+            .sum => if (aggNumber(spec, record)) |v| L.at(GroupState.Sum, row, i).add(v),
+            .avg => if (aggNumber(spec, record)) |v| {
+                const st = L.at(GroupState.Avg, row, i);
+                compAdd(&st.sum, &st.comp, v);
+                st.n += 1;
+            },
+            .variance, .stddev, .variance_samp, .stddev_samp => if (aggNumber(spec, record)) |v| {
+                const st = L.at(GroupState.Moments, row, i);
+                st.n += 1;
+                welfordStep(&st.mean, &st.m2, st.n, v);
+            },
+            .min, .max => {
+                const v = aggNumber(spec, record);
+                if (spec.col_idx) |c| if (c < record.len) {
+                    const late = if (v != null)
+                        text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, c, field)
+                    else
+                        text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, c, field);
+                    if (late) return error.LateTextColumn;
+                };
+                const val = v orelse continue;
+                if (spec.func_type == .min) {
+                    const st = L.at(GroupState.Min, row, i);
+                    var m = st.v;
+                    numMin(&m, val);
+                    st.v = m;
+                } else {
+                    const st = L.at(GroupState.Max, row, i);
+                    var m = st.v;
+                    numMax(&m, val);
+                    st.v = m;
+                }
+            },
+            .min_text => try textKeep(a, try L.at(GroupState.Text, row, i).get(a, null), field, .lt),
+            .max_text => try textKeep(a, try L.at(GroupState.Text, row, i).get(a, null), field, .gt),
+            .count_distinct => L.at(GroupState.Count, row, i).n += try ctx.distinct[i].?.addInGroup(L.table, row, field),
+            .median, .quantile => if (aggNumber(spec, record)) |v| {
+                try (try L.at(GroupState.Values, row, i).get(a, .empty)).append(a, v);
+            },
+            .mode => if (field.len > 0) {
+                const tally = try L.at(GroupState.Tally, row, i).get(a, .init(a));
+                const gop = try tally.getOrPut(field);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try a.dupe(u8, field);
+                    gop.value_ptr.* = 0;
+                }
+                gop.value_ptr.* += 1;
+            },
+            .group_concat => if (spec.col_idx) |c| if (c < record.len) {
+                try (try L.at(GroupState.Strings, row, i).get(a, .empty)).append(a, try a.dupe(u8, field));
+            },
         }
     }
 }
 
-/// Apply one record to an existing group accumulator. Split out of
-/// gbProcessRecordCore so it can run against a worker-local group or a group
-/// in the shared map, which live in different arenas.
-/// The GROUP BY key values for a record, in group-spec order, duped into `a`.
-fn gbKeyValues(ctx: *GbWorkerCtx, a: Allocator, record: []const []const u8) ![][]const u8 {
-    const key_vals = try a.alloc([]const u8, ctx.group_specs.len);
-    for (ctx.group_specs, 0..) |spec, gi| {
-        var date_buf: [64]u8 = undefined;
-        const kv: []const u8 = switch (spec) {
-            .column => |cidx| if (cidx < record.len) record[cidx] else "",
-            .strftime => |sf| if (sf.col_idx < record.len)
-                applyStrftime(sf.fmt, record[sf.col_idx], &date_buf)
-            else
-                "",
-            .substr => |ss| if (ss.col_idx < record.len)
-                applySubstr(ss, record[ss.col_idx])
-            else
-                "",
-            .round => |rg| if (rg.col_idx < record.len)
-                applyRoundKey(rg, record[rg.col_idx], &date_buf)
-            else
-                "",
-        };
-        key_vals[gi] = try a.dupe(u8, kv);
-    }
-    return key_vals;
-}
+const GroupFold = struct {
+    layout: *const GroupLayout,
+    specs: []const AggSpec,
 
-fn gbApplyAggs(ctx: *GbWorkerCtx, aa: Allocator, accum: *CompactAccum, record: []const []const u8) !void {
-    accum.count += 1;
-    for (ctx.agg_specs, 0..) |spec, i| {
-        switch (spec.func_type) {
-            .min_text => if (spec.col_idx) |cidx| {
-                if (cidx < record.len) try textKeep(aa, &accum.text_mins[i], record[cidx], .lt);
+    /// Add group `src` of another table to `dst`, a group of `t`. Nothing of
+    /// `src` is kept: its strings are copied.
+    fn fold(self: GroupFold, t: *group_table.Table, dst: group_table.Row, src: group_table.Row) anyerror!void {
+        const L = self.layout;
+        const a = t.arena.allocator();
+        for (self.specs, 0..) |spec, i| switch (spec.func_type) {
+            .count, .count_distinct => L.at(GroupState.Count, dst, i).n += L.at(GroupState.Count, src, i).n,
+            .sum => L.at(GroupState.Sum, dst, i).merge(L.at(GroupState.Sum, src, i)),
+            .avg => {
+                const d = L.at(GroupState.Avg, dst, i);
+                const s = L.at(GroupState.Avg, src, i);
+                compAdd(&d.sum, &d.comp, s.sum);
+                d.comp += s.comp;
+                d.n += s.n;
             },
-            .max_text => if (spec.col_idx) |cidx| {
-                if (cidx < record.len) try textKeep(aa, &accum.text_maxs[i], record[cidx], .gt);
-            },
-            .count => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len and record[cidx].len > 0) {
-                        accum.sum_counts[i] += 1;
-                    }
-                }
-            },
-            .count_distinct => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len) {
-                        const ds_ptr = &accum.distinct_sets[i];
-                        if (ds_ptr.* == null) ds_ptr.* = std.StringHashMap(void).init(aa);
-                        const gop_e = try ds_ptr.*.?.getOrPut(record[cidx]);
-                        if (!gop_e.found_existing) gop_e.key_ptr.* = try aa.dupe(u8, record[cidx]);
-                    }
-                }
-            },
-            .median, .quantile => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len) {
-                        if (parseNumericFast(record[cidx])) |val| {
-                            const vl_ptr = &accum.value_lists[i];
-                            if (vl_ptr.* == null) vl_ptr.* = std.ArrayList(f64){};
-                            try vl_ptr.*.?.append(aa, val);
-                        } else |_| {}
-                    }
-                }
-            },
-            .mode => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len and record[cidx].len > 0) {
-                        const mc_ptr = &accum.mode_counts[i];
-                        if (mc_ptr.* == null) mc_ptr.* = std.StringHashMap(u64).init(aa);
-                        const gop_e = try mc_ptr.*.?.getOrPut(record[cidx]);
-                        if (gop_e.found_existing) {
-                            gop_e.value_ptr.* += 1;
-                        } else {
-                            gop_e.key_ptr.* = try aa.dupe(u8, record[cidx]);
-                            gop_e.value_ptr.* = 1;
-                        }
-                    }
-                }
-            },
-            .group_concat => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len) {
-                        const cl_ptr = &accum.concat_lists[i];
-                        if (cl_ptr.* == null) cl_ptr.* = std.ArrayList([]const u8){};
-                        try cl_ptr.*.?.append(aa, try aa.dupe(u8, record[cidx]));
-                    }
-                }
-            },
-            .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
-                if (spec.case_when) |cw| {
-                    const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
-                    const val = if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
-                    if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                    accum.sum_counts[i] += 1;
-                    if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                } else if (spec.col_idx) |cidx| {
-                    if (cidx < record.len) {
-                        if (parseNumericFast(record[cidx])) |val| {
-                            if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                            accum.sum_counts[i] += 1;
-                            if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                        } else |_| {}
-                    }
-                } else if (spec.arith) |ex| {
-                    if (ex.eval(record)) |val| {
-                        if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                        accum.sum_counts[i] += 1;
-                        if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                    }
-                }
+            .variance, .stddev, .variance_samp, .stddev_samp => {
+                const d = L.at(GroupState.Moments, dst, i);
+                const s = L.at(GroupState.Moments, src, i);
+                var mean = d.mean;
+                var m2 = d.m2;
+                welfordMerge(&mean, &m2, d.n, s.mean, s.m2, s.n);
+                d.* = .{ .mean = mean, .m2 = m2, .n = d.n + s.n };
             },
             .min => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len) {
-                        if (parseNumericFast(record[cidx])) |val| {
-                            numMin(&accum.mins[i], val);
-                            if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                        } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                    }
-                } else if (spec.arith) |ex| {
-                    if (ex.eval(record)) |val| {
-                        numMin(&accum.mins[i], val);
-                    }
-                }
+                var m = L.at(GroupState.Min, dst, i).v;
+                numMin(&m, L.at(GroupState.Min, src, i).v);
+                L.at(GroupState.Min, dst, i).v = m;
             },
             .max => {
-                if (spec.col_idx) |cidx| {
-                    if (cidx < record.len) {
-                        if (parseNumericFast(record[cidx])) |val| {
-                            numMax(&accum.maxs[i], val);
-                            if (text_columns.lateParsed(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                        } else |_| if (text_columns.lateText(ctx.text_opts, ctx.text_opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                    }
-                } else if (spec.arith) |ex| {
-                    if (ex.eval(record)) |val| {
-                        numMax(&accum.maxs[i], val);
-                    }
-                }
+                var m = L.at(GroupState.Max, dst, i).v;
+                numMax(&m, L.at(GroupState.Max, src, i).v);
+                L.at(GroupState.Max, dst, i).v = m;
             },
-        }
+            .min_text, .max_text => if (L.at(GroupState.Text, src, i).p) |p| if (p.*) |s| {
+                const slot = try L.at(GroupState.Text, dst, i).get(a, null);
+                if (spec.func_type == .min_text) try textKeep(a, slot, s.items, .lt) else try textKeep(a, slot, s.items, .gt);
+            },
+            .median, .quantile => if (L.at(GroupState.Values, src, i).p) |s| {
+                try (try L.at(GroupState.Values, dst, i).get(a, .empty)).appendSlice(a, s.items);
+            },
+            .mode => if (L.at(GroupState.Tally, src, i).p) |s| {
+                var tally: ?std.StringHashMap(u64) = (try L.at(GroupState.Tally, dst, i).get(a, .init(a))).*;
+                try mergeModeCounts(a, &tally, s.*);
+                L.at(GroupState.Tally, dst, i).p.?.* = tally.?;
+            },
+            .group_concat => if (L.at(GroupState.Strings, src, i).p) |s| {
+                const list = try L.at(GroupState.Strings, dst, i).get(a, .empty);
+                try list.ensureUnusedCapacity(a, s.items.len);
+                for (s.items) |v| list.appendAssumeCapacity(try a.dupe(u8, v));
+            },
+        };
     }
-}
+};
 
 const group_cache_slots = 32;
 
-const GroupCacheSlot = struct {
-    key: []const u8 = "",
-    accum: ?*CompactAccum = null,
-};
+const GroupCacheSlot = struct { row: ?group_table.Row = null };
 
 /// Slot for a key: its length and its first and last bytes, which is cheap
 /// and spreads the few distinct values of a low-cardinality column.
@@ -6364,6 +6323,20 @@ inline fn groupCacheSlot(key: []const u8) usize {
     return h % group_cache_slots;
 }
 
+/// The value of one GROUP BY key for a record.
+inline fn groupKeyValue(spec: GroupSpec, record: []const []const u8, buf: *[64]u8) []const u8 {
+    return switch (spec) {
+        .column => |c| if (c < record.len) record[c] else "",
+        .strftime => |sf| if (sf.col_idx < record.len) applyStrftime(sf.fmt, record[sf.col_idx], buf) else "",
+        .substr => |ss| if (ss.col_idx < record.len) applySubstr(ss, record[ss.col_idx]) else "",
+        .round => |rg| if (rg.col_idx < record.len) applyRoundKey(rg, record[rg.col_idx], buf) else "",
+    };
+}
+
+/// Same as gbProcessRecord but takes an already-split, already-unescaped
+/// record — used by the fused single-pass scan path, which builds `record`
+/// directly from comma positions found during record-end detection instead
+/// of re-scanning the line for quotes and delimiters.
 fn gbProcessRecordCore(
     ctx: *GbWorkerCtx,
     aa: Allocator,
@@ -6397,128 +6370,83 @@ fn gbProcessRecordCore(
         }
     }
 
-    // Build NUL-separated group key. A single plain column is the key as it
-    // stands: no copy.
-    const single_col: ?usize = if (ctx.group_specs.len == 1 and ctx.group_specs[0] == .column) ctx.group_specs[0].column else null;
-    key_buf.clearRetainingCapacity();
-    if (single_col == null) for (ctx.group_specs, 0..) |spec, i| {
-        if (i > 0) try key_buf.append(aa, 0);
-        var date_buf: [64]u8 = undefined;
-        const val: []const u8 = switch (spec) {
-            .column => |cidx| if (cidx < record.len) record[cidx] else "",
-            .strftime => |sf| if (sf.col_idx < record.len)
-                applyStrftime(sf.fmt, record[sf.col_idx], &date_buf)
-            else
-                "",
-            .substr => |ss| if (ss.col_idx < record.len)
-                applySubstr(ss, record[ss.col_idx])
-            else
-                "",
-            .round => |rg| if (rg.col_idx < record.len)
-                applyRoundKey(rg, record[rg.col_idx], &date_buf)
-            else
-                "",
-        };
-        try key_buf.appendSlice(aa, val);
-    };
-    const key: []const u8 = if (single_col) |c| (if (c < record.len) record[c] else "") else key_buf.items;
-
-    // No aggregates: the key is the whole result, so there is nothing to
-    // accumulate and no per-group CompactAccum to allocate.
-    if (ctx.distinct_keys) |set| {
-        // Local until this worker has seen enough distinct values that sharing
-        // is worth a lock; below that the whole DISTINCT stays contention-free.
-        if (ctx.local_distinct) |*local| {
-            if (local.count() < shared_groups_threshold) {
-                const gop = try local.getOrPut(key);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = try aa.dupe(u8, key);
-                }
-                return;
+    // The key: the values with a NUL between each two. A single plain column
+    // is the key as it stands, with no copy.
+    const specs = ctx.group_specs;
+    var key: []const u8 = undefined;
+    ctx.key_ends.clearRetainingCapacity();
+    if (specs.len == 1 and specs[0] == .column) {
+        const c = specs[0].column;
+        key = if (c < record.len) record[c] else "";
+    } else {
+        key_buf.clearRetainingCapacity();
+        for (specs, 0..) |spec, i| {
+            if (i > 0) {
+                try ctx.key_ends.append(aa, @intCast(key_buf.items.len));
+                try key_buf.append(aa, 0);
             }
+            var buf: [64]u8 = undefined;
+            try key_buf.appendSlice(aa, groupKeyValue(spec, record, &buf));
         }
-        try set.add(key);
-        return;
+        key = key_buf.items;
     }
 
-    // Once this worker's own map is large, every further group it creates is one
-    // the other workers are creating too. Switch to the shared map so each group
-    // is built once.
-    if (ctx.shared_groups) |sg| {
-        if (!ctx.spilled_to_shared and ctx.partial_map.count() >= shared_groups_threshold)
-            ctx.spilled_to_shared = true;
-        if (ctx.spilled_to_shared) {
-            const sh = sg.shardFor(key);
-            sh.mutex.lock();
-            defer sh.mutex.unlock();
-            const sa = sh.arena.allocator();
-            const sgop = try sh.map.getOrPut(key);
-            if (!sgop.found_existing) {
-                sgop.key_ptr.* = try sa.dupe(u8, key);
-                sgop.value_ptr.* = try CompactAccum.init(sa, try gbKeyValues(ctx, sa, record), ctx.n_aggs, sh.opt_slots);
-            }
-            try gbApplyAggs(ctx, sa, sgop.value_ptr, record);
-            return;
-        }
-    }
+    // Before the group's row is looked up: sharing values can start the table
+    // over.
+    for (ctx.distinct, 0..) |*d, i| if (d.*) |*values| if (values.full()) try gbShareDistinct(ctx, values, i);
+    const row = try gbGroup(ctx, key, ctx.key_ends.items);
+    try gbApplyAggs(ctx, ctx.groups.arena.allocator(), row, record);
+}
 
+/// The row of a group in the worker's own table.
+inline fn gbGroup(ctx: *GbWorkerCtx, key: []const u8, ends: []const u32) !group_table.Row {
     const slot = &ctx.group_cache[groupCacheSlot(key)];
-    if (slot.accum) |acc| if (std.mem.eql(u8, slot.key, key)) return gbApplyAggs(ctx, aa, acc, record);
+    if (slot.row) |row| if (std.mem.eql(u8, group_table.keyOf(row), key)) return row;
 
-    // getOrPut grows a full map before it looks the key up, so even finding an
-    // existing key can move every value: forget them all when it did. An
-    // insert that did not grow the map moves nothing.
-    const capacity = ctx.partial_map.capacity();
-    const gop = try ctx.partial_map.getOrPut(key);
-    if (ctx.partial_map.capacity() != capacity) ctx.group_cache = [_]GroupCacheSlot{.{}} ** group_cache_slots;
-    if (!gop.found_existing) {
-        gop.key_ptr.* = try aa.dupe(u8, key);
-        var key_vals = try aa.alloc([]const u8, ctx.group_specs.len);
-        for (ctx.group_specs, 0..) |spec, gi| {
-            var date_buf_kv: [64]u8 = undefined;
-            const kv: []const u8 = switch (spec) {
-                .column => |cidx| if (cidx < record.len) record[cidx] else "",
-                .strftime => |sf| if (sf.col_idx < record.len)
-                    applyStrftime(sf.fmt, record[sf.col_idx], &date_buf_kv)
-                else
-                    "",
-                .substr => |ss| if (ss.col_idx < record.len)
-                    applySubstr(ss, record[ss.col_idx])
-                else
-                    "",
-                .round => |rg| if (rg.col_idx < record.len)
-                    applyRoundKey(rg, record[rg.col_idx], &date_buf_kv)
-                else
-                    "",
-            };
-            key_vals[gi] = try aa.dupe(u8, kv);
-        }
-        gop.value_ptr.* = try CompactAccum.init(aa, key_vals, ctx.n_aggs, ctx.opt_slots);
+    if (ctx.groups.count >= ctx.local_max) {
+        try ctx.shards.absorb(&ctx.groups, ctx.fold_from, GroupFold{ .layout = ctx.layout, .specs = ctx.agg_specs }, GroupFold.fold);
+        ctx.groups.clear();
+        ctx.folded = true;
+        ctx.group_cache = [_]GroupCacheSlot{.{}} ** group_cache_slots;
     }
-    slot.* = .{ .key = gop.key_ptr.*, .accum = gop.value_ptr };
-    try gbApplyAggs(ctx, aa, gop.value_ptr, record);
+    const row = (try ctx.groups.getOrPut(group_table.tagOf(key), key, ends)).row;
+    slot.row = row;
+    return row;
+}
+
+/// Share the worker's values of aggregate `i`, a COUNT(DISTINCT), and add
+/// those no worker had seen to their groups' counts.
+fn gbShareDistinct(ctx: *GbWorkerCtx, values: *DistinctValues, i: usize) !void {
+    const To = struct {
+        ctx: *GbWorkerCtx,
+        layout: group_table.Layout,
+        i: usize,
+
+        fn added(self: @This(), rows: []const group_table.Row) anyerror!void {
+            for (rows) |r| {
+                const ends = self.layout.ends(r);
+                const last = ends.len - 1; // the group's key ends there
+                const row = try gbGroup(self.ctx, group_table.keyOf(r)[0..ends[last]], ends[0..last]);
+                self.ctx.layout.at(GroupState.Count, row, self.i).n += 1;
+            }
+        }
+    };
+    try values.share(To{ .ctx = ctx, .layout = values.table.layout, .i = i }, To.added);
 }
 
 fn gbWorkerThread(ctx: *GbWorkerCtx) void {
     gbWorkerScan(ctx) catch |e| {
         ctx.err = e;
+        return;
+    };
+    for (ctx.distinct, 0..) |*d, i| if (d.*) |*values| gbShareDistinct(ctx, values, i) catch |e| {
+        ctx.err = e;
+        return;
     };
 }
 
 fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
     const aa = ctx.arena.allocator();
-    if (ctx.distinct_keys != null) ctx.local_distinct = std.StringHashMap(void).init(aa);
-    ctx.opt_slots = try OptionalSlots.forSpecs(aa, ctx.agg_specs, ctx.n_aggs);
-    ctx.partial_map = std.StringHashMap(CompactAccum).init(aa);
-    // Per-thread map pre-sizing based on chunk byte range
-    const chunk_size = ctx.chunk_end - ctx.chunk_start;
-    const worker_capacity: u32 = if (chunk_size < 10 * 1024 * 1024)
-        128
-    else if (chunk_size < 100 * 1024 * 1024)
-        512
-    else
-        2048;
-    try ctx.partial_map.ensureTotalCapacity(worker_capacity);
 
     // Each worker opens the file independently and reads via pread.
     // This avoids mmap page-fault serialization on macOS for large files:
@@ -6655,89 +6583,6 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
 }
 
 /// Per-thread context for a parallel scalar aggregate chunk scan.
-/// A COUNT(DISTINCT) value set shared by every scalar-aggregate worker.
-///
-/// Each worker used to keep its own StringHashMap and the main thread unioned
-/// them at the end. That is free when the key space is small and quadratic when
-/// it is not: N workers over C distinct values hold N*C keys resident, then one
-/// thread merges N*C entries. Measured on an 11 GB file with 5M distinct ids:
-/// 4 GB resident and >6 minutes on 12 threads, against 33s for the same query
-/// on one thread — more threads made it monotonically worse.
-///
-/// Sharding by key hash keeps a single copy of each key and lets workers insert
-/// concurrently: a key only ever reaches the shard that owns it, so shards never
-/// coordinate with each other and there is no merge phase at all.
-const distinct_shard_count = 64; // power of two — the shard index is a mask
-
-const ShardedDistinctSet = struct {
-    const Shard = struct {
-        mutex: std.Thread.Mutex = .{},
-        set: std.StringHashMap(void),
-        arena: std.heap.ArenaAllocator,
-    };
-
-    shards: []Shard,
-    allocator: Allocator,
-
-    fn init(allocator: Allocator) !ShardedDistinctSet {
-        const shards = try allocator.alloc(Shard, distinct_shard_count);
-        for (shards) |*sh| sh.* = .{
-            .set = std.StringHashMap(void).init(allocator),
-            .arena = std.heap.ArenaAllocator.init(allocator),
-        };
-        return .{ .shards = shards, .allocator = allocator };
-    }
-
-    fn deinit(self: *ShardedDistinctSet) void {
-        for (self.shards) |*sh| {
-            sh.set.deinit();
-            sh.arena.deinit();
-        }
-        self.allocator.free(self.shards);
-    }
-
-    fn add(self: *ShardedDistinctSet, key: []const u8) !void {
-        const h = std.hash.Wyhash.hash(0, key);
-        const sh = &self.shards[h & (distinct_shard_count - 1)];
-        sh.mutex.lock();
-        defer sh.mutex.unlock();
-        const gop = try sh.set.getOrPut(key);
-        // The key points into the mmap, which outlives the scan, but the map may
-        // outlive the record slice — dupe on first sight only.
-        if (!gop.found_existing) gop.key_ptr.* = try sh.arena.allocator().dupe(u8, key);
-    }
-
-    fn count(self: *const ShardedDistinctSet) usize {
-        var total: usize = 0;
-        for (self.shards) |*sh| total += sh.set.count();
-        return total;
-    }
-};
-
-test "ShardedDistinctSet: concurrent inserts count every value once" {
-    const allocator = std.testing.allocator;
-    var set = try ShardedDistinctSet.init(allocator);
-    defer set.deinit();
-
-    // Every worker walks the same key space, which is the case the sharding
-    // exists for: 8 threads x 5000 values must still count 5000.
-    const Worker = struct {
-        fn run(s_ptr: *ShardedDistinctSet) void {
-            var buf: [32]u8 = undefined;
-            for (0..5000) |i| {
-                const key = std.fmt.bufPrint(&buf, "user{d}", .{i}) catch unreachable;
-                s_ptr.add(key) catch unreachable;
-            }
-        }
-    };
-
-    var threads: [8]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{&set});
-    for (threads) |t| t.join();
-
-    try std.testing.expectEqual(@as(usize, 5000), set.count());
-}
-
 const ScalarAggWorkerCtx = struct {
     file_path: []const u8,
     // See GbWorkerCtx.preopened (#177).
@@ -6757,9 +6602,7 @@ const ScalarAggWorkerCtx = struct {
     text_opts: options_mod.Options = .{},
     arena: std.heap.ArenaAllocator,
     partial_accum: CompactAccum,
-    /// Per-agg-slot shared distinct set, null for slots that are not
-    /// COUNT(DISTINCT). Non-empty only on the parallel path.
-    shared_distinct: []const ?*ShardedDistinctSet = &.{},
+    distinct: []?DistinctValues,
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
@@ -6768,6 +6611,13 @@ const ScalarAggWorkerCtx = struct {
 fn scalarAggWorkerThread(ctx: *ScalarAggWorkerCtx) void {
     scalarAggWorkerScan(ctx) catch |e| {
         ctx.err = e;
+        return;
+    };
+    for (ctx.distinct, 0..) |*d, i| if (d.*) |*values| {
+        ctx.partial_accum.sum_counts[i] += values.shareValues() catch |e| {
+            ctx.err = e;
+            return;
+        };
     };
 }
 
@@ -6978,16 +6828,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     },
                     .count_distinct => {
                         if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (i < ctx.shared_distinct.len and ctx.shared_distinct[i] != null) {
-                                    try ctx.shared_distinct[i].?.add(record[cidx]);
-                                } else {
-                                    const ds_ptr = &ctx.partial_accum.distinct_sets[i];
-                                    if (ds_ptr.* == null) ds_ptr.* = std.StringHashMap(void).init(aa);
-                                    const gop_e = try ds_ptr.*.?.getOrPut(record[cidx]);
-                                    if (!gop_e.found_existing) gop_e.key_ptr.* = try aa.dupe(u8, record[cidx]);
-                                }
-                            }
+                            if (cidx < record.len) ctx.partial_accum.sum_counts[i] += try ctx.distinct[i].?.addValue(record[cidx]);
                         }
                     },
                     .median, .quantile => {
@@ -7129,12 +6970,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     },
                     .count_distinct => {
                         if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const ds_ptr = &ctx.partial_accum.distinct_sets[i];
-                                if (ds_ptr.* == null) ds_ptr.* = std.StringHashMap(void).init(aa);
-                                const gop_e = try ds_ptr.*.?.getOrPut(record[cidx]);
-                                if (!gop_e.found_existing) gop_e.key_ptr.* = try aa.dupe(u8, record[cidx]);
-                            }
+                            if (cidx < record.len) ctx.partial_accum.sum_counts[i] += try ctx.distinct[i].?.addValue(record[cidx]);
                         }
                     },
                     .median, .quantile => {
@@ -7228,6 +7064,422 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
         }
     }
 }
+
+/// How a GROUP BY's groups become output rows. Shared by the output threads.
+const GroupOutput = struct {
+    layout: *const GroupLayout,
+    group_specs: []const GroupSpec,
+    agg_specs: []const AggSpec,
+    kinds: []const ColKind,
+    header: []const []const u8,
+    query: parser.Query,
+    having_extra: []const HavingExtraAgg,
+    delimiter: u8,
+    order: ?GroupOrder = null,
+};
+
+/// An aggregate that only HAVING asks for: its place in the AggSpec list and
+/// the text HAVING calls it by.
+const HavingExtraAgg = struct { idx: usize, text: []const u8 };
+
+/// ORDER BY over a GROUP BY's output.
+const GroupOrder = struct {
+    keys: []const ResolvedOrderKey,
+    /// Per output column, where row_sort finds its value.
+    slots: []const row_sort.Slot,
+    /// Key columns the sample typed as numbers. A text value past the sample
+    /// changes how they sort, so every group's value is looked at.
+    late: []const struct { key: usize, col: usize },
+    opts: options_mod.Options,
+};
+
+/// One thread's buffers for turning groups into output rows.
+const GroupRowMaker = struct {
+    out: *const GroupOutput,
+    scratch: std.heap.ArenaAllocator,
+    made: usize = 0,
+    arena: std.heap.ArenaAllocator,
+    aggs: [][]const u8,
+    row: [][]const u8,
+    /// Names HAVING may use, and where each one's value comes from.
+    having: std.StringHashMap([]const u8),
+    having_from: std.ArrayListUnmanaged(HavingFrom) = .empty,
+
+    const HavingFrom = struct { value: *[]const u8, col: ?usize = null, agg: usize = 0 };
+
+    fn init(gpa: Allocator, out: *const GroupOutput) !GroupRowMaker {
+        var self = GroupRowMaker{
+            .out = out,
+            .scratch = std.heap.ArenaAllocator.init(gpa),
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .aggs = &.{},
+            .row = &.{},
+            .having = undefined,
+        };
+        errdefer self.deinit();
+        const a = self.arena.allocator();
+        self.having = .init(a);
+        self.aggs = try a.alloc([]const u8, out.agg_specs.len);
+        self.row = try a.alloc([]const u8, out.kinds.len);
+        if (out.query.having_expr == null) return self;
+
+        // An output name, the expression it stands for, and the aggregates
+        // that only HAVING names (#108).
+        try self.having.ensureTotalCapacity(@intCast(2 * out.header.len + out.having_extra.len));
+        for (out.header, 0..) |name, i| try self.addName(try std.ascii.allocLowerString(a, name), true, .{ .value = undefined, .col = i });
+        for (out.query.columns, 0..) |col, i| {
+            if (i >= out.kinds.len) break;
+            try self.addName(try std.ascii.allocLowerString(a, splitAlias(col).expr), false, .{ .value = undefined, .col = i });
+        }
+        for (out.having_extra) |e| try self.addName(e.text, false, .{ .value = undefined, .agg = e.idx });
+        return self;
+    }
+
+    fn deinit(self: *GroupRowMaker) void {
+        self.scratch.deinit();
+        self.arena.deinit();
+    }
+
+    /// `last`: a later column of the same name wins.
+    fn addName(self: *GroupRowMaker, text: []const u8, last: bool, from: HavingFrom) !void {
+        const gop = self.having.getOrPutAssumeCapacity(text);
+        if (gop.found_existing and !last) return;
+        gop.value_ptr.* = "";
+        var f = from;
+        f.value = gop.value_ptr;
+        try self.having_from.append(self.arena.allocator(), f);
+    }
+
+    /// The output row of a group, valid until the next call; null when HAVING
+    /// drops the group.
+    fn make(self: *GroupRowMaker, group: group_table.Row) !?[]const []const u8 {
+        // Not for every row: a reset costs more than most rows take.
+        self.made +%= 1;
+        if (self.made % 64 == 0) _ = self.scratch.reset(.retain_capacity);
+        const a = self.scratch.allocator();
+        const out = self.out;
+        for (out.agg_specs, self.aggs, 0..) |spec, *v, i| v.* = try aggText(a, out.layout, spec, group, i);
+        for (out.kinds, self.row) |kind, *v| v.* = switch (kind) {
+            .regular => |c| for (out.group_specs, 0..) |spec, g| {
+                if (spec == .column and spec.column == c) break out.layout.table.keyCol(group, g);
+            } else "",
+            .group_key => |g| out.layout.table.keyCol(group, g),
+            .aggregate => |i| self.aggs[i],
+            .agg_arith => |aa| try formatAggArith(a, aa.expr.eval(self.aggs), aa.digits),
+            .group_key_scalar => |gks| evalScalarOnSingleValue(gks.spec, out.layout.table.keyCol(group, gks.gi), a),
+            // CASE WHEN over an aggregate (#113): the spec reads slot 0.
+            .agg_case => |ac| scalar.eval(ac.spec, &.{self.aggs[ac.agg_idx]}, a),
+        };
+        if (out.query.having_expr) |expr| {
+            for (self.having_from.items) |f| f.value.* = if (f.col) |c| self.row[c] else self.aggs[f.agg];
+            if (!parser.evaluate(expr, self.having)) return null;
+        }
+        return self.row;
+    }
+};
+
+/// The text of an aggregate's result for a group.
+fn aggText(a: Allocator, L: *const GroupLayout, spec: AggSpec, row: group_table.Row, i: usize) ![]const u8 {
+    const digits = spec.round_digits;
+    return switch (spec.func_type) {
+        .count, .count_distinct => formatInt(a, L.at(GroupState.Count, row, i).n),
+        .sum => blk: {
+            const st = L.at(GroupState.Sum, row, i);
+            break :blk if (st.empty()) "" else fmtAggrF64(a, compTotal(st.sum, st.comp), digits);
+        },
+        .avg => blk: {
+            const st = L.at(GroupState.Avg, row, i);
+            break :blk if (st.n == 0) "" else fmtAggrF64(a, compTotal(st.sum, st.comp) / @as(f64, @floatFromInt(st.n)), digits);
+        },
+        .min => blk: {
+            const v = L.at(GroupState.Min, row, i).v;
+            break :blk if (v == std.math.inf(f64)) "" else fmtAggrF64(a, v, digits);
+        },
+        .max => blk: {
+            const v = L.at(GroupState.Max, row, i).v;
+            break :blk if (v == -std.math.inf(f64)) "" else fmtAggrF64(a, v, digits);
+        },
+        .variance, .stddev, .variance_samp, .stddev_samp => |t| blk: {
+            const st = L.at(GroupState.Moments, row, i);
+            break :blk fmtVarStd(a, st.m2, st.n, t == .stddev or t == .stddev_samp, t == .variance_samp or t == .stddev_samp, digits);
+        },
+        .min_text, .max_text => if (L.at(GroupState.Text, row, i).value() orelse null) |t| t.items else "",
+
+        .median => fmtMedian(a, L.at(GroupState.Values, row, i).value(), digits),
+        .quantile => fmtQuantile(a, L.at(GroupState.Values, row, i).value(), spec.quantile, digits),
+        .mode => fmtMode(a, L.at(GroupState.Tally, row, i).value()),
+        .group_concat => fmtGroupConcat(a, L.at(GroupState.Strings, row, i).value(), spec.sep),
+    };
+}
+
+/// Groups in one part of the output: enough that starting a part costs
+/// nothing next to it, few enough that a thread's part stays a few MB.
+const group_part_rows = 64 * 1024;
+
+/// Which part of an output is next to format, and which to write.
+const PartTurns = struct {
+    next: std.atomic.Value(usize) = .init(0),
+    mutex: std.Thread.Mutex = .{},
+    moved: std.Thread.Condition = .{},
+    writing: usize = 0,
+    failed: bool = false,
+
+    fn take(self: *PartTurns, parts: usize) ?usize {
+        const p = self.next.fetchAdd(1, .monotonic);
+        return if (p < parts) p else null;
+    }
+
+    /// Wait until part `p` is the one to write. False if an earlier part
+    /// failed: nothing more is written.
+    fn wait(self: *PartTurns, p: usize) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.writing != p and !self.failed) self.moved.wait(&self.mutex);
+        return !self.failed;
+    }
+
+    fn done(self: *PartTurns, ok: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.writing += 1;
+        if (!ok) self.failed = true;
+        self.moved.broadcast();
+    }
+};
+
+/// An output thread of a GROUP BY: sorts parts of the groups and writes their
+/// rows to `buf`, or, under ORDER BY, keeps them in `kept`.
+const GroupPartWorker = struct {
+    gpa: Allocator,
+    maker: GroupRowMaker,
+    parts: group_table.Parts,
+    part: usize = 0,
+    parts_end: usize = 0,
+    scratch: std.ArrayListUnmanaged(group_table.Entry) = .empty,
+    buf: std.ArrayList(u8) = .empty,
+    kept: ?row_sort.Keeper = null,
+    /// For DISTINCT over the output, which one thread writes.
+    seen: ?*DistinctRows = null,
+    key_vals: [][]const u8 = &.{},
+    rest: std.ArrayListUnmanaged([]const u8) = .empty,
+    err: ?anyerror = null,
+
+    fn deinit(self: *GroupPartWorker) void {
+        self.maker.deinit();
+        self.scratch.deinit(self.gpa);
+        self.buf.deinit(self.gpa);
+        self.rest.deinit(self.gpa);
+        self.gpa.free(self.key_vals);
+        if (self.kept) |*k| k.deinit();
+    }
+
+    /// The rows are all over memory: ask for one a few places ahead.
+    inline fn prefetch(self: *const GroupPartWorker, entries: []const group_table.Entry, i: usize) void {
+        if (i + 8 >= entries.len) return;
+        const row = entries[i + 8].row;
+        @prefetch(row, .{});
+        @prefetch(row - self.maker.out.layout.table.initial.len, .{});
+    }
+
+    /// Format the next part nobody has, write it when all before it are
+    /// written, and again.
+    fn write(self: *GroupPartWorker, turns: *PartTurns, file: std.fs.File) void {
+        while (turns.take(self.parts.count())) |p| {
+            self.part = p;
+            self.buf.clearRetainingCapacity();
+            self.writePart() catch |e| {
+                self.err = e;
+            };
+            if (!turns.wait(p)) return;
+            if (self.err == null) file.writeAll(self.buf.items) catch |e| {
+                self.err = e;
+            };
+            turns.done(self.err == null);
+        }
+    }
+
+    fn writePart(self: *GroupPartWorker) !void {
+        const entries = try self.parts.sorted(self.part, &self.scratch);
+        for (entries, 0..) |e, i| {
+            self.prefetch(entries, i);
+            const row = try self.maker.make(e.row) orelse continue;
+            try csv.appendCsvRecord(&self.buf, self.gpa, row, self.maker.out.delimiter);
+        }
+    }
+
+    fn keep(self: *GroupPartWorker) void {
+        self.keepParts() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn keepParts(self: *GroupPartWorker) !void {
+        while (self.part < self.parts_end) : (self.part += 1) {
+            const entries = try self.parts.sorted(self.part, &self.scratch);
+            for (entries, 0..) |e, i| {
+                self.prefetch(entries, i);
+                try self.keepRow(e.row, @as(u64, self.part) << 32 | i);
+            }
+        }
+        self.kept.?.finish();
+    }
+
+    /// Keep a group's row for the sort. `at` rises in key order, which is the
+    /// order of rows that tie on every key.
+    fn keepRow(self: *GroupPartWorker, group: group_table.Row, at: u64) !void {
+        const out = self.maker.out;
+        const order = out.order.?;
+        for (order.late) |l| {
+            const v = out.layout.table.keyCol(group, l.key);
+            if (text_columns.lateText(order.opts, order.opts.text_scope, l.col, v)) return error.LateTextColumn;
+        }
+        const row = try self.maker.make(group) orelse return;
+        if (self.seen) |s| if (!try s.add(row)) return;
+        for (order.keys, self.key_vals) |k, *v| v.* = if (k.col_idx < row.len) row[k.col_idx] else out.layout.table.keyCol(group, k.col_idx - row.len);
+        self.rest.clearRetainingCapacity();
+        for (order.slots, row) |slot, v| if (slot == .rest) try self.rest.append(self.gpa, v);
+        try self.kept.?.add(self.key_vals, at, self.rest.items);
+    }
+};
+
+/// Write the output of a GROUP BY: a row per group in `tables`, in key order
+/// or in ORDER BY's, on up to `max_threads` threads. The header is written.
+fn writeGroups(
+    gpa: Allocator,
+    out: *const GroupOutput,
+    tables: []const *group_table.Table,
+    writer: *csv.RecordWriter,
+    output_file: std.fs.File,
+    max_threads: usize,
+) !void {
+    const query = out.query;
+    var total: usize = 0;
+    for (tables) |t| total += t.count;
+    // DISTINCT over the output compares each row with all before it.
+    const threads = if (total < 2 * group_part_rows or query.distinct) 1 else @min(max_threads, total / group_part_rows, 256);
+    const groups = try group_table.Parts.init(gpa, std.heap.page_allocator, tables, group_part_rows, threads);
+    defer groups.deinit();
+    const parts = groups.count();
+
+    const offset: usize = @intCast(@max(query.offset, 0));
+    const window: usize = if (query.limit < 0) std.math.maxInt(usize) else offset + @as(usize, @intCast(query.limit));
+
+    var made: usize = 0;
+    const workers = try gpa.alloc(GroupPartWorker, threads);
+    defer gpa.free(workers);
+    defer for (workers[0..made]) |*w| w.deinit();
+    for (workers, 0..) |*w, i| {
+        w.* = .{
+            .gpa = gpa,
+            .maker = try GroupRowMaker.init(gpa, out),
+            .parts = groups,
+            .part = parts * i / threads,
+            .parts_end = parts * (i + 1) / threads,
+        };
+        made += 1;
+        if (out.order) |o| {
+            w.kept = row_sort.Keeper.init(gpa, o.keys, if (query.limit < 0) null else window);
+            w.key_vals = try gpa.alloc([]const u8, o.keys.len);
+        }
+    }
+    const handles = try gpa.alloc(std.Thread, threads);
+    defer gpa.free(handles);
+
+    var seen = DistinctRows.init(gpa);
+    defer seen.deinit();
+
+    if (out.order == null) {
+        if (threads > 1 and writer.* == .csv and query.limit < 0 and offset == 0) {
+            try writer.flush(); // the header
+            var turns = PartTurns{};
+            {
+                var spawned: usize = 0;
+                defer for (handles[0..spawned]) |h| h.join();
+                errdefer turns.done(false); // the threads there are stop
+                for (workers, handles) |*w, *h| {
+                    h.* = try std.Thread.spawn(.{}, GroupPartWorker.write, .{ w, &turns, output_file });
+                    spawned += 1;
+                }
+            }
+            for (workers) |*w| if (w.err) |e| return e;
+            return;
+        }
+        const w = &workers[0];
+        var n: usize = 0;
+        w.part = 0;
+        while (w.part < parts and n < window) : (w.part += 1) {
+            for (try groups.sorted(w.part, &w.scratch)) |e| {
+                if (n >= window) break;
+                const row = try w.maker.make(e.row) orelse continue;
+                if (query.distinct and !try seen.add(row)) continue;
+                n += 1;
+                if (n > offset) try writer.writeRecord(row);
+            }
+        }
+        return;
+    }
+
+    if (threads == 1) {
+        workers[0].seen = if (query.distinct) &seen else null;
+        workers[0].keep();
+    } else {
+        var spawned: usize = 0;
+        defer for (handles[0..spawned]) |h| h.join();
+        for (workers, handles) |*w, *h| {
+            h.* = try std.Thread.spawn(.{}, GroupPartWorker.keep, .{w});
+            spawned += 1;
+        }
+    }
+    for (workers) |*w| if (w.err) |e| return e;
+    const runs = try gpa.alloc([]const row_sort.Row, threads);
+    defer gpa.free(runs);
+    for (workers, runs) |*w, *r| r.* = w.kept.?.rows.items;
+    const kept_src = row_sort.KeptSource{ .slots = out.order.?.slots, .n_keys = out.order.?.keys.len, .delimiter = out.delimiter };
+    if (threads > 1 and writer.* == .csv and query.limit < 0 and offset == 0) {
+        try writer.flush(); // the header
+        return row_sort.writeMergedRuns(gpa, runs, out.order.?.keys, kept_src.source(), threads, output_file);
+    }
+    var merge = try row_sort.Merge.init(gpa, runs, out.order.?.keys);
+    defer merge.deinit();
+    const row = try gpa.alloc([]const u8, out.kinds.len);
+    defer gpa.free(row);
+    var n: usize = 0;
+    while (n < window) : (n += 1) {
+        const r = merge.next() orelse break;
+        if (n < offset) continue;
+        kept_src.values(r, row);
+        try writer.writeRecord(row);
+    }
+}
+
+/// Output rows seen so far, for SELECT DISTINCT ... GROUP BY: groups differ by
+/// key, but the columns selected may not.
+const DistinctRows = struct {
+    arena: std.heap.ArenaAllocator,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    key: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn init(gpa: Allocator) DistinctRows {
+        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    fn deinit(self: *DistinctRows) void {
+        self.arena.deinit();
+    }
+
+    /// False if a row of the same values was added before.
+    fn add(self: *DistinctRows, row: []const []const u8) !bool {
+        const a = self.arena.allocator();
+        self.key.clearRetainingCapacity();
+        for (row) |v| {
+            try self.key.appendSlice(a, std.mem.asBytes(&@as(u32, @intCast(v.len))));
+            try self.key.appendSlice(a, v);
+        }
+        const gop = try self.seen.getOrPut(a, self.key.items);
+        if (!gop.found_existing) gop.key_ptr.* = try a.dupe(u8, self.key.items);
+        return !gop.found_existing;
+    }
+};
 
 /// Execute GROUP BY query.
 ///
@@ -7578,7 +7830,7 @@ fn executeGroupBy(
     // Walks the whole HAVING expression tree (AND/OR/NOT of multiple
     // comparisons), not just a single top-level comparison (#117-having),
     // since e.g. "HAVING COUNT(*) >= 3 AND MAX(salary) > 80000" needs both.
-    var having_extra_aggs = std.ArrayListUnmanaged(struct { idx: usize, text: []const u8 }){};
+    var having_extra_aggs = std.ArrayListUnmanaged(HavingExtraAgg){};
     defer {
         for (having_extra_aggs.items) |ea| allocator.free(ea.text);
         having_extra_aggs.deinit(allocator);
@@ -7659,697 +7911,163 @@ fn executeGroupBy(
         }
     }
 
-    // -- Arena + group hash map ---------------------------------------------
-    var key_arena = std.heap.ArenaAllocator.init(allocator);
-    defer key_arena.deinit();
-    const ka = key_arena.allocator();
-
-    var group_map = std.StringHashMap(CompactAccum).init(allocator);
-    defer group_map.deinit();
-
-    // Set when the merge ran sharded; the output phase then reads these instead
-    // of group_map. Keys and accumulators live in the shard arenas.
-    var merge_shards: ?[]MergeShard = null;
-    defer if (merge_shards) |shards| {
-        for (shards) |*sh| {
-            sh.map.deinit();
-            sh.arena.deinit();
-        }
-        allocator.free(shards);
-    };
-    // Adaptive pre-sizing: larger files → more groups → fewer rehashes
-    const initial_capacity: u32 = if (file_size < 10 * 1024 * 1024)
-        128
-    else if (file_size < 100 * 1024 * 1024)
-        512
-    else if (file_size < 1024 * 1024 * 1024)
-        2048
-    else
-        8192; // 200GB files: starts at 8K, grows as needed
-    try group_map.ensureTotalCapacity(initial_capacity);
-
-    const n_aggs = agg_specs.items.len;
     try useTextMinMax(allocator, agg_specs.items, data, hinfo.data_start, opts);
-    const opt_slots_gb = try OptionalSlots.forSpecs(ka, agg_specs.items, n_aggs);
 
-    // Reusable key builder (grows once, then reused without allocation)
-    var key_buf = std.ArrayListUnmanaged(u8){};
-    defer key_buf.deinit(allocator);
+    var plan_arena = std.heap.ArenaAllocator.init(allocator);
+    defer plan_arena.deinit();
+    const pa = plan_arena.allocator();
+    const layout = try GroupLayout.init(pa, agg_specs.items, group_specs.len);
+    const pages = std.heap.page_allocator;
 
-    // Rows of up to 256 fields split into a fixed array, wider ones into a
-    // list the splitter keeps; no heap allocation per row either way.
-    var splitter = simd.FieldSplitter.init(allocator);
-    defer splitter.deinit();
-
-    // -- Main scan loop -------------------------------------------------------
-    // For large files on multi-core machines: parallel map-reduce.
-    // Each thread independently scans its chunk into its own partial_map;
-    // main thread merges arithmetic results after join (O(num_groups), negligible).
-    // Single-threaded fallback for small files or single-core environments.
+    // -- Scan ---------------------------------------------------------------
+    // Each worker groups its own chunk of the file. One worker runs here, on
+    // the calling thread.
     const num_cores = options_mod.effectiveThreadCount(opts);
-    const agg_workers = scanWorkers(num_cores, file_size);
-    if (agg_workers > 1) {
-        const n_threads = agg_workers;
-        var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
-        defer plan.deinit();
-        retry: while (true) {
-            var thread_ctxs = try allocator.alloc(GbWorkerCtx, n_threads);
-            defer allocator.free(thread_ctxs);
-            const late = try text_columns.WorkerLate.init(allocator, n_threads);
-            defer late.deinit(allocator);
-            var threads = try allocator.alloc(std.Thread, n_threads);
-            defer allocator.free(threads);
+    const n_threads = scanWorkers(num_cores, file_size);
+    var plan = try csv.ChunkPlan.init(allocator, data, hinfo.data_start, n_threads, opts.delimiter);
+    defer plan.deinit();
+    const keeps_order = for (agg_specs.items) |spec| {
+        if (spec.func_type == .group_concat) break true;
+    } else false;
 
-            // A GROUP BY with no aggregates — what SELECT DISTINCT is rewritten
-            // into — still paid for a CompactAccum per group: nine empty slice
-            // headers plus a duplicated copy of each key value, measured at 441
-            // bytes a group for keys about 10 bytes long. There is nothing to
-            // accumulate, so the workers share one key set and skip both the
-            // per-group allocation and the serial merge.
-            // Shards the workers may spill into once their own maps get large, and
-            // the destination the leftover local maps fold into afterwards.
-            merge_shards = try allocator.alloc(MergeShard, @max(n_threads, min_merge_shards));
-            for (merge_shards.?) |*sh| {
-                sh.* = .{
-                    .map = std.StringHashMap(CompactAccum).init(allocator),
-                    .arena = std.heap.ArenaAllocator.init(allocator),
-                };
-                sh.opt_slots = try OptionalSlots.forSpecs(sh.arena.allocator(), agg_specs.items, n_aggs);
-            }
-            var shared_groups = SharedGroups{ .shards = merge_shards.? };
+    const workers = try allocator.alloc(GbWorkerCtx, n_threads);
+    defer allocator.free(workers);
+    const threads = try allocator.alloc(std.Thread, n_threads);
+    defer allocator.free(threads);
+    var tables: std.ArrayListUnmanaged(*group_table.Table) = .empty;
+    defer tables.deinit(allocator);
 
-            const distinct_only = n_aggs == 0 and
-                query.order_by == null and
-                !hasScalarSelectFunctions(query) and
-                query.columns.len == group_specs.len;
-            var key_set: ?ShardedDistinctSet = if (distinct_only)
-                try ShardedDistinctSet.init(allocator)
-            else
-                null;
-            defer if (key_set) |*ks| ks.deinit();
-
-            for (0..n_threads) |i| {
-                thread_ctxs[i] = .{
-                    .file_path = query.file_path,
-                    .preopened = preopened,
-                    .mapped = if (builtin.os.tag == .linux) data else null,
-                    .chunk_start = plan.start(i),
-                    .chunk_end = plan.end(i),
-                    .lower_header = lower_header,
-                    .group_specs = group_specs,
-                    .agg_specs = agg_specs.items,
-                    .where_col_idx = where_col_idx,
-                    .where_expr = query.where_expr,
-                    .n_aggs = n_aggs,
-                    .delimiter = opts.delimiter,
-                    .strict = opts.strict,
-                    .text_opts = late.opts(opts, i),
-                    .arena = std.heap.ArenaAllocator.init(allocator),
-                    .distinct_keys = if (key_set) |*ks| ks else null,
-                    .shared_groups = if (distinct_only) null else &shared_groups,
-                    .partial_map = undefined,
-                    .err = null,
-                };
-                threads[i] = try std.Thread.spawn(.{}, gbWorkerThread, .{&thread_ctxs[i]});
-            }
-            for (threads) |t| t.join();
-
-            // Propagate first worker error, if any
-            for (thread_ctxs) |ctx| {
-                if (ctx.err) |e| {
-                    for (thread_ctxs) |*c| c.arena.deinit();
-                    return e;
-                }
-            }
-            if (!try plan.acceptWorkers(thread_ctxs)) {
-                // Workers may have spilled groups into the shards: start over.
-                for (thread_ctxs) |*c| c.arena.deinit();
-                for (merge_shards.?) |*sh| {
-                    sh.map.deinit();
-                    sh.arena.deinit();
-                }
-                allocator.free(merge_shards.?);
-                merge_shards = null;
-                continue :retry;
-            }
-            late.finish(opts) catch |e| {
-                for (thread_ctxs) |*c| c.arena.deinit();
-                return e; // the merge shards go with merge_shards' defer
-            };
-
-            if (key_set) |*ks| {
-                // Fold each worker's local keys in. Bounded by n_threads *
-                // shared_groups_threshold, and for the common low-cardinality case
-                // this is the only place the shared set is touched at all.
-                for (thread_ctxs) |*ctx| {
-                    if (ctx.local_distinct) |*local| {
-                        var it = local.keyIterator();
-                        while (it.next()) |k| try ks.add(k.*);
-                    }
-                }
-                for (thread_ctxs) |*ctx| ctx.arena.deinit();
-                try emitDistinctKeys(allocator, ks, &writer, query, opts);
-                return;
-            }
-
-            // Fold what stayed worker-local into the shared shards. Each worker
-            // holds at most shared_groups_threshold groups, so this is bounded by
-            // n_threads * 50k however large the result is — the old merge was
-            // n_threads * every group.
-            for (thread_ctxs) |*ctx| {
-                defer ctx.arena.deinit();
-                var it = ctx.partial_map.iterator();
-                while (it.next()) |entry| {
-                    const sh = shared_groups.shardFor(entry.key_ptr.*);
-                    try foldPartialGroup(&sh.map, sh.arena.allocator(), entry.key_ptr.*, entry.value_ptr, n_aggs);
-                }
-            }
-            break :retry;
-        }
-    } else {
-        // -- Sequential mmap scan (single-core or small file) --
-        var pos: usize = hinfo.data_start;
-        var unescape_arena = std.heap.ArenaAllocator.init(allocator);
-        defer unescape_arena.deinit();
-        while (pos < data.len) {
-            const line_start = pos;
-            const nl = csv.findRecordEnd(data, pos, opts.delimiter);
-            var line_end = nl orelse data.len;
-            pos = if (nl) |n| n + 1 else data.len;
-            if (line_end > line_start and data[line_end - 1] == '\r') line_end -= 1;
-            // A blank line splits into one empty field: the row it is in a
-            // one-column file (csv.blankLineIsRow); otherwise skip it.
-            if (line_end <= line_start and !csv.blankLineIsRow(lower_header.len)) continue;
-
-            const record = try splitter.split(data[line_start..line_end], opts.delimiter);
-            if (std.mem.indexOfScalar(u8, data[line_start..line_end], '"') != null) {
-                _ = unescape_arena.reset(.retain_capacity);
-                simd.unescapeSplitFields(unescape_arena.allocator(), data[line_start..line_end], record);
-            }
-
-            // WHERE filter (fast single-comparison path with integer fast parse)
-            if (query.where_expr) |expr| {
-                if (expr == .comparison) {
-                    const comp = expr.comparison;
-                    const cidx = where_col_idx orelse continue;
-                    if (cidx >= record.len) continue;
-                    const fv = record[cidx];
-                    var matches = false;
-                    if (comp.numeric_value) |threshold| {
-                        const val = parseNumericFast(fv) catch {
-                            if (opts.strict) return error.StrictModeNonNumericValue;
-                            continue;
-                        };
-                        matches = switch (comp.operator) {
-                            .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
-                            .like => parser.matchLike(fv, comp.value),
-                            .ilike => parser.matchILike(fv, comp.value),
-                            .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
-                        };
-                    } else {
-                        matches = parser.compareValues(comp, fv);
-                    }
-                    if (!matches) continue;
-                } else {
-                    if (!parser.evaluateDirect(expr, record, lower_header)) continue;
-                }
-            }
-
-            // Build NUL-separated group key (no alloc after first row warmup)
-            key_buf.clearRetainingCapacity();
-            for (group_specs, 0..) |spec, i| {
-                if (i > 0) try key_buf.append(allocator, 0);
-                var date_buf: [64]u8 = undefined;
-                const val: []const u8 = switch (spec) {
-                    .column => |cidx| if (cidx < record.len) record[cidx] else "",
-                    .strftime => |sf| if (sf.col_idx < record.len)
-                        applyStrftime(sf.fmt, record[sf.col_idx], &date_buf)
-                    else
-                        "",
-                    .substr => |ss| if (ss.col_idx < record.len)
-                        applySubstr(ss, record[ss.col_idx])
-                    else
-                        "",
-                    .round => |rg| if (rg.col_idx < record.len)
-                        applyRoundKey(rg, record[rg.col_idx], &date_buf)
-                    else
-                        "",
-                };
-                try key_buf.appendSlice(allocator, val);
-            }
-
-            // Look up or create group
-            const gop = try group_map.getOrPut(key_buf.items);
-            if (!gop.found_existing) {
-                const stored_key = try ka.dupe(u8, key_buf.items);
-                gop.key_ptr.* = stored_key;
-                var key_vals = try ka.alloc([]const u8, group_specs.len);
-                for (group_specs, 0..) |spec, gi| {
-                    var date_buf_kv: [64]u8 = undefined;
-                    const kv: []const u8 = switch (spec) {
-                        .column => |cidx| if (cidx < record.len) record[cidx] else "",
-                        .strftime => |sf| if (sf.col_idx < record.len)
-                            applyStrftime(sf.fmt, record[sf.col_idx], &date_buf_kv)
-                        else
-                            "",
-                        .substr => |ss| if (ss.col_idx < record.len)
-                            applySubstr(ss, record[ss.col_idx])
-                        else
-                            "",
-                        .round => |rg| if (rg.col_idx < record.len)
-                            applyRoundKey(rg, record[rg.col_idx], &date_buf_kv)
-                        else
-                            "",
-                    };
-                    key_vals[gi] = try ka.dupe(u8, kv);
-                }
-                gop.value_ptr.* = try CompactAccum.init(ka, key_vals, n_aggs, opt_slots_gb);
-            }
-            const accum = gop.value_ptr;
-
-            // Accumulate: direct array r/w, no HashMap operations per row ------
-            accum.count += 1;
-            for (agg_specs.items, 0..) |spec, i| {
-                switch (spec.func_type) {
-                    .min_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(ka, &accum.text_mins[i], record[cidx], .lt);
-                    },
-                    .max_text => if (spec.col_idx) |cidx| {
-                        if (cidx < record.len) try textKeep(ka, &accum.text_maxs[i], record[cidx], .gt);
-                    },
-                    .count => {
-                        // COUNT(col): only count rows where the column is non-empty.
-                        // COUNT(*) (col_idx == null) relies on accum.count above.
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                accum.sum_counts[i] += 1;
-                            }
-                        }
-                    },
-                    .count_distinct => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const ds_ptr = &accum.distinct_sets[i];
-                                if (ds_ptr.* == null) ds_ptr.* = std.StringHashMap(void).init(ka);
-                                const gop_e = try ds_ptr.*.?.getOrPut(record[cidx]);
-                                if (!gop_e.found_existing) gop_e.key_ptr.* = try ka.dupe(u8, record[cidx]);
-                            }
-                        }
-                    },
-                    .median, .quantile => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    const vl_ptr = &accum.value_lists[i];
-                                    if (vl_ptr.* == null) vl_ptr.* = std.ArrayList(f64){};
-                                    try vl_ptr.*.?.append(ka, val);
-                                } else |_| {}
-                            }
-                        }
-                    },
-                    .mode => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len and record[cidx].len > 0) {
-                                const mc_ptr = &accum.mode_counts[i];
-                                if (mc_ptr.* == null) mc_ptr.* = std.StringHashMap(u64).init(ka);
-                                const gop_e = try mc_ptr.*.?.getOrPut(record[cidx]);
-                                if (gop_e.found_existing) {
-                                    gop_e.value_ptr.* += 1;
-                                } else {
-                                    gop_e.key_ptr.* = try ka.dupe(u8, record[cidx]);
-                                    gop_e.value_ptr.* = 1;
-                                }
-                            }
-                        }
-                    },
-                    .group_concat => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                const cl_ptr = &accum.concat_lists[i];
-                                if (cl_ptr.* == null) cl_ptr.* = std.ArrayList([]const u8){};
-                                try cl_ptr.*.?.append(ka, try ka.dupe(u8, record[cidx]));
-                            }
-                        }
-                    },
-                    .sum, .avg, .variance, .stddev, .variance_samp, .stddev_samp => {
-                        if (spec.case_when) |cw| {
-                            const fv = if (cw.cond_col_idx < record.len) record[cw.cond_col_idx] else "";
-                            const val = if (parser.compareValues(cw.comp, fv)) cw.then_val.resolve(record) else cw.else_val.resolve(record);
-                            if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                            accum.sum_counts[i] += 1;
-                            if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                        } else if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                                    accum.sum_counts[i] += 1;
-                                    if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                                } else |_| {}
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                if (!needsVariance(spec.func_type)) sumAdd(accum.sums, accum.sum_comps, i, val);
-                                accum.sum_counts[i] += 1;
-                                if (needsVariance(spec.func_type)) welfordAdd(accum.means, accum.sum_sqs, accum.sum_counts[i], i, val);
-                            }
-                        }
-                    },
-                    .min => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMin(&accum.mins[i], val);
-                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMin(&accum.mins[i], val);
-                            }
-                        }
-                    },
-                    .max => {
-                        if (spec.col_idx) |cidx| {
-                            if (cidx < record.len) {
-                                if (parseNumericFast(record[cidx])) |val| {
-                                    numMax(&accum.maxs[i], val);
-                                    if (text_columns.lateParsed(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                                } else |_| if (text_columns.lateText(opts, opts.text_scope, cidx, record[cidx])) return error.LateTextColumn;
-                            }
-                        } else if (spec.arith) |ex| {
-                            if (ex.eval(record)) |val| {
-                                numMax(&accum.maxs[i], val);
-                            }
-                        }
-                    },
-                }
-            }
-        }
-    }
-
-    // -- Sorted output phase -----------------------------------------------
-    // Collect group keys and sort for deterministic output order.
-    const total_groups = if (merge_shards) |shards| blk: {
-        var t: usize = 0;
-        for (shards) |*sh| t += sh.map.count();
-        break :blk t;
-    } else group_map.count();
-
-    const sorted_groups = try allocator.alloc(SortedGroup, total_groups);
-    defer allocator.free(sorted_groups);
-    {
-        var gi: usize = 0;
-        if (merge_shards) |shards| {
-            for (shards) |*sh| {
-                var it = sh.map.iterator();
-                while (it.next()) |e| : (gi += 1) sorted_groups[gi] = SortedGroup.init(e.key_ptr.*, e.value_ptr);
-            }
-        } else {
-            var it = group_map.iterator();
-            while (it.next()) |e| : (gi += 1) sorted_groups[gi] = SortedGroup.init(e.key_ptr.*, e.value_ptr);
-        }
-    }
-    sortGroups(sorted_groups);
-
-    var output_row = try allocator.alloc([]const u8, col_kinds.items.len);
-    defer allocator.free(output_row);
-
-    // Arena for scalar function eval per output row (UPPER/LOWER/etc.)
-    var gb_scalar_arena = std.heap.ArenaAllocator.init(allocator);
-    defer gb_scalar_arena.deinit();
-
-    // DISTINCT dedup for GROUP BY output (groups are unique by key but SELECT
-    // may project fewer columns making two groups map to the same output row)
-    var distinct_arena_gb = std.heap.ArenaAllocator.init(allocator);
-    defer distinct_arena_gb.deinit();
-    var distinct_seen_gb = std.StringHashMap(void).init(allocator);
-    defer distinct_seen_gb.deinit();
-
-    // ORDER BY on GROUP BY output: resolve keys against the output columns, then
-    // materialize surviving rows and sort before applying LIMIT. Without ORDER BY
-    // we stream in group-key order (fast path) and short-circuit on LIMIT.
-    var order_keys = std.ArrayListUnmanaged(ResolvedOrderKey){};
-    defer order_keys.deinit(allocator);
-    var row_arena = std.heap.ArenaAllocator.init(allocator);
-    defer row_arena.deinit();
-    var collected = std.ArrayListUnmanaged([]const []const u8){};
-    defer collected.deinit(allocator);
-    // GROUP BY keys not in SELECT are appended as hidden trailing columns on
-    // `row_copy` below so RowSortCtx can still sort by them (#117).
-    const out_len = col_kinds.items.len;
-    if (query.order_by) |ob| {
-        const ref = (try resolveGroupOrderIdx(ob.column, out_header_list.items, query.columns, query.group_by, allocator)) orelse return error.OrderByColumnNotFound;
-        const idx = switch (ref) {
-            .output => |i| i,
-            .group_key => |gi| out_len + gi,
+    while (true) {
+        const late = try text_columns.WorkerLate.init(allocator, n_threads);
+        defer late.deinit(allocator);
+        var shards = try group_table.Shards.init(allocator, pages, layout.table, n_threads);
+        defer shards.deinit();
+        var distinct = try SharedDistinct.init(allocator, agg_specs.items, group_specs.len, n_threads);
+        defer distinct.deinit();
+        for (workers, 0..) |*w, i| w.* = .{
+            .file_path = query.file_path,
+            .preopened = preopened,
+            // One thread's page faults do not get in each other's way, so it
+            // reads the mapping on every system.
+            .mapped = if (builtin.os.tag == .linux or n_threads == 1) data else null,
+            .chunk_start = plan.start(i),
+            .chunk_end = plan.end(i),
+            .lower_header = lower_header,
+            .group_specs = group_specs,
+            .agg_specs = agg_specs.items,
+            .where_col_idx = where_col_idx,
+            .where_expr = query.where_expr,
+            .delimiter = opts.delimiter,
+            .strict = opts.strict,
+            .text_opts = late.opts(opts, i),
+            .arena = std.heap.ArenaAllocator.init(allocator),
+            .layout = &layout,
+            .groups = group_table.Table.init(allocator, pages, layout.table),
+            .shards = &shards,
+            .distinct = distinct.worker(i),
+            .fold_from = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n_threads)),
+            // One worker has nobody to share with: its table is the result.
+            .local_max = if (n_threads == 1) std.math.maxInt(usize) else if (keeps_order) local_groups_max_ordered else local_groups_max,
         };
-        try order_keys.append(allocator, .{ .col_idx = idx, .order = ob.order, .nulls_first = ob.nulls_first });
-        for (ob.secondary) |sk| {
-            const sref = (try resolveGroupOrderIdx(sk.column, out_header_list.items, query.columns, query.group_by, allocator)) orelse return error.OrderByColumnNotFound;
-            const sidx = switch (sref) {
-                .output => |i| i,
-                .group_key => |gi| out_len + gi,
-            };
-            try order_keys.append(allocator, .{ .col_idx = sidx, .order = sk.order, .nulls_first = sk.nulls_first });
-        }
-        // Only the columns the keys read are typed.
-        var key_cols: std.ArrayListUnmanaged(usize) = .empty;
-        defer key_cols.deinit(allocator);
-        for (order_keys.items) |k| {
-            const gi: ?usize = if (k.col_idx >= out_len) k.col_idx - out_len else switch (col_kinds.items[k.col_idx]) {
-                .regular => |c| blk: {
-                    try key_cols.append(allocator, c);
-                    break :blk null;
-                },
-                .group_key => |g| g,
-                else => null,
-            };
-            if (gi) |g| if (group_specs[g] == .column) try key_cols.append(allocator, group_specs[g].column);
-        }
-        const is_text = try text_columns.sampleScopedColumns(allocator, data, hinfo.data_start, opts, opts.text_scope, key_cols.items);
-        defer allocator.free(is_text);
-        for (order_keys.items) |*k| {
-            const groupText = struct {
-                fn f(g: GroupSpec, it: []const bool) bool {
-                    return switch (g) {
-                        .column => |c| text_columns.columnIsText(it, c),
-                        .strftime, .substr => true,
-                        .round => false,
-                    };
-                }
-            }.f;
-            k.text = if (k.col_idx >= out_len) groupText(group_specs[k.col_idx - out_len], is_text) else switch (col_kinds.items[k.col_idx]) {
-                .regular => |c| text_columns.columnIsText(is_text, c),
-                .group_key => |gi| groupText(group_specs[gi], is_text),
-                .aggregate => |ai| agg_specs.items[ai].func_type == .min_text or agg_specs.items[ai].func_type == .max_text,
-                else => false,
-            };
-            // A key column the sample typed as a number can still hold text
-            // past the sample. Every group's key is in memory here, so look
-            // at them all before sorting any.
-            if (k.text) continue;
-            const gi: ?usize = if (k.col_idx >= out_len) k.col_idx - out_len else switch (col_kinds.items[k.col_idx]) {
-                .group_key => |g| g,
-                .regular => |c| for (group_specs, 0..) |g, j| {
-                    if (g == .column and g.column == c) break j;
-                } else null,
-                else => null,
-            };
-            if (gi) |g| if (group_specs[g] == .column) {
-                const c = group_specs[g].column;
-                for (sorted_groups) |grp| {
-                    const v = grp.accum.key_values[g];
-                    if (text_columns.lateText(opts, opts.text_scope, c, v)) return error.LateTextColumn;
-                }
-            };
-        }
-    }
-
-    var rows_output: i32 = 0;
-    var rows_skipped: i32 = 0;
-    for (sorted_groups) |group| {
-        if (query.order_by == null and query.limit >= 0 and rows_output >= query.limit) break;
-        const accum = group.accum;
-
-        // Per-row scratch arena, reset once at the top of each iteration:
-        // aggregate formatting below and column/scalar formatting further
-        // down both allocate from it. Previously aggregate formatting used
-        // `allocator` directly (a per-call alloc/free each row) under the
-        // comment "handful of groups, negligible cost" -- true for typical
-        // low-cardinality GROUP BY, false at high cardinality (e.g.
-        // grouping by a near-unique column): 1M output rows meant 1M+
-        // syscall-backed alloc/free cycles through the debug allocator,
-        // measured as the actual bottleneck (24s of 31s wall time, ~8M
-        // page reclaims) via `sample` on a real high-cardinality query --
-        // not the scan or hash-merge, which finished in the first ~3s.
-        _ = gb_scalar_arena.reset(.retain_capacity);
-        const sra = gb_scalar_arena.allocator();
-
-        var agg_results = try sra.alloc([]const u8, n_aggs);
-
-        for (agg_specs.items, 0..) |spec, i| {
-            const s: []u8 = switch (spec.func_type) {
-                .min_text => try sra.dupe(u8, if (accum.text_mins[i]) |t| t.items else ""),
-                .max_text => try sra.dupe(u8, if (accum.text_maxs[i]) |t| t.items else ""),
-                .count => if (spec.col_idx != null)
-                    // COUNT(col): only non-empty values were counted into sum_counts[i]
-                    try std.fmt.allocPrint(sra, "{d}", .{accum.sum_counts[i]})
-                else
-                    // COUNT(*): all rows
-                    try std.fmt.allocPrint(sra, "{d}", .{accum.count}),
-                .count_distinct => blk: {
-                    const cnt: u32 = if (accum.distinct_sets[i]) |ds| ds.count() else 0;
-                    break :blk try std.fmt.allocPrint(sra, "{d}", .{cnt});
-                },
-                .sum => blk: {
-                    // SQL semantics: SUM over zero matching rows is NULL, not 0 (issue #104).
-                    break :blk if (accum.sum_counts[i] > 0)
-                        try fmtAggrF64(sra, sumTotal(accum.sums, accum.sum_comps, i), spec.round_digits)
-                    else
-                        try sra.dupe(u8, "");
-                },
-                .avg => blk: {
-                    const cnt = accum.sum_counts[i];
-                    break :blk if (cnt > 0)
-                        try fmtAggrF64(sra, sumTotal(accum.sums, accum.sum_comps, i) / @as(f64, @floatFromInt(cnt)), spec.round_digits)
-                    else
-                        try sra.dupe(u8, "");
-                },
-                .min => blk: {
-                    const v = accum.mins[i];
-                    break :blk if (v < std.math.inf(f64) or std.math.isNan(v))
-                        try fmtAggrF64(sra, v, spec.round_digits)
-                    else
-                        try sra.dupe(u8, "");
-                },
-                .max => blk: {
-                    const v = accum.maxs[i];
-                    break :blk if (v > -std.math.inf(f64) or std.math.isNan(v))
-                        try fmtAggrF64(sra, v, spec.round_digits)
-                    else
-                        try sra.dupe(u8, "");
-                },
-                .variance => try fmtVarStd(sra, accum.sum_sqs[i], accum.sum_counts[i], false, false, spec.round_digits),
-                .stddev => try fmtVarStd(sra, accum.sum_sqs[i], accum.sum_counts[i], true, false, spec.round_digits),
-                .variance_samp => try fmtVarStd(sra, accum.sum_sqs[i], accum.sum_counts[i], false, true, spec.round_digits),
-                .stddev_samp => try fmtVarStd(sra, accum.sum_sqs[i], accum.sum_counts[i], true, true, spec.round_digits),
-                .median => try fmtMedian(sra, accum.value_lists[i], spec.round_digits),
-                .quantile => try fmtQuantile(sra, accum.value_lists[i], spec.quantile, spec.round_digits),
-                .mode => try fmtMode(sra, accum.mode_counts[i]),
-
-                .group_concat => try fmtGroupConcat(sra, accum.concat_lists[i], spec.sep),
-            };
-            agg_results[i] = s;
-        }
-
-        for (col_kinds.items, 0..) |kind, i| {
-            output_row[i] = switch (kind) {
-                .regular => |cidx| blk: {
-                    for (group_specs, 0..) |spec, gi| {
-                        switch (spec) {
-                            .column => |gcidx| if (gcidx == cidx) break :blk accum.key_values[gi],
-                            .strftime, .substr, .round => {},
-                        }
-                    }
-                    break :blk "";
-                },
-                .group_key => |gi| accum.key_values[gi],
-                .aggregate => |agg_idx| agg_results[agg_idx],
-                .agg_arith => |aa| try formatAggArith(gb_scalar_arena.allocator(), aa.expr.eval(agg_results), aa.digits),
-                .group_key_scalar => |gks| blk: {
-                    // Apply scalar function to the group key value at output time
-                    const key_val: []const u8 = if (gks.gi < accum.key_values.len) accum.key_values[gks.gi] else "";
-                    break :blk evalScalarOnSingleValue(gks.spec, key_val, gb_scalar_arena.allocator());
-                },
-                .agg_case => |ac| blk: {
-                    // CASE WHEN with an aggregate in its condition (#113) — the
-                    // spec's cond_col_idx already points at slot 0, built that
-                    // way in parseCaseWithAggCondition's placeholder rewrite.
-                    const rec: [1][]const u8 = .{agg_results[ac.agg_idx]};
-                    break :blk scalar.eval(ac.spec, &rec, gb_scalar_arena.allocator());
-                },
-            };
-        }
-
-        // HAVING filter — evaluated against the assembled output row headers
-        if (query.having_expr) |hav_expr| {
-            var hav_arena = std.heap.ArenaAllocator.init(allocator);
-            defer hav_arena.deinit();
-            const ha = hav_arena.allocator();
-            var having_map = std.StringHashMap([]const u8).init(ha);
-            // Map alias names (from out_header_list)
-            for (out_header_list.items, 0..) |hdr, hi| {
-                const lower_hdr = try std.ascii.allocLowerString(ha, hdr);
-                try having_map.put(lower_hdr, output_row[hi]);
-            }
-            // Also map original column expressions (pre-alias) so that
-            // HAVING COUNT(*) > n works even when the column is aliased AS n.
-            for (query.columns, 0..) |col, hi| {
-                if (hi >= output_row.len) break;
-                const sa = splitAlias(col);
-                const expr_lower = try std.ascii.allocLowerString(ha, sa.expr);
-                if (!having_map.contains(expr_lower)) {
-                    try having_map.put(expr_lower, output_row[hi]);
-                }
-            }
-            // Aggregate(s) referenced only in HAVING, not in SELECT (#108) —
-            // accumulated separately above, read from agg_results by index.
-            for (having_extra_aggs.items) |ea| {
-                if (!having_map.contains(ea.text)) {
-                    try having_map.put(ea.text, agg_results[ea.idx]);
-                }
-            }
-            if (!parser.evaluate(hav_expr, having_map)) continue;
-        }
-
-        // DISTINCT check for GROUP BY output
-        if (query.distinct) {
-            var distinct_key_buf: [8192]u8 = undefined;
-            var klen: usize = 0;
-            for (output_row, 0..) |field, fi| {
-                if (fi > 0 and klen < distinct_key_buf.len) {
-                    distinct_key_buf[klen] = 0;
-                    klen += 1;
-                }
-                const n = @min(field.len, distinct_key_buf.len - klen);
-                if (n > 0) @memcpy(distinct_key_buf[klen..][0..n], field[0..n]);
-                klen += n;
-            }
-            const row_key = distinct_key_buf[0..klen];
-            if (distinct_seen_gb.contains(row_key)) continue;
-            try distinct_seen_gb.put(try distinct_arena_gb.allocator().dupe(u8, row_key), {});
-        }
-
-        if (query.order_by == null) {
-            if (rows_skipped < query.offset) {
-                rows_skipped += 1;
-                continue;
-            }
-            try writer.writeRecord(output_row);
-            rows_output += 1;
+        defer for (workers) |*w| {
+            w.groups.deinit();
+            w.arena.deinit();
+        };
+        if (n_threads == 1) {
+            gbWorkerThread(&workers[0]);
         } else {
-            // Defer output: copy the row (its fields point into per-iteration
-            // scratch that is freed/reset) and sort the full set below.
-            const ra = row_arena.allocator();
-            const row_copy = try ra.alloc([]const u8, output_row.len + group_specs.len);
-            for (output_row, 0..) |f, fi| row_copy[fi] = try ra.dupe(u8, f);
-            for (group_specs, 0..) |_, gi| row_copy[output_row.len + gi] = try ra.dupe(u8, accum.key_values[gi]);
-            try collected.append(allocator, row_copy);
+            var spawned: usize = 0;
+            defer for (threads[0..spawned]) |t| t.join();
+            for (workers, threads) |*w, *t| {
+                t.* = try std.Thread.spawn(.{}, gbWorkerThread, .{w});
+                spawned += 1;
+            }
         }
+        for (workers) |w| if (w.err) |e| return e;
+        if (!try plan.acceptWorkers(workers)) continue; // chunks cut in the wrong place: start over
+        try late.finish(opts);
+
+        // Fold what the workers still hold, in file order: into the shards if
+        // any worker used them, else into the first worker's table.
+        const fold = GroupFold{ .layout = &layout, .specs = agg_specs.items };
+        const folded = for (workers) |w| {
+            if (w.folded) break true;
+        } else false;
+        tables.clearRetainingCapacity();
+        for (workers, 0..) |*w, i| {
+            if (folded) try shards.absorb(&w.groups, 0, fold, GroupFold.fold) else if (i > 0) try workers[0].groups.absorb(&w.groups, fold, GroupFold.fold);
+            if (folded or i > 0) {
+                w.groups.deinit();
+                w.groups = group_table.Table.init(allocator, pages, layout.table);
+            }
+        }
+        if (folded) {
+            for (shards.shards) |*sh| try tables.append(allocator, &sh.table);
+        } else try tables.append(allocator, &workers[0].groups);
+
+        var output = GroupOutput{
+            .layout = &layout,
+            .group_specs = group_specs,
+            .agg_specs = agg_specs.items,
+            .kinds = col_kinds.items,
+            .header = out_header_list.items,
+            .query = query,
+            .having_extra = having_extra_aggs.items,
+            .delimiter = opts.delimiter,
+        };
+        if (query.order_by) |ob| output.order = try resolveGroupOrder(pa, ob, &output, data, hinfo.data_start, opts);
+        try writeGroups(allocator, &output, tables.items, &writer, output_file, num_cores);
+        try writer.finish();
+        try writer.flush();
+        return;
+    }
+}
+
+/// ORDER BY's keys as places in the output row (past its end: a GROUP BY key
+/// that is not selected, #117), and how each compares.
+fn resolveGroupOrder(a: Allocator, ob: parser.OrderBy, out: *const GroupOutput, data: []const u8, data_start: usize, opts: options_mod.Options) !GroupOrder {
+    const n_out = out.kinds.len;
+    const keys = try a.alloc(ResolvedOrderKey, 1 + ob.secondary.len);
+    for (keys, 0..) |*k, i| {
+        const col, const dir, const nulls_first = if (i == 0) .{ ob.column, ob.order, ob.nulls_first } else .{ ob.secondary[i - 1].column, ob.secondary[i - 1].order, ob.secondary[i - 1].nulls_first };
+        const ref = (try resolveGroupOrderIdx(col, out.header, out.query.columns, out.query.group_by, a)) orelse return error.OrderByColumnNotFound;
+        k.* = .{ .col_idx = switch (ref) {
+            .output => |o| o,
+            .group_key => |g| n_out + g,
+        }, .order = dir, .nulls_first = nulls_first };
     }
 
-    if (query.order_by != null) {
-        std.mem.sort([]const []const u8, collected.items, RowSortCtx{ .keys = order_keys.items }, RowSortCtx.lessThan);
-        const window = outputWindow(collected.items.len, query.offset, query.limit);
-        for (collected.items[window.start..window.end]) |row| {
-            if (query.limit >= 0 and rows_output >= query.limit) break;
-            try writer.writeRecord(row[0..out_len]);
-            rows_output += 1;
-        }
+    // The GROUP BY key a sort key reads, if it reads one as it is.
+    const group_of = try a.alloc(?usize, keys.len);
+    for (keys, group_of) |k, *g| g.* = if (k.col_idx >= n_out) k.col_idx - n_out else switch (out.kinds[k.col_idx]) {
+        .group_key => |i| i,
+        .regular => |c| for (out.group_specs, 0..) |spec, i| {
+            if (spec == .column and spec.column == c) break i;
+        } else null,
+        else => null,
+    };
+    // Only the columns the keys read are typed.
+    var cols: std.ArrayListUnmanaged(usize) = .empty;
+    for (group_of) |g| if (g) |i| if (out.group_specs[i] == .column) try cols.append(a, out.group_specs[i].column);
+    const is_text = try text_columns.sampleScopedColumns(a, data, data_start, opts, opts.text_scope, cols.items);
+    var late: std.ArrayListUnmanaged(@typeInfo(@FieldType(GroupOrder, "late")).pointer.child) = .empty;
+    for (keys, group_of) |*k, group| {
+        k.text = if (group) |g| switch (out.group_specs[g]) {
+            .column => |c| text_columns.columnIsText(is_text, c),
+            .strftime, .substr => true,
+            .round => false,
+        } else if (k.col_idx < n_out) switch (out.kinds[k.col_idx]) {
+            .aggregate => |i| out.agg_specs[i].func_type == .min_text or out.agg_specs[i].func_type == .max_text,
+            else => false,
+        } else false;
+        if (group) |g| if (!k.text and out.group_specs[g] == .column) try late.append(a, .{ .key = g, .col = out.group_specs[g].column });
     }
 
-    try writer.finish();
-    try writer.flush();
+    const slots = try a.alloc(row_sort.Slot, n_out);
+    for (slots, 0..) |*s, c| s.* = for (keys, 0..) |k, i| {
+        if (k.col_idx == c) break .{ .key = i };
+    } else .rest;
+    return .{ .keys = keys, .slots = slots, .late = late.items, .opts = opts };
 }
 
 // --- Tests ---
@@ -13253,6 +12971,70 @@ test "a quote inside an unquoted field stays literal on every path" {
                 };
             }
         }
+    }
+}
+
+test "COUNT(DISTINCT) skips empty values and counts each value once across workers" {
+    // Over 10 MiB, with more values and more groups than a worker keeps to
+    // itself (local_groups_max), so both go through the shared tables more
+    // than once and every value is seen by every worker.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n_rows = 400_000;
+    {
+        const f = try tmp.dir.createFile("input.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(&buf);
+        const w = &fw.interface;
+        try w.writeAll("g,big,v,none,pad\n");
+        // v: 50,000 values, every eighth row empty. g: v's last digit, and x
+        // with nothing but empty values. big: v without its last digit.
+        for (0..n_rows) |i| {
+            const v = i * 7919 % 50_000;
+            if (i % 8 == 0)
+                try w.print("x,{d},,,padding-to-make-it-large\n", .{v / 2})
+            else
+                try w.print("g{d},{d},{d},,padding-to-make-it-large\n", .{ v % 10, v / 2, v });
+        }
+        try w.flush();
+    }
+    try std.testing.expect((try tmp.dir.statFile("input.csv")).size > 10 * 1024 * 1024);
+
+    // What the file holds, counted here with plain arrays.
+    const seen = try allocator.alloc(bool, 50_000);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    for (0..n_rows) |i| if (i % 8 != 0) {
+        seen[i * 7919 % 50_000] = true;
+    };
+    var total: usize = 0;
+    var per_group = [_]usize{0} ** 10;
+    var pairs: usize = 0; // groups of `big` with two values
+    for (seen, 0..) |s, v| if (s) {
+        total += 1;
+        per_group[v % 10] += 1;
+        if (v % 2 == 1 and seen[v - 1]) pairs += 1;
+    };
+    const whole = try std.fmt.allocPrint(allocator, "COUNT(DISTINCT v),COUNT(DISTINCT none),COUNT(DISTINCT g)\n{d},0,11\n", .{total});
+    defer allocator.free(whole);
+    var by_g = std.ArrayList(u8){};
+    defer by_g.deinit(allocator);
+    try by_g.appendSlice(allocator, "g,COUNT(DISTINCT v),COUNT(DISTINCT none)\n");
+    for (per_group, 0..) |n, g| try by_g.print(allocator, "g{d},{d},0\n", .{ g, n });
+    try by_g.appendSlice(allocator, "x,0,0\n");
+
+    for ([_]usize{ 1, 2, 4 }) |threads| {
+        const all = try runLargeQueryForTest(allocator, &tmp, "SELECT COUNT(DISTINCT v), COUNT(DISTINCT none), COUNT(DISTINCT g) FROM '{s}'", .{ .threads = threads });
+        defer allocator.free(all);
+        try std.testing.expectEqualStrings(whole, all);
+        const grouped = try runLargeQueryForTest(allocator, &tmp, "SELECT g, COUNT(DISTINCT v), COUNT(DISTINCT none) FROM '{s}' GROUP BY g ORDER BY g", .{ .threads = threads });
+        defer allocator.free(grouped);
+        try std.testing.expectEqualStrings(by_g.items, grouped);
+        const many = try runLargeQueryForTest(allocator, &tmp, "SELECT big, COUNT(DISTINCT v) FROM '{s}' GROUP BY big HAVING COUNT(DISTINCT v) = 2", .{ .threads = threads });
+        defer allocator.free(many);
+        try std.testing.expectEqual(pairs + 1, std.mem.count(u8, many, "\n"));
     }
 }
 
