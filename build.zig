@@ -239,6 +239,9 @@ pub fn build(b: *std.Build) void {
 
     // Tests
     const test_step = b.step("test", "Run unit tests");
+    // Zig's own x86_64 backend, the default for Debug on Linux, makes code
+    // about ten times slower than LLVM's: CI's tests took over an hour there.
+    const test_llvm = true;
 
     // Create modules for tests to import
     const parser_module = b.addModule("parser", .{
@@ -251,6 +254,7 @@ pub fn build(b: *std.Build) void {
 
     // Parser tests
     const parser_tests = b.addTest(.{
+        .use_llvm = test_llvm,
         .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -265,6 +269,7 @@ pub fn build(b: *std.Build) void {
     // WHERE-expression precedence/grammar tests (#154, #155 regressions +
     // tokenizer/recursive-descent rewrite acceptance criteria)
     const where_expr_tests = b.addTest(.{
+        .use_llvm = test_llvm,
         .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -286,12 +291,13 @@ pub fn build(b: *std.Build) void {
     completions_test_mod.addAnonymousImport("main_source", .{ .root_source_file = b.path("src/main.zig") });
     completions_test_mod.addAnonymousImport("bash_completion", .{ .root_source_file = b.path("completions/csvql.bash") });
     completions_test_mod.addAnonymousImport("zsh_completion", .{ .root_source_file = b.path("completions/_csvql") });
-    const completions_tests = b.addTest(.{ .root_module = completions_test_mod });
+    const completions_tests = b.addTest(.{ .use_llvm = test_llvm, .root_module = completions_test_mod });
     const run_completions_tests = b.addRunArtifact(completions_tests);
     test_step.dependOn(&run_completions_tests.step);
 
     // CSV tests
     const csv_tests = b.addTest(.{
+        .use_llvm = test_llvm,
         .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -310,7 +316,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
     });
     main_test_mod.addImport("zigtable", zigtable_mod);
-    const main_tests = b.addTest(.{ .root_module = main_test_mod });
+    const main_tests = b.addTest(.{ .use_llvm = test_llvm, .root_module = main_test_mod });
     main_tests.linkLibC();
     const run_main_tests = b.addRunArtifact(main_tests);
     test_step.dependOn(&run_main_tests.step);
@@ -324,14 +330,29 @@ pub fn build(b: *std.Build) void {
         "install", // Claude Desktop config merge preserves other keys
         "audit", // audit log
         "scalar", // COALESCE multi-arg, etc.
+        "aggregation", // names and arguments of aggregates
         "arith", // price * qty, SUM(price * qty)
         "xlsx", // zip, shared strings, date serials
         "bulk_csv", // TooManyColumns, etc.
         "simd", // parseIntFast, stringsEqualFast, parseCSVFields
         "arena_buffer", // grow/realloc, JSON escaping
+        "chain", // lists that grow without moving
+        "datetime", // dates and times
+        "distinct_rows", // SELECT DISTINCT
+        "fast_count", // COUNT(*) without splitting fields
+        "group_table", // the hash table of GROUP BY
+        "join_index", // the hash index of JOIN
+        "memfile", // scratch files kept in memory
+        "parallel_mmap", // chunks for the workers
+        "row_index", // where each record starts
+        "row_sort", // ORDER BY over whole rows
+        "sql_text", // quotes, spaces and comments in SQL
+        "text_code", // numbers that sort as texts do
+        "text_columns", // which columns are text
         "file_map", // mmap on POSIX, MapViewOfFile on Windows
     }) |name| {
         const t = b.addTest(.{
+            .use_llvm = test_llvm,
             .root_module = b.createModule(.{
                 .target = target,
                 .optimize = optimize,

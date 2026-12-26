@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const parser = @import("parser.zig");
+const sql_text = @import("sql_text.zig");
 const simple_parser = @import("simple_parser.zig");
 const engine = @import("engine.zig");
 const options_mod = @import("options.zig");
@@ -1031,13 +1032,7 @@ const CsvRowIterator = struct {
 
 /// Detect if argument is SQL query (starts with SELECT)
 fn isSQL(arg: []const u8) bool {
-    const trimmed = std.mem.trim(u8, arg, &std.ascii.whitespace);
-    if (trimmed.len < 6) return false;
-
-    // Check if starts with SELECT (case-insensitive)
-    var upper_buf: [6]u8 = undefined;
-    const upper = std.ascii.upperString(&upper_buf, trimmed[0..6]);
-    return std.mem.eql(u8, upper, "SELECT");
+    return std.ascii.startsWithIgnoreCase(sql_text.fromFirstWord(arg), "SELECT");
 }
 
 fn cwdIsFilesystemRoot() bool {

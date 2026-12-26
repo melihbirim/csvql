@@ -3,6 +3,7 @@ const simd = @import("simd.zig");
 const scalar = @import("scalar.zig");
 const datetime = @import("datetime.zig");
 const arith = @import("arith.zig");
+const sql_text = @import("sql_text.zig");
 const Allocator = std.mem.Allocator;
 
 /// Represents a comparison operator
@@ -813,7 +814,7 @@ fn resolveClockKeywordsAfterFrom(allocator: Allocator, text: []const u8, now_ts:
 /// csvql has none of them; callers say so plainly instead of FileNotFound for
 /// INSERT or SubqueriesNotSupported for COPY (#282).
 pub fn isWriteStatement(sql: []const u8) bool {
-    const t = std.mem.trimLeft(u8, sql, &std.ascii.whitespace);
+    const t = sql_text.fromFirstWord(sql);
     const end = std.mem.indexOfAny(u8, t, &std.ascii.whitespace) orelse t.len;
     const writes = [_][]const u8{ "insert", "update", "delete", "drop", "create", "alter", "truncate", "copy", "attach", "detach", "merge", "replace", "upsert", "grant", "revoke", "vacuum", "pragma", "install", "load", "export", "import", "set" };
     for (writes) |w| if (std.ascii.eqlIgnoreCase(t[0..end], w)) return true;
@@ -928,8 +929,10 @@ pub fn parse(allocator: Allocator, input: []const u8) !Query {
 /// `parse` with the instant for CURRENT_DATE, NOW() and CURRENT_TIMESTAMP
 /// given as Unix seconds (UTC) instead of read from the clock.
 pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query {
-    const clocked = try resolveClockKeywordsAfterFrom(allocator, raw_input, now_ts);
-    defer if (clocked.ptr != raw_input.ptr) allocator.free(clocked);
+    const line = try sql_text.oneLine(allocator, raw_input);
+    defer if (line.ptr != raw_input.ptr) allocator.free(line);
+    const clocked = try resolveClockKeywordsAfterFrom(allocator, line, now_ts);
+    defer if (clocked.ptr != line.ptr) allocator.free(clocked);
     const input = try rewriteQuotedIdentifiers(allocator, clocked);
     var input_owned = true;
     defer if (input_owned) allocator.free(input);
@@ -1089,7 +1092,7 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             if (on_limit) |i| on_end = @min(on_end, i);
             if (on_offset) |i| on_end = @min(on_end, i);
 
-            const on_cond = std.mem.trim(u8, after_on[0..on_end], &std.ascii.whitespace);
+            const on_cond = stripParens(std.mem.trim(u8, after_on[0..on_end], &std.ascii.whitespace));
 
             // Parse right file + alias.
             const right_info = try extractFileAndAlias(allocator, right_raw);
@@ -1176,7 +1179,8 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
         if (file_alias.alias.len > 0) {
             // Dealias "alias.col" -> "col" in SELECT columns (already parsed above).
             for (query.columns) |*col| {
-                const dealiased = try stripSingleAlias(alias_scratch.allocator(), col.*, file_alias.alias);
+                const all = col.len == file_alias.alias.len + 2 and std.ascii.startsWithIgnoreCase(col.*, file_alias.alias) and std.mem.endsWith(u8, col.*, ".*");
+                const dealiased = if (all) "*" else try stripSingleAlias(alias_scratch.allocator(), col.*, file_alias.alias);
                 if (dealiased.ptr != col.*.ptr) {
                     const owned = try allocator.dupe(u8, dealiased);
                     allocator.free(col.*);
@@ -1187,6 +1191,14 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             // before those clauses are parsed below. Lives in alias_scratch,
             // which outlives the rest of this function.
             rest = try stripSingleAlias(alias_scratch.allocator(), from_rest, file_alias.alias);
+            // SELECT t.* is SELECT *.
+            if (query.columns.len == 1 and std.mem.eql(u8, query.columns[0], "*")) {
+                const none = try allocator.alloc([]u8, 0);
+                allocator.free(query.columns[0]);
+                allocator.free(query.columns);
+                query.columns = none;
+                query.all_columns = true;
+            }
         } else {
             rest = from_rest;
         }
@@ -1287,24 +1299,19 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             secondary_list.deinit(allocator);
         }
 
-        // Split on commas, parse each key-token as "<column> [ASC|DESC]"
+        var keys = try splitCommaTerms(allocator, order_by_part);
+        defer {
+            for (keys.items) |k| allocator.free(k);
+            keys.deinit(allocator);
+        }
+
+        // Each is "<column or expression> [ASC|DESC] [NULLS FIRST|LAST]"
         var primary_column_lower: []u8 = undefined;
         var primary_order: SortOrder = .asc;
         var primary_nulls_first = false;
         var first = true;
-        var remaining = order_by_part;
-        while (remaining.len > 0) {
-            // Find the next comma that is not inside an expression (simple scan)
-            var token: []const u8 = remaining;
-            if (std.mem.indexOf(u8, remaining, ",")) |comma_pos| {
-                token = remaining[0..comma_pos];
-                remaining = std.mem.trim(u8, remaining[comma_pos + 1 ..], &std.ascii.whitespace);
-            } else {
-                remaining = "";
-            }
-            token = std.mem.trim(u8, token, &std.ascii.whitespace);
-
-            // A trailing NULLS FIRST / NULLS LAST, then ASC / DESC.
+        for (keys.items) |key| {
+            var token: []const u8 = key;
             var nulls_first = false;
             if (nullsSuffix(token)) |ns| {
                 nulls_first = ns.first;
@@ -1312,15 +1319,18 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
             }
             var col_part: []const u8 = token;
             var ord: SortOrder = .asc;
-            if (std.ascii.indexOfIgnoreCase(token, " DESC")) |didx| {
-                col_part = std.mem.trim(u8, token[0..didx], &std.ascii.whitespace);
-                ord = .desc;
-            } else if (std.ascii.indexOfIgnoreCase(token, " ASC")) |aidx| {
-                col_part = std.mem.trim(u8, token[0..aidx], &std.ascii.whitespace);
-                ord = .asc;
+            inline for (.{ .{ "desc", SortOrder.desc }, .{ "asc", SortOrder.asc } }) |w| {
+                if (token.len > w[0].len and endsWithWord(token, w[0])) {
+                    col_part = std.mem.trimRight(u8, token[0 .. token.len - w[0].len], &std.ascii.whitespace);
+                    ord = w[1];
+                }
             }
 
-            const col_lower = try std.ascii.allocLowerString(allocator, col_part);
+            // A key that repeats a selected expression is that column.
+            const col_lower = if (selectedPlace(query.columns, col_part)) |place|
+                try std.fmt.allocPrint(allocator, "{d}", .{place})
+            else
+                try std.ascii.allocLowerString(allocator, col_part);
 
             if (first) {
                 primary_column_lower = col_lower;
@@ -1369,6 +1379,22 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
     }
 
     return query;
+}
+
+/// The place, from 1, of the item of the SELECT list that is the expression
+/// `key`, whatever its alias. Null for a plain name, which may mean an alias
+/// or a column that is not selected, and after a star, whose columns are not
+/// known here.
+fn selectedPlace(columns: []const []const u8, key: []const u8) ?usize {
+    if (for (key) |c| {
+        if (!isAliasIdentChar(c) and c != '.' and c != ident_space) break false;
+    } else true) return null;
+    for (columns, 1..) |col, place| {
+        const expr = sql_text.splitAlias(col).expr;
+        if (std.mem.endsWith(u8, expr, "*")) return null;
+        if (sql_text.sameExpr(expr, key)) return place;
+    }
+    return null;
 }
 
 /// Find the first occurrence of `keyword` in `s` that is:
@@ -1715,11 +1741,12 @@ fn parseBetween(allocator: Allocator, input: []const u8, between_idx: usize) !Ex
         un.* = .{ .expr = try parseBetween(allocator, positive, col_part.len) };
         return Expression{ .unary = un };
     }
+    col_part = stripParens(col_part);
     const rest = std.mem.trim(u8, input[between_idx + 9 ..], &std.ascii.whitespace);
     // rest = "low AND high" — split on " AND "
     const and_idx = std.ascii.indexOfIgnoreCase(rest, " AND ") orelse return error.InvalidExpression;
-    const low_str = stripTypeName(std.mem.trim(u8, rest[0..and_idx], &std.ascii.whitespace));
-    const high_str = stripTypeName(std.mem.trim(u8, rest[and_idx + 5 ..], &std.ascii.whitespace));
+    const low_str = stripTypeName(stripParens(std.mem.trim(u8, rest[0..and_idx], &std.ascii.whitespace)));
+    const high_str = stripTypeName(stripParens(std.mem.trim(u8, rest[and_idx + 5 ..], &std.ascii.whitespace)));
     // ponytail: bounds are literals or columns; "x BETWEEN y + 1 AND 9" would
     // need the two comparisons parsed apart.
     if (isArithSide(low_str) or isArithSide(high_str)) return error.ArithmeticExpressionsNotSupported;
@@ -2027,7 +2054,7 @@ fn parseArithComparison(allocator: Allocator, lhs: []const u8, rhs: []const u8, 
 }
 
 fn parseComparison(allocator: Allocator, input: []const u8, op_str: []const u8, op_idx: usize) !Expression {
-    const column_part = std.mem.trim(u8, input[0..op_idx], &std.ascii.whitespace);
+    const column_part = stripParens(std.mem.trim(u8, input[0..op_idx], &std.ascii.whitespace));
     const value_part = stripTypeName(stripParens(std.mem.trim(u8, input[op_idx + op_str.len ..], &std.ascii.whitespace)));
 
     const operator = Operator.fromString(op_str) orelse return error.InvalidOperator;

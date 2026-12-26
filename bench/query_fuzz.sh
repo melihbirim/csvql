@@ -474,6 +474,34 @@ awk -v tmp="$TMP" '
 # bash-loop overhead, not query execution, was the dominant cost once the
 # DuckDB side was batched (measured: ~50ms/query wall time against ~5ms
 # actual csvql runtime).
+#
+# SQL over several lines, or with tabs, is the same query. The templates only
+# ever put one space between words, which is how `ORDER  BY` came to be
+# ignored without this suite noticing. So two of every three queries run with
+# the spaces outside their quotes as line breaks or as tabs.
+layout_name() {
+  case $(($1 % 3)) in
+    1) echo "spaces as line breaks" ;;
+    2) echo "spaces as tabs" ;;
+    *) echo "as printed" ;;
+  esac
+}
+lay_out() { # sql, query number -> LAID_OUT
+  local rest="$1'" gap=" " quoted=0 part
+  case $(($2 % 3)) in
+    1) gap=$'\n' ;;
+    2) gap=$'\t ' ;;
+  esac
+  LAID_OUT=""
+  while [[ -n "$rest" ]]; do
+    part="${rest%%\'*}"
+    rest="${rest#*\'}"
+    if [[ $quoted -eq 0 ]]; then part="${part// /$gap}"; fi
+    LAID_OUT+="$part'"
+    quoted=$((1 - quoted))
+  done
+  LAID_OUT="${LAID_OUT%\'}"
+}
 total=0
 mkdir -p "$REGRESSIONS_DIR"
 : > "$TMP/csvql_failures.tsv"
@@ -481,7 +509,8 @@ i=0
 while IFS=$'\t' read -r kind csvql_sql duck_sql; do
   i=$((i + 1))
   total=$((total + 1))
-  "$CSVQL" "$csvql_sql" > "$TMP/csvql_${i}.txt" 2> "$TMP/csvql_err_${i}.txt"
+  lay_out "$csvql_sql" "$i"
+  "$CSVQL" "$LAID_OUT" > "$TMP/csvql_${i}.txt" 2> "$TMP/csvql_err_${i}.txt"
   csvql_rc=$?
   if [[ $csvql_rc -ne 0 ]]; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$i" "$kind" "$csvql_sql" "$duck_sql" "$csvql_rc" >> "$TMP/csvql_failures.tsv"
@@ -496,7 +525,7 @@ failed=0
 # a "DuckDB disagreed" case).
 if [[ -s "$TMP/csvql_failures.tsv" ]]; then
   while IFS=$'\t' read -r i kind csvql_sql duck_sql csvql_rc; do
-    echo "[seed=$SEED q=$i] csvql exited $csvql_rc: $csvql_sql"
+    echo "[seed=$SEED q=$i] csvql exited $csvql_rc ($(layout_name "$i")): $csvql_sql"
     sed 's/^/  /' "$TMP/csvql_err_${i}.txt"
     dump_path="$REGRESSIONS_DIR/seed${SEED}_q${i}_${kind}.txt"
     {
@@ -604,7 +633,7 @@ awk -v tmp="$TMP" -v total="$total" -v queries_file="$QUERIES_FILE" -v failtsv="
 if [[ -s "$MISMATCH_REPORT" ]]; then
   while IFS=$'\t' read -r i kind csvql_sql duck_sql; do
     echo "[seed=$SEED q=$i] MISMATCH ($kind):"
-    echo "  csvql: $csvql_sql"
+    echo "  csvql: $csvql_sql ($(layout_name "$i"))"
     echo "  duck:  $duck_sql"
     head -20 "$TMP/dump_${i}.txt" | tail -n +4 | sed 's/^/    /'
     dump_path="$REGRESSIONS_DIR/seed${SEED}_q${i}_${kind}.txt"
