@@ -330,12 +330,25 @@ pub fn build(b: *std.Build) void {
         "install", // Claude Desktop config merge preserves other keys
         "audit", // audit log
         "scalar", // COALESCE multi-arg, etc.
+        "aggregation", // names and arguments of aggregates
         "arith", // price * qty, SUM(price * qty)
         "xlsx", // zip, shared strings, date serials
         "bulk_csv", // TooManyColumns, etc.
         "simd", // parseIntFast, stringsEqualFast, parseCSVFields
         "arena_buffer", // grow/realloc, JSON escaping
         "chain", // lists that grow without moving
+        "datetime", // dates and times
+        "distinct_rows", // SELECT DISTINCT
+        "fast_count", // COUNT(*) without splitting fields
+        "group_table", // the hash table of GROUP BY
+        "join_index", // the hash index of JOIN
+        "memfile", // scratch files kept in memory
+        "parallel_mmap", // chunks for the workers
+        "row_index", // where each record starts
+        "row_sort", // ORDER BY over whole rows
+        "sql_text", // quotes, spaces and comments in SQL
+        "text_code", // numbers that sort as texts do
+        "text_columns", // which columns are text
         "file_map", // mmap on POSIX, MapViewOfFile on Windows
     }) |name| {
         const t = b.addTest(.{

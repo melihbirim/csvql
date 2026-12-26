@@ -9592,6 +9592,45 @@ test "COALESCE: returns fallback for empty field" {
     try std.testing.expect(std.mem.containsAtLeast(u8, data, 1, "Bob"));
 }
 
+test "a query over several lines, with tabs, comments or no space around a bracket, is the same query" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "k,v,w\na,1,5\nb,2.55,6\na,4,7\nc,0,8\n";
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        .{ .sql = "SELECT k, v FROM '{s}' WHERE v > 1 AND w < 8 ORDER  BY v\tDESC", .want = "k,v\na,4\nb,2.55\n" },
+        .{ .sql = "SELECT k, v\nFROM '{s}'\nWHERE v > 1\n  AND (k = 'a'\n   OR k = 'b')", .want = "k,v\nb,2.55\na,4\n" },
+        .{ .sql = "-- by key, FROM 'x\nSELECT k, -- the key\n  COUNT(*)\tAS n, /* total */ SUM(v)\nAS s\nFROM '{s}'\nGROUP\nBY k\nHAVING COUNT(*)\n> 1", .want = "k,n,s\na,2,5\n" },
+        .{ .sql = "SELECT k FROM'{s}'WHERE(k='a'OR k='b')AND NOT(v<2)ORDER BY v DESC", .want = "k\na\nb\n" },
+        .{ .sql = "SELECT k FROM '{s}' WHERE k\nNOT\nIN('a','b')", .want = "k\nc\n" },
+        .{ .sql = "SELECT CASE\nWHEN v > 1\nTHEN'x  y'\nELSE'n'\nEND\nAS c FROM '{s}' WHERE k = 'a'", .want = "c\nn\nx  y\n" },
+        // Parentheses around one value or name.
+        .{ .sql = "SELECT v FROM '{s}' WHERE v BETWEEN (1) AND (3)", .want = "v\n1\n2.55\n" },
+        .{ .sql = "SELECT v FROM '{s}' WHERE (v) NOT BETWEEN (1) AND (3) AND (w) = (8)", .want = "v\n0\n" },
+        // ORDER BY: a key with a comma in it, and one that is selected.
+        .{ .sql = "SELECT k, ROUND(AVG(v), 1) AS r FROM '{s}' GROUP BY k ORDER BY round( AVG(v),1 ) DESC", .want = "k,r\nb,2.6\na,2.5\nc,0.0\n" },
+        .{ .sql = "SELECT k, v*2 AS d FROM '{s}' ORDER BY v * 2 DESC LIMIT 2", .want = "k,d\na,8\nb,5.1\n" },
+        .{ .sql = "SELECT UPPER(k) AS u, v FROM '{s}' ORDER BY UPPER(k), v DESC", .want = "u,v\nA,4\nA,1\nB,2.55\nC,0\n" },
+    };
+    for (cases) |c| {
+        const out = try runQueryForTest(allocator, &tmp, data, c.sql);
+        defer allocator.free(out);
+        std.testing.expectEqualStrings(c.want, out) catch |e| {
+            std.debug.print("{s}\n", .{c.sql});
+            return e;
+        };
+    }
+}
+
+test "CAST AS INTEGER keeps every digit, and what is past 64 bits as it is" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try runQueryForTest(allocator, &tmp, "v\n9007199254740993\n-9223372036854775808\n99999999999999999999\n0042\n1.5e1\ninf\nnan\n", "SELECT CAST(v AS BIGINT) AS i FROM '{s}'");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("i\n9007199254740993\n-9223372036854775808\n99999999999999999999\n42\n15\ninf\nnan\n", out);
+}
+
 test "CAST AS INT: truncates float to integer" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

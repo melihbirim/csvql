@@ -1283,9 +1283,14 @@ pub fn eval(spec: ScalarSpec, record: []const []const u8, arena: Allocator) []co
         },
         .cast_int => |cidx| {
             const v = field(record, cidx);
-            const n = std.fmt.parseFloat(f64, v) catch return v;
+            const n = std.fmt.parseInt(i64, v, 10) catch n: {
+                const f = std.fmt.parseFloat(f64, v) catch return v;
+                // Past 64 bits, infinite or not a number: as it is.
+                if (!(@abs(f) < 0x1p63)) return v;
+                break :n @as(i64, @intFromFloat(f));
+            };
             const buf = arena.alloc(u8, 32) catch return v;
-            return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(n))}) catch v;
+            return std.fmt.bufPrint(buf, "{d}", .{n}) catch v;
         },
         .cast_float => |cidx| {
             const v = field(record, cidx);
