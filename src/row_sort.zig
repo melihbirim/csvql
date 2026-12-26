@@ -209,6 +209,18 @@ pub const Row = struct {
         return .{ .v = std.mem.readInt(u64, p[0..8], .little), .ok = p[8] & 1 != 0, .exact = p[8] & 2 != 0 };
     }
 
+    /// Whether a row whose first key is the value `v` surely sorts after this one.
+    pub fn firstKeyBefore(self: Row, keys: []const Key, v: []const u8) bool {
+        const f = fastKey(keys[0], v);
+        return f.ok and self.prefix(0).ok and f.v > self.prefix(0).v;
+    }
+
+    /// firstKeyBefore for a value whose text is that of the finite number `v`.
+    pub fn firstKeyBeforeNumber(self: Row, keys: []const Key, v: f64) bool {
+        if (keys[0].text or !self.prefix(0).ok) return false;
+        return fast_sort.multiKeyValue(v, keys[0].order == .desc) > self.prefix(0).v;
+    }
+
     /// Key `i`'s value, written to `buf` if only its code holds it.
     pub fn key(self: Row, keys: []const Key, i: usize, buf: *KeyText) []const u8 {
         if (i < fast_keys) {
@@ -600,8 +612,7 @@ pub const Keeper = struct {
     /// Whether a row whose first key is `v` is surely not among the first `k`.
     pub fn past(self: *const Keeper, v: []const u8) bool {
         const w = self.worst orelse return false;
-        const f = Row.fastKey(self.keys[0], v);
-        return f.ok and w.prefix(0).ok and f.v > w.prefix(0).v;
+        return w.firstKeyBefore(self.keys, v);
     }
 
     /// Row.initRest's arguments.

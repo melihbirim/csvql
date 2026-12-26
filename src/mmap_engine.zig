@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
 const parser = @import("parser.zig");
+const scalar = @import("scalar.zig");
 const csv = @import("csv.zig");
 const text_columns = @import("text_columns.zig");
 const fast_sort = @import("fast_sort.zig");
@@ -145,51 +146,20 @@ pub fn executeMapped(
         _ = try column_map.getOrPutValue(lower_name, idx); // first occurrence of a duplicate header name wins (#102)
     }
 
-    // Determine output columns
-    var output_indices = std.ArrayList(usize){};
-    defer output_indices.deinit(allocator);
-
-    if (query.all_columns) {
-        for (0..header_names.len) |idx| {
-            try output_indices.append(allocator, idx);
-        }
-    } else {
-        for (query.columns) |col| {
-            // Strip AS alias: "name AS n" → look up "name", output as "n"
-            const expr_part = if (std.ascii.indexOfIgnoreCase(col, " as ")) |as_idx|
-                std.mem.trim(u8, col[0..as_idx], &std.ascii.whitespace)
-            else
-                col;
-            const lower_col = try allocator.alloc(u8, expr_part.len);
-            defer allocator.free(lower_col);
-            _ = std.ascii.lowerString(lower_col, expr_part);
-            const idx = column_map.get(lower_col) orelse return error.ColumnNotFound;
-            try output_indices.append(allocator, idx);
-        }
-    }
+    var output_arena = std.heap.ArenaAllocator.init(allocator);
+    defer output_arena.deinit();
+    const output = try scalar.OutputColumns.init(output_arena.allocator(), query, header_names, column_map);
+    const output_indices = try output_arena.allocator().alloc(usize, output.specs.len);
+    for (output.specs, output_indices) |spec, *idx| switch (spec) {
+        .column => |c| idx.* = c,
+        .scalar => return error.ColumnNotFound, // functions go to the other engines (engine.executeOnFile)
+    };
 
     // Write output header
     var writer = csv.RecordWriter.init(output_file, opts);
     defer writer.deinit();
 
-    var output_header = std.ArrayList([]const u8){};
-    defer output_header.deinit(allocator);
-
-    if (query.all_columns) {
-        for (output_indices.items) |idx| {
-            try output_header.append(allocator, std.mem.trim(u8, header_names[idx], " \t\r\n")); // trim header whitespace (#101)
-        }
-    } else {
-        for (query.columns) |col| {
-            // Use alias as the output column name when present
-            const out_name = if (std.ascii.indexOfIgnoreCase(col, " as ")) |as_idx|
-                std.mem.trim(u8, col[as_idx + 4 ..], &std.ascii.whitespace)
-            else
-                col;
-            try output_header.append(allocator, out_name);
-        }
-    }
-    try writer.writeHeader(output_header.items, opts.no_header);
+    try writer.writeHeader(output.names, opts.no_header);
 
     if (query.where_expr) |we| try parser.validateWhereExprColumns(we, lower_header);
 
@@ -230,13 +200,13 @@ pub fn executeMapped(
 
         // Positional ORDER BY: "ORDER BY 1" → position 0 in output
         const pos_num = std.fmt.parseInt(usize, order_by.column, 10) catch 0;
-        if (pos_num >= 1 and pos_num <= output_header.items.len) {
+        if (pos_num >= 1 and pos_num <= output.names.len) {
             order_by_col_idx = pos_num - 1;
         }
 
         if (order_by_col_idx == null) {
             // Match against output header (supports AS aliases)
-            for (output_header.items, 0..) |hdr, pos| {
+            for (output.names, 0..) |hdr, pos| {
                 const lower_hdr = try allocator.alloc(u8, hdr.len);
                 defer allocator.free(lower_hdr);
                 _ = std.ascii.lowerString(lower_hdr, hdr);
@@ -249,7 +219,7 @@ pub fn executeMapped(
 
         if (order_by_col_idx == null) {
             // Fall back to raw column name match
-            for (output_indices.items, 0..) |out_idx, pos| {
+            for (output_indices, 0..) |out_idx, pos| {
                 if (out_idx < lower_header.len) {
                     if (std.mem.eql(u8, lower_header[out_idx], order_by.column)) {
                         order_by_col_idx = pos;
@@ -270,7 +240,7 @@ pub fn executeMapped(
         if (order_by_col_idx == null and order_by_raw_idx == null) {
             return error.OrderByColumnNotFound;
         }
-        const raw = if (order_by_col_idx) |oi| output_indices.items[oi] else order_by_raw_idx.?;
+        const raw = if (order_by_col_idx) |oi| output_indices[oi] else order_by_raw_idx.?;
         sort_text = text_columns.isText(allocator, data, hinfo.data_start, opts, opts.text_scope, raw);
         sort_src = raw;
     }
@@ -279,7 +249,7 @@ pub fn executeMapped(
     defer distinct.deinit();
 
     // Pre-allocate output row buffer (reused across all rows)
-    var output_row = try allocator.alloc([]const u8, output_indices.items.len);
+    var output_row = try allocator.alloc([]const u8, output_indices.len);
     defer allocator.free(output_row);
 
     var splitter = simd.FieldSplitter.init(allocator);
@@ -402,7 +372,7 @@ pub fn executeMapped(
             }
 
             // Project output columns (reuse pre-allocated output_row)
-            for (output_indices.items, 0..) |idx, i| {
+            for (output_indices, 0..) |idx, i| {
                 output_row[i] = if (idx < fields.len) fields[idx] else "";
             }
 
@@ -417,7 +387,7 @@ pub fn executeMapped(
                     break :blk if (ri < fields.len) fields[ri] else "";
                 };
                 if (!sort_text and text_columns.lateText(opts, opts.text_scope, sort_src, sort_val)) return error.LateTextColumn;
-                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output_header.items, sort_val, sort_text);
+                try appendSortEntry(&(arena.?), entries, allocator, opts.format, opts.delimiter, output_row, output.names, sort_val, sort_text);
                 rows_written += 1;
             } else {
                 if (query.limit == 0) break; // stop before the first write (#111)
