@@ -98,6 +98,8 @@ const help_text =
     \\  --max-join-rows <N>     Refuse a JOIN that produces more than N rows (0 = no cap).
     \\                          Default: no cap on the CLI, 10000000 with --mcp
     \\  --audit <file>          Append a JSONL record per query (timestamp, SQL) for compliance
+    \\  --spill-dir <dir>       Let a full ORDER BY write its sorted runs to a nameless file
+    \\                          in <dir>, to sort in less memory. Off unless given
     \\  install                 Register csvql as an MCP server in Claude (Code + Desktop),
     \\                          no manual config. Claude Desktop gets --root set to the
     \\                          current folder (or --root <dir>). Add --print to dry-run.
@@ -175,6 +177,7 @@ pub fn main() !void {
     var roots_list = std.ArrayList([]const u8){};
     defer roots_list.deinit(allocator);
     var audit_path: ?[]const u8 = null;
+    var spill_dir: ?[]const u8 = null;
     var max_join_rows: ?u64 = null;
     var deny_list = std.ArrayList([]const u8){};
     defer deny_list.deinit(allocator);
@@ -215,8 +218,30 @@ pub fn main() !void {
                     std.process.exit(2);
                 }
                 audit_path = v;
+            } else if (flagValue(args, &i, "--spill-dir")) |v| {
+                if (v.len == 0) {
+                    try stderr_file.writeAll("error: --spill-dir requires a directory argument\n");
+                    std.process.exit(2);
+                }
+                spill_dir = v;
             }
         }
+    }
+    if (spill_dir) |dir| {
+        if (builtin.os.tag == .windows) {
+            try stderr_file.writeAll("error: --spill-dir is not supported on Windows\n");
+            std.process.exit(2);
+        }
+        var d = std.fs.cwd().openDir(dir, .{}) catch {
+            try stderr_file.writeAll("error: --spill-dir is not a directory that can be opened\n");
+            std.process.exit(2);
+        };
+        d.close();
+        // Held to --root as -o is: a sort's rows are the file's data.
+        engine.ensurePathAllowed(allocator, dir, roots_list.items) catch {
+            try stderr_file.writeAll("error: --spill-dir is outside the allowed --root\n");
+            std.process.exit(2);
+        };
     }
     const roots = roots_list.items;
     const deny_columns = deny_list.items;
@@ -270,7 +295,7 @@ pub fn main() !void {
     }
 
     // Strip --no-header / -d / --delimiter flags; collect remainder for query parsing.
-    var opts = options_mod.Options{ .roots = roots, .audit_path = audit_path, .deny_columns = deny_columns, .max_join_rows = max_join_rows orelse 0 };
+    var opts = options_mod.Options{ .roots = roots, .audit_path = audit_path, .spill_dir = spill_dir, .deny_columns = deny_columns, .max_join_rows = max_join_rows orelse 0 };
     var output_path: ?[]const u8 = null;
     var clean_args = try std.ArrayList([]const u8).initCapacity(allocator, args.len);
     defer clean_args.deinit(allocator);
@@ -314,9 +339,9 @@ pub fn main() !void {
                 std.process.exit(1);
             }
             opts.delimiter = parseDelimiter(args[i]);
-        } else if (std.mem.eql(u8, arg, "--root") or std.mem.eql(u8, arg, "--audit") or std.mem.eql(u8, arg, "--deny-columns") or std.mem.eql(u8, arg, "--max-join-rows")) {
+        } else if (std.mem.eql(u8, arg, "--root") or std.mem.eql(u8, arg, "--audit") or std.mem.eql(u8, arg, "--spill-dir") or std.mem.eql(u8, arg, "--deny-columns") or std.mem.eql(u8, arg, "--max-join-rows")) {
             i += 1; // value already parsed into opts above; skip it here
-        } else if (std.mem.startsWith(u8, arg, "--root=") or std.mem.startsWith(u8, arg, "--audit=") or std.mem.startsWith(u8, arg, "--deny-columns=") or std.mem.startsWith(u8, arg, "--max-join-rows=")) {
+        } else if (std.mem.startsWith(u8, arg, "--root=") or std.mem.startsWith(u8, arg, "--audit=") or std.mem.startsWith(u8, arg, "--spill-dir=") or std.mem.startsWith(u8, arg, "--deny-columns=") or std.mem.startsWith(u8, arg, "--max-join-rows=")) {
             // parsed above
         } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
             i += 1;
@@ -680,7 +705,7 @@ fn getTerminalWidth() usize {
 /// non-empty count, and empty count.  Also prints a summary header line.
 /// True if `tok` appears anywhere in args[1..].
 /// Flags that consume the next argument as their value.
-const value_flags = [_][]const u8{ "--threads", "-d", "--delimiter", "--root", "--audit", "--deny-columns", "--max-join-rows", "-o", "--output", "--schema", "-schema", "-s" };
+const value_flags = [_][]const u8{ "--threads", "-d", "--delimiter", "--root", "--audit", "--spill-dir", "--deny-columns", "--max-join-rows", "-o", "--output", "--schema", "-schema", "-s" };
 /// Flags that stand alone.
 const bare_flags = [_][]const u8{ "--no-header", "--json", "--jsonl", "--table", "--wrap", "--no-input-header", "--no-table", "--markdown", "--strict", "--mcp", "--version", "-v", "--help", "-h", "--print" };
 
@@ -700,7 +725,7 @@ fn unknownFlag(args: anytype) ?[]const u8 {
         if (inList(&value_flags, a)) {
             i += 1;
         } else if (inList(&bare_flags, a) or
-            std.mem.startsWith(u8, a, "--root=") or std.mem.startsWith(u8, a, "--audit=") or
+            std.mem.startsWith(u8, a, "--root=") or std.mem.startsWith(u8, a, "--audit=") or std.mem.startsWith(u8, a, "--spill-dir=") or
             std.mem.startsWith(u8, a, "--deny-columns=") or std.mem.startsWith(u8, a, "--max-join-rows=") or std.mem.startsWith(u8, a, "--schema="))
         {
             continue;

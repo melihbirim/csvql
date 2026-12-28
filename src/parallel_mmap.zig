@@ -233,7 +233,89 @@ const SortWorkerContext = struct {
     /// Row sort (rowSort): keep each row that passes WHERE here, not as an
     /// entry, and sort them when the chunk is done.
     row_run: ?*RowRun = null,
+    /// --spill-dir: where this worker writes its entries, a sorted run at a
+    /// time, once it holds `spill_words` words of them (0: it keeps them).
+    spill: ?*Spill = null,
+    spill_words: usize = 0,
+    /// Runs this worker may write: the merge takes 256 from all of them.
+    spill_max_runs: usize = 0,
+    spilled: std.ArrayListUnmanaged(Spill.Run) = .{},
+    spill_scratch: std.ArrayListUnmanaged(u64) = .{},
 };
+
+/// `--spill-dir`: the sorted runs of a full sort, in one file that every
+/// worker writes and that has no name once it is open. A sort of 28M rows
+/// held 1.3 GB of entries; written here a run at a time they are read back
+/// by the merge as a mapped file, whose pages are given back as it goes.
+/// Nothing is written unless the flag names the directory (SECURITY.md).
+const Spill = struct {
+    file: std.fs.File,
+    /// Bytes given out: a worker takes its run's place with one add.
+    end: std.atomic.Value(u64) = .init(0),
+
+    const Run = struct { at: u64, words: usize };
+
+    /// Bytes of entries all the workers hold between them, half as each
+    /// one's entries and half as the scratch its sort needs.
+    // ponytail: fixed budget, a flag for it when someone needs another
+    const budget: usize = if (builtin.is_test) 64 << 10 else 256 << 20;
+
+    fn open(dir_path: ?[]const u8) !?Spill {
+        const path = dir_path orelse return null;
+        if (comptime builtin.os.tag == .windows) return null;
+        var dir = try std.fs.cwd().openDir(path, .{});
+        defer dir.close();
+        var name_buf: [40]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "csvql-sort-{x}.tmp", .{std.crypto.random.int(u64)});
+        const file = try dir.createFile(name, .{ .read = true, .exclusive = true, .mode = 0o600 });
+        // No name from here on: the file goes when it is closed, also when
+        // the process is killed.
+        dir.deleteFile(name) catch {};
+        return .{ .file = file };
+    }
+
+    /// Words a worker holds before it writes a run of `stride` words a row.
+    fn runWords(stride: usize, workers: usize) usize {
+        const rows = budget / 2 / 8 / workers / stride;
+        return @max(rows, 64) * stride;
+    }
+};
+
+/// Sort the worker's entries as one run and write it to the spill file.
+fn spillRun(ctx: *SortWorkerContext) !void {
+    switch (ctx.multi_cols.len) {
+        inline 1...max_multi_keys => |K| switch (ctx.payload_words) {
+            inline 0, out_of_line_words, 2, 3, 4 => |W| {
+                const E = fast_sort.MultiKeyEntry(K, W);
+                const items = multiEntries(E, ctx.multi.items);
+                if (K == 1) {
+                    // Radix is stable, so ties keep file order.
+                    try ctx.spill_scratch.resize(ctx.allocator, ctx.multi.items.len);
+                    fast_sort.radixSortFirstKeyScratch(E, items, multiEntries(E, ctx.spill_scratch.items));
+                } else {
+                    std.sort.pdq(E, items, {}, E.lessThanThenLoc);
+                }
+            },
+            else => unreachable,
+        },
+        else => unreachable,
+    }
+    const spill = ctx.spill.?;
+    const bytes = std.mem.sliceAsBytes(ctx.multi.items);
+    const at = spill.end.fetchAdd(bytes.len, .monotonic);
+    try spill.file.pwriteAll(bytes, at);
+    try ctx.spilled.append(ctx.allocator, .{ .at = at, .words = ctx.multi.items.len });
+    ctx.multi.clearRetainingCapacity();
+    // The merge takes a fixed count of runs, so a worker's runs grow as it
+    // writes more of them, and its last allowed one takes all that is left.
+    // ponytail: memory then grows with the file, slowly; a second merge pass would keep it flat
+    const n = ctx.spilled.items.len;
+    if (n + 1 >= ctx.spill_max_runs) {
+        ctx.spill_words = 0;
+    } else if (n % @max(1, ctx.spill_max_runs / 4) == 0) {
+        ctx.spill_words *= 2;
+    }
+}
 
 /// One ORDER BY key of rowSort: its raw column and how it sorts.
 const RawKey = struct {
@@ -923,13 +1005,16 @@ fn writeMergedParallel(
     total: usize,
     window: row_sort.Window,
     data: []const u8,
+    /// The mapped spill file the runs are in, if any: its pages are given
+    /// back after each round of parts, which read on from where it stopped.
+    spilled: []const u8,
     output_indices: []const usize,
     num_threads: usize,
     delimiter: u8,
     writer: *csv.RecordWriter,
 ) !void {
     const parts = @max(num_threads, total / merge_part_rows);
-    const plan = try fast_sort.planMergeMulti(E, allocator, runs, parts);
+    const plan = try fast_sort.planMergeMultiMapped(E, allocator, runs, parts, spilled);
     defer plan.deinit(allocator);
 
     const Worker = struct {
@@ -1003,6 +1088,7 @@ fn writeMergedParallel(
             if (w.out.err) |e| return e;
             try writer.writeChunk(w.out.buf.items);
         }
+        file_map.releaseRange(spilled, 0, spilled.len);
     }
 }
 
@@ -1246,7 +1332,14 @@ fn multiKeySortK(
     for (record_arenas) |*a| a.* = .{ .arena = std.heap.ArenaAllocator.init(allocator) };
     defer for (record_arenas) |*a| a.arena.deinit();
     var spawned: usize = 0;
-    defer for (contexts[0..spawned]) |*c| c.multi.deinit(allocator);
+    defer for (contexts[0..spawned]) |*c| {
+        c.multi.deinit(allocator);
+        c.spilled.deinit(allocator);
+        c.spill_scratch.deinit(allocator);
+    };
+    // A LIMIT's heap is small already; only a sort of every row spills.
+    var spill: ?Spill = if (top == null) try Spill.open(opts.spill_dir) else null;
+    defer if (spill) |*s| s.file.close();
     for (0..num_threads) |i| {
         contexts[i] = SortWorkerContext{
             .data = data,
@@ -1267,6 +1360,9 @@ fn multiKeySortK(
             .output_indices = output_indices,
             .num_workers = num_threads,
             .multi_topk = top,
+            .spill = if (spill) |*s| s else null,
+            .spill_words = if (spill != null) Spill.runWords(K + 1 + W, num_threads) else 0,
+            .spill_max_runs = @max(2, 256 / num_threads) - 1,
         };
         threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&contexts[i]}) catch |err| {
             failed.store(true, .monotonic); // stops the workers already running
@@ -1283,11 +1379,23 @@ fn multiKeySortK(
     try late.finish(opts);
 
     var total: usize = 0;
-    for (contexts) |c| total += c.multi.items.len / (K + 1 + W);
+    for (contexts) |c| {
+        total += c.multi.items.len / (K + 1 + W);
+        for (c.spilled.items) |r| total += r.words / (K + 1 + W);
+    }
+
+    // The spilled runs, read as a mapped file: a run is a slice of it.
+    const spilled: []const u8 = if (spill) |*s| try file_map.map(s.file, s.end.load(.monotonic)) else &.{};
+    defer file_map.unmap(spilled);
 
     var runs_list: std.ArrayListUnmanaged([]const Entry) = .{};
     defer runs_list.deinit(allocator);
     for (contexts) |c| {
+        // In the order written, which is file order.
+        for (c.spilled.items) |r| {
+            const run: []align(1) const Entry = std.mem.bytesAsSlice(Entry, spilled[r.at..][0 .. r.words * 8]);
+            try runs_list.append(allocator, @alignCast(run));
+        }
         const items = multiEntries(Entry, c.multi.items);
         // A one-key worker sorted its run in pieces; each is a run here,
         // in order, so the merge stays in file order.
@@ -1300,7 +1408,7 @@ fn multiKeySortK(
     if (top == null) {
         // Full sort: merge part by part straight into the output, so the
         // whole merged copy of the entries is never built.
-        return writeMergedParallel(Entry, allocator, runs, total, window, data, output_indices, num_threads, opts.delimiter, writer);
+        return writeMergedParallel(Entry, allocator, runs, total, window, data, spilled, output_indices, num_threads, opts.delimiter, writer);
     }
 
     const merged = try allocator.alloc(Entry, total);
@@ -1338,6 +1446,15 @@ fn sortWorkerThread(ctx: *SortWorkerContext) void {
     if (ctx.row_run) |run| {
         // Rows equal on every key keep file order in the chunk (seq).
         row_sort.Row.sort(run.keys, run.rows.items);
+        return;
+    }
+    if (ctx.spilled.items.len > 0) {
+        // What is left is one more run in the file: the merge holds none.
+        if (ctx.multi.items.len > 0 and !ctx.compact_failed.load(.monotonic)) spillRun(ctx) catch |err| {
+            ctx.err = err;
+        };
+        ctx.multi.clearAndFree(ctx.allocator);
+        ctx.spill_scratch.clearAndFree(ctx.allocator);
         return;
     }
     // Each worker sorts its own entries, so the sort runs on every core and
@@ -1925,6 +2042,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                         try multiHeapOffer(ctx.allocator, &ctx.multi, row[0..stride], cap);
                     } else {
                         try ctx.multi.appendSlice(ctx.allocator, row[0..stride]);
+                        if (ctx.spill_words != 0 and ctx.multi.items.len >= ctx.spill_words) try spillRun(ctx);
                     }
                 }
                 if (ctx.multi.items.len % 65536 < ctx.multi_cols.len + 1 and ctx.compact_failed.load(.monotonic)) return;

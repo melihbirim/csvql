@@ -14370,3 +14370,42 @@ test "CURRENT_DATE needs no parentheses in a file of any size" {
         try std.testing.expectEqualStrings("id,CURRENT_DATE\n0,2026-03-05\n1,2026-03-05\n", got);
     }
 }
+
+test "--spill-dir: a sort through spilled runs writes what it writes without them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(allocator);
+    try data.appendSlice(allocator, "id,k,m,name\n");
+    // k and m tie often, so the order of equal rows is checked too; a few
+    // names are too long for an entry to carry.
+    // Big enough that the sort runs on the parallel engine and spills.
+    for (0..150_000) |i| {
+        try data.print(allocator, "{d},{d},{d},n{d}{s}\n", .{ i, (i * 7919) % 500, (i * 104729) % 37, i % 91, if (i % 4001 == 0) "-a-name-far-too-long-for-an-entry-to-hold" else "" });
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "input.csv", .data = data.items });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buf);
+    for ([_][]const u8{
+        "SELECT id, k FROM '{s}' ORDER BY k",
+        "SELECT name, k FROM '{s}' ORDER BY k DESC",
+        "SELECT * FROM '{s}' ORDER BY m DESC, k",
+        "SELECT id FROM '{s}' WHERE m > 3 ORDER BY k, m DESC",
+        "SELECT id, name FROM '{s}' ORDER BY k LIMIT 30000 OFFSET 25000",
+        "SELECT id FROM '{s}' ORDER BY k LIMIT 7",
+    }) |sql| for ([_]usize{ 1, 3 }) |threads| {
+        errdefer std.debug.print("query: {s}, threads: {d}\n", .{ sql, threads });
+        const want = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads });
+        defer allocator.free(want);
+        const got = try runLargeQueryForTest(allocator, &tmp, sql, .{ .threads = threads, .spill_dir = dir });
+        defer allocator.free(got);
+        try std.testing.expect(std.mem.eql(u8, want, got));
+    };
+    // The file of runs has no name: the directory holds what it held.
+    var it = tmp.dir.iterate();
+    var entries: usize = 0;
+    while (try it.next()) |_| entries += 1;
+    try std.testing.expectEqual(@as(usize, 2), entries); // input.csv, output.csv
+}
