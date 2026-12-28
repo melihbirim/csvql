@@ -75,9 +75,57 @@ pub fn releaseRange(data: []const u8, from: usize, to: usize) void {
     const hi = std.mem.alignBackward(usize, base + @min(to, data.len), page);
     if (hi > lo) {
         const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(lo);
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (remapped.release(ptr, hi - lo)) return;
+        }
         std.posix.madvise(ptr, hi - lo, std.posix.MADV.DONTNEED) catch {};
     }
 }
+
+/// macOS keeps a mapped file's pages in the process's resident memory after
+/// madvise(DONTNEED): a 1 GB scan still peaked at 1 GB. Mapping the same part
+/// of the file again over its own addresses does give them back (33 MB), and
+/// unlike msync(MS_INVALIDATE) leaves them in the OS cache, so the next read
+/// of the file is as fast. That needs the file, which `map` keeps open here.
+const remapped = struct {
+    const Mapping = struct { base: usize = 0, len: usize = 0, fd: std.posix.fd_t = -1 };
+    // ponytail: a fixed table under one lock, a map past 16 open files falls back to madvise
+    var table: [16]Mapping = @splat(.{});
+    var lock: std.Thread.Mutex = .{};
+
+    fn add(data: []const u8, fd: std.posix.fd_t) void {
+        const own = std.posix.dup(fd) catch return;
+        lock.lock();
+        defer lock.unlock();
+        for (&table) |*m| if (m.len == 0) {
+            m.* = .{ .base = @intFromPtr(data.ptr), .len = data.len, .fd = own };
+            return;
+        };
+        std.posix.close(own);
+    }
+
+    fn remove(data: []const u8) void {
+        lock.lock();
+        defer lock.unlock();
+        for (&table) |*m| if (m.len != 0 and m.base == @intFromPtr(data.ptr)) {
+            std.posix.close(m.fd);
+            m.* = .{};
+            return;
+        };
+    }
+
+    /// False where the pages are of no file kept here, or it could not be done.
+    fn release(ptr: [*]align(std.heap.page_size_min) u8, len: usize) bool {
+        const at = @intFromPtr(ptr);
+        lock.lock();
+        defer lock.unlock();
+        for (table) |m| if (m.len != 0 and at >= m.base and at + len <= m.base + m.len) {
+            _ = std.posix.mmap(ptr, len, std.posix.PROT.READ, .{ .TYPE = .SHARED, .FIXED = true }, m.fd, at - m.base) catch return false;
+            return true;
+        };
+        return false;
+    }
+};
 
 /// Ask for large pages for memory that is read all over: each place in it is
 /// then found with one step less. Only whole pages of 2 MiB in it can be large,
@@ -112,6 +160,7 @@ pub fn map(file: std.fs.File, size: u64) ![]const u8 {
 
     const mapped = try std.posix.mmap(null, len, std.posix.PROT.READ, .{ .TYPE = .SHARED }, file.handle, 0);
     std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
+    if (comptime builtin.os.tag.isDarwin()) remapped.add(mapped, file.handle);
     return mapped;
 }
 
@@ -120,6 +169,7 @@ pub fn unmap(data: []const u8) void {
     if (builtin.os.tag == .windows) {
         _ = win.UnmapViewOfFile(data.ptr);
     } else {
+        if (comptime builtin.os.tag.isDarwin()) remapped.remove(data);
         std.posix.munmap(@alignCast(data));
     }
 }
