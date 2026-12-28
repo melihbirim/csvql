@@ -913,12 +913,38 @@ fn executeFileBased(allocator: Allocator, query: parser.Query, output_file: std.
     try executeOnFile(allocator, query, file, output_file, opts);
 }
 
-/// A SELECT with no aggregate or JOIN over an open file: up to 1 MiB on the
-/// sequential engine, over it on the parallel one, whose workers are fewer than
-/// the cores up to 10 MiB (scanWorkers) and one with `--threads 1`.
+/// A plain LIMIT can stop after a short prefix. Avoid planning chunks and
+/// rendering several 8 MiB pieces before the first one is consumed. Filters,
+/// DISTINCT and sorting may need the entire file even for a one-row result.
+fn shortPrefix(query: parser.Query) bool {
+    if (query.where_expr != null or query.distinct or query.order_by != null) return false;
+    const end = sortLimit(query.offset, query.limit) orelse return false;
+    return end <= 128 * 1024;
+}
+
+test "short prefix includes OFFSET and excludes unbounded scans" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "SELECT * FROM 't.csv' LIMIT 10", true },
+        .{ "SELECT * FROM 't.csv' LIMIT 100001", true },
+        .{ "SELECT id FROM 't.csv' LIMIT 131071 OFFSET 1", true },
+        .{ "SELECT id FROM 't.csv' LIMIT 131071 OFFSET 2", false },
+        .{ "SELECT * FROM 't.csv'", false },
+        .{ "SELECT * FROM 't.csv' LIMIT 1000000", false },
+        .{ "SELECT * FROM 't.csv' WHERE id > 10 LIMIT 1", false },
+        .{ "SELECT DISTINCT id FROM 't.csv' LIMIT 1", false },
+        .{ "SELECT id FROM 't.csv' ORDER BY id LIMIT 1", false },
+    };
+    for (cases) |case| {
+        var query = try parser.parse(std.testing.allocator, case[0]);
+        defer query.deinit();
+        try std.testing.expectEqual(case[1], shortPrefix(query));
+    }
+}
+
+/// Small files and short prefixes use the sequential reader.
 fn executeOnFile(allocator: Allocator, query: parser.Query, file: std.fs.File, output_file: std.fs.File, opts: options_mod.Options) !void {
     const size = (try file.stat()).size;
-    if (size > parallel_min_bytes) {
+    if (size > parallel_min_bytes and !shortPrefix(query)) {
         var worker_opts = opts;
         worker_opts.threads = scanWorkers(options_mod.effectiveThreadCount(opts), size);
         return parallel_mmap.executeParallelMapped(allocator, query, file, output_file, worker_opts);

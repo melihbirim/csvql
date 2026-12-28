@@ -65,6 +65,7 @@ engine.execute(query)
 │                               column or any function of the row)
 ├─ DISTINCT?                 → executeGroupBy (DISTINCT ≡ GROUP BY all output cols)
 │
+├─ short prefix?             → executeSequential
 ├─ file > 1 MiB
 │   └─→ executeParallelMapped       (mmap; a worker per 256 KB up to the cores,
 │                                    every core over 10 MiB, one with --threads 1)
@@ -72,7 +73,9 @@ engine.execute(query)
 └─→ executeSequential               (BulkCsvReader, no mmap, src/engine.zig)
 ```
 
-### Tier 1 — Files up to 1 MiB, and pipes: `executeSequential`
+### Tier 1 — Small files, short prefixes and pipes: `executeSequential`
+
+For a plain file scan without WHERE, ORDER BY or DISTINCT, a LIMIT plus OFFSET of at most 131,072 rows uses the sequential reader even on a large file. This avoids starting workers to read ahead of a short result. Larger windows retain the streaming worker path.
 
 **Entry point:** `src/engine.zig → executeSequential`  
 **Reader:** `BulkCsvReader` (`src/bulk_csv.zig`), a 2 MB buffer filled with `read()`, with no `mmap` call. It grows for a record longer than that.
@@ -120,8 +123,8 @@ A `LIMIT` keeps the best rows in a heap per worker. A full sort keeps a fixed-si
 | any | GROUP BY / DISTINCT | `executeGroupBy` | `src/engine.zig` |
 | any | scalar agg only | `executeScalarAgg` | `src/engine.zig` |
 | any (stdin) | any | `executeStdin` | `src/engine.zig` |
-| ≤ 1 MiB, or a pipe | plain SELECT | `executeSequential` | `src/engine.zig` |
-| > 1 MiB | plain SELECT | `executeParallelMapped` | `src/parallel_mmap.zig` |
+| ≤ 1 MiB, a short prefix, or a pipe | plain SELECT | `executeSequential` | `src/engine.zig` |
+| > 1 MiB | other plain SELECT | `executeParallelMapped` | `src/parallel_mmap.zig` |
 
 ---
 
@@ -1020,12 +1023,12 @@ Result: 457,234 rows output
 ### Scaling with File Size
 
 ```bash
-Files up to 1 MiB, and pipes of any size:
+Files up to 1 MiB, short prefixes and pipes of any size:
   → Sequential BulkCsvReader (src/engine.zig, src/bulk_csv.zig)
   → No mmap overhead, 2 MB buffer
   → ~0.003s for 1 MB
 
-Files over 1 MiB:
+Other scans over 1 MiB:
   → mmap workers (src/parallel_mmap.zig)
   → A worker per 256 KB up to the cores, every core over 10 MiB, one with --threads 1
   → ~0.01s for 10 MB at 12 cores, ~0.23s per 35 MB at 7 cores
