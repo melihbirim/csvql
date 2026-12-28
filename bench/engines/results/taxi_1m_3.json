@@ -1,0 +1,159 @@
+{
+ "limit:10": {
+  "csv:csvql": {
+   "s": 0.005404,
+   "rss": 4767744,
+   "lines": 11,
+   "bytes": 4946
+  },
+  "csv:duckdb": {
+   "s": 0.242787,
+   "rss": 327942144,
+   "lines": 11,
+   "bytes": 5002
+  },
+  "csv:polars": {
+   "s": 0.844308,
+   "rss": 610041856,
+   "lines": 11,
+   "bytes": 4981
+  },
+  "csv:pandas": {
+   "s": 0.005932,
+   "rss": 103366656,
+   "lines": 11,
+   "bytes": 4913
+  },
+  "csv:pyarrow": {
+   "s": 0.104144,
+   "rss": 118276096,
+   "lines": 11,
+   "bytes": 5179
+  },
+  "csv:datafusion": {
+   "s": 0.696098,
+   "rss": 189366272,
+   "lines": 11,
+   "bytes": 5159
+  },
+  "csv:clickhouse": {
+   "s": 1.373875,
+   "rss": 285982720,
+   "lines": 11,
+   "bytes": 5311
+  },
+  "parquet:duckdb": {
+   "s": 0.041872,
+   "rss": 207486976,
+   "lines": 11,
+   "bytes": 5002
+  },
+  "parquet:polars": {
+   "s": 0.015451,
+   "rss": 106823680,
+   "lines": 11,
+   "bytes": 5142
+  },
+  "parquet:pandas": {
+   "s": 0.176507,
+   "rss": 1195769856,
+   "lines": 11,
+   "bytes": 5042
+  },
+  "parquet:pyarrow": {
+   "s": 0.013931,
+   "rss": 125009920,
+   "lines": 11,
+   "bytes": 5440
+  },
+  "parquet:datafusion": {
+   "s": 0.029199,
+   "rss": 143622144,
+   "lines": 11,
+   "bytes": 4948
+  },
+  "parquet:clickhouse": {
+   "s": 0.353458,
+   "rss": 529219584,
+   "lines": 11,
+   "bytes": 5488
+  }
+ },
+ "limit:100000": {
+  "csv:csvql": {
+   "s": 0.152553,
+   "rss": 5783552,
+   "lines": 100001,
+   "bytes": 42372927
+  },
+  "csv:duckdb": {
+   "s": 0.697843,
+   "rss": 442499072,
+   "lines": 100001,
+   "bytes": 43060351
+  },
+  "csv:polars": {
+   "s": 0.873338,
+   "rss": 609976320,
+   "lines": 100001,
+   "bytes": 42924602
+  },
+  "csv:pandas": {
+   "s": 1.60992,
+   "rss": 197885952,
+   "lines": 100001,
+   "bytes": 43271084
+  },
+  "csv:pyarrow": {
+   "error": "pyarrow.lib.ArrowInvalid: In CSV column #18: CSV conversion error to int64: invalid value '0.3'"
+  },
+  "csv:datafusion": {
+   "s": 0.78911,
+   "rss": 376897536,
+   "lines": 100001,
+   "bytes": 43070030
+  },
+  "csv:clickhouse": {
+   "s": 1.601881,
+   "rss": 718454784,
+   "lines": 100001,
+   "bytes": 45522383
+  },
+  "parquet:duckdb": {
+   "s": 0.398723,
+   "rss": 354025472,
+   "lines": 100001,
+   "bytes": 43060351
+  },
+  "parquet:polars": {
+   "s": 0.058918,
+   "rss": 219758592,
+   "lines": 100001,
+   "bytes": 44460353
+  },
+  "parquet:pandas": {
+   "s": 1.665383,
+   "rss": 1231339520,
+   "lines": 100001,
+   "bytes": 43427579
+  },
+  "parquet:pyarrow": {
+   "s": 0.200497,
+   "rss": 225689600,
+   "lines": 100001,
+   "bytes": 46542483
+  },
+  "parquet:datafusion": {
+   "s": 0.105631,
+   "rss": 591462400,
+   "lines": 100001,
+   "bytes": 43260681
+  },
+  "parquet:clickhouse": {
+   "s": 0.405888,
+   "rss": 829652992,
+   "lines": 100001,
+   "bytes": 47011895
+  }
+ }
+}

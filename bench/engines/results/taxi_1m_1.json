@@ -1,0 +1,162 @@
+{
+ "filter": {
+  "csv:csvql": {
+   "s": 0.065242,
+   "rss": 78872576,
+   "lines": 156239,
+   "bytes": 66081696
+  },
+  "csv:duckdb": {
+   "s": 0.457112,
+   "rss": 666828800,
+   "lines": 156239,
+   "bytes": 67363350
+  },
+  "csv:polars": {
+   "s": 0.997062,
+   "rss": 734642176,
+   "lines": 156239,
+   "bytes": 67168878
+  },
+  "csv:pandas": {
+   "s": 2.657319,
+   "rss": 1616822272,
+   "lines": 156239,
+   "bytes": 67726346
+  },
+  "csv:pyarrow": {
+   "s": 1.02549,
+   "rss": 1380040704,
+   "lines": 156239,
+   "bytes": 68722180
+  },
+  "csv:datafusion": {
+   "s": 0.997857,
+   "rss": 424624128,
+   "lines": 156239,
+   "bytes": 67140502
+  },
+  "csv:clickhouse": {
+   "s": 1.892056,
+   "rss": 954957824,
+   "lines": 156239,
+   "bytes": 71051939
+  },
+  "parquet:duckdb": {
+   "s": 0.144071,
+   "rss": 636190720,
+   "lines": 156239,
+   "bytes": 67363350
+  },
+  "parquet:polars": {
+   "s": 0.083517,
+   "rss": 406536192,
+   "lines": 156239,
+   "bytes": 69550682
+  },
+  "parquet:pandas": {
+   "s": 2.596467,
+   "rss": 1316945920,
+   "lines": 156239,
+   "bytes": 67949194
+  },
+  "parquet:pyarrow": {
+   "s": 0.674963,
+   "rss": 1110409216,
+   "lines": 156239,
+   "bytes": 72644052
+  },
+  "parquet:datafusion": {
+   "s": 0.152726,
+   "rss": 652591104,
+   "lines": 156239,
+   "bytes": 67363350
+  },
+  "parquet:clickhouse": {
+   "s": 0.410686,
+   "rss": 644874240,
+   "lines": 156239,
+   "bytes": 73414704
+  }
+ },
+ "all": {
+  "csv:csvql": {
+   "s": 0.168321,
+   "rss": 183861248,
+   "lines": 1000001,
+   "bytes": 424658173
+  },
+  "csv:duckdb": {
+   "s": 0.78191,
+   "rss": 1196179456,
+   "lines": 1000001,
+   "bytes": 432775576
+  },
+  "csv:polars": {
+   "s": 1.061494,
+   "rss": 773521408,
+   "lines": 1000001,
+   "bytes": 431546539
+  },
+  "csv:pandas": {
+   "s": 15.055015,
+   "rss": 1616691200,
+   "lines": 1000001,
+   "bytes": 435231883
+  },
+  "csv:pyarrow": {
+   "s": 2.258136,
+   "rss": 1298382848,
+   "lines": 1000001,
+   "bytes": 441316335
+  },
+  "csv:datafusion": {
+   "s": 1.258404,
+   "rss": 656277504,
+   "lines": 1000001,
+   "bytes": 431361399
+  },
+  "csv:clickhouse": {
+   "s": 2.285682,
+   "rss": 1243463680,
+   "lines": 1000001,
+   "bytes": 456452682
+  },
+  "parquet:duckdb": {
+   "s": 0.71442,
+   "rss": 1906098176,
+   "lines": 1000001,
+   "bytes": 432775576
+  },
+  "parquet:polars": {
+   "s": 0.264358,
+   "rss": 838385664,
+   "lines": 1000001,
+   "bytes": 446775588
+  },
+  "parquet:pandas": {
+   "s": 15.105179,
+   "rss": 1200832512,
+   "lines": 1000001,
+   "bytes": 436646072
+  },
+  "parquet:pyarrow": {
+   "s": 1.858424,
+   "rss": 1061715968,
+   "lines": 1000001,
+   "bytes": 466333264
+  },
+  "parquet:datafusion": {
+   "s": 0.481773,
+   "rss": 931692544,
+   "lines": 1000001,
+   "bytes": 432775588
+  },
+  "parquet:clickhouse": {
+   "s": 0.581305,
+   "rss": 1329070080,
+   "lines": 1000001,
+   "bytes": 470906916
+  }
+ }
+}
