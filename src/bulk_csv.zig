@@ -192,7 +192,7 @@ fn readPieces(gpa: Allocator, data: []const u8, piece: usize, skip_blank: bool, 
             while (i < bytes.len) : (i += n) in.writeAll(bytes[i..@min(i + n, bytes.len)]) catch return;
         }
     };
-    const feeder = try std.Thread.spawn(.{}, Feed.run, .{ fds[1], data, piece });
+    const feeder = try @import("platform.zig").spawn(Feed.run, .{ fds[1], data, piece });
     defer feeder.join();
     var reader = try BulkCsvReader.initStream(gpa, out);
     defer reader.deinit();

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>csvql playground: SQL on CSV files, in your browser</title>
+<meta name="description" content="Drop a CSV and query it with SQL. The csvql engine runs in your browser as WebAssembly: nothing is uploaded, nothing to install, no account.">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/" aria-label="csvql playground">
+    <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="name">csvql</span>
+    <span class="tag">playground</span>
+  </a>
+  <nav>
+    <a href="https://melihbirim.github.io/csvql/">Docs</a>
+    <a href="https://github.com/melihbirim/csvql">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>SQL on CSV files, in your browser</h1>
+    <p>Drop a CSV and query it. The engine runs on your device as WebAssembly: <strong>your data is never uploaded</strong>. No account, nothing to install.</p>
+  </section>
+
+  <p id="unsupported" class="notice bad" hidden></p>
+
+  <section class="panel" aria-labelledby="data-h">
+    <h2 id="data-h">Data</h2>
+    <div class="sources">
+      <label id="drop" class="drop" tabindex="0">
+        <input id="file" type="file" accept=".csv,text/csv,text/plain" multiple hidden>
+        <strong>Drop a CSV here</strong>
+        <span>or choose a file</span>
+      </label>
+      <button id="sample" class="sample" type="button">
+        <strong>Load the sample</strong>
+        <span>1,000,000 orders, generated on your device</span>
+      </button>
+    </div>
+    <p id="load-status" class="muted small" role="status" aria-live="polite"></p>
+    <ul id="files" class="files"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="query-h">
+    <div class="row">
+      <h2 id="query-h">Query</h2>
+      <label class="threads small muted">Threads
+        <select id="threads"></select>
+      </label>
+    </div>
+    <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" rows="4" aria-label="SQL query" placeholder="SELECT * FROM 'your.csv' LIMIT 100"></textarea>
+    <div class="row">
+      <div id="examples" class="chips"></div>
+      <div class="actions">
+        <button id="cancel" type="button" class="ghost" hidden>Cancel</button>
+        <button id="run" type="button" class="primary" disabled>Run <kbd id="run-key">Ctrl ↵</kbd></button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="result-h">
+    <div class="row">
+      <h2 id="result-h">Result</h2>
+      <button id="download" type="button" class="ghost small" hidden>Download CSV</button>
+    </div>
+    <div id="stats" class="stats" role="status" aria-live="polite"><span class="muted">Load some data and run a query.</span></div>
+    <p id="error" class="notice bad" hidden></p>
+    <div id="table-wrap" class="table-wrap" hidden><table id="table"></table></div>
+    <p id="truncated" class="muted small" hidden></p>
+  </section>
+
+  <section class="panel" aria-labelledby="cli-h">
+    <h2 id="cli-h">The same query on your machine</h2>
+    <div class="cli">
+      <pre><code id="cli"># run a query to see its command</code></pre>
+      <button id="copy" type="button" class="ghost small">Copy</button>
+    </div>
+    <p class="muted small">Install: <code>brew install melihbirim/csvql/csvql</code> · <a href="https://github.com/melihbirim/csvql/blob/main/docs/INSTALL.md">other ways</a>. <span id="cli-note"></span></p>
+  </section>
+</main>
+
+<footer>
+  <p class="muted small">Timings are the engine call alone, on this device, in WebAssembly. The native binary is faster. <span id="engine-status"></span></p>
+</footer>
+
+<div id="overlay" class="overlay" hidden>Drop to load</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

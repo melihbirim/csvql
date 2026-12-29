@@ -1,0 +1,10 @@
+# Cross-origin isolation: the browser only gives a page SharedArrayBuffer,
+# which the engine's threads need, when every response carries these two.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/csvql.wasm
+  Cache-Control: public, max-age=300

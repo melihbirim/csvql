@@ -120,7 +120,7 @@ pub const TextCode = struct {
         for (self.places) |*p| {
             const digit = n >> p.shift & (@as(u64, 1) << p.width) - 1;
             if (digit == 0) break;
-            buf[len] = p.byte[digit];
+            buf[len] = p.byte[@intCast(digit)];
             len += 1;
         }
         return buf[0..len];

@@ -251,7 +251,7 @@ const SortWorkerContext = struct {
 const Spill = struct {
     file: std.fs.File,
     /// Bytes given out: a worker takes its run's place with one add.
-    end: std.atomic.Value(u64) = .init(0),
+    end: std.atomic.Value(usize) = .init(0),
 
     const Run = struct { at: u64, words: usize };
 
@@ -701,7 +701,7 @@ pub fn executeParallelMapped(
                         .topk = try fast_sort.TopKHeap.init(allocator, k, order_by.order == .desc),
                     };
                     heaps += 1;
-                    threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&sort_contexts[i]}) catch |err| {
+                    threads[i] = @import("platform.zig").spawn(sortWorkerThread, .{&sort_contexts[i]}) catch |err| {
                         for (threads[0..i]) |t| t.join();
                         return err;
                     };
@@ -1083,7 +1083,7 @@ fn writeMergedParallel(
             w.from, w.to = window.within(at, plan.partLen(w.part));
             at += plan.partLen(w.part);
             w.out.buf.clearRetainingCapacity();
-            threads[i] = try std.Thread.spawn(.{}, Worker.run, .{w});
+            threads[i] = try @import("platform.zig").spawn(Worker.run, .{w});
             spawned += 1;
         }
         for (threads[0..spawned]) |t| t.join();
@@ -1280,7 +1280,7 @@ fn rowSort(
             .num_workers = num_threads,
             .row_run = &runs[i],
         };
-        threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&contexts[i]}) catch |err| {
+        threads[i] = @import("platform.zig").spawn(sortWorkerThread, .{&contexts[i]}) catch |err| {
             for (threads[0..spawned]) |t| t.join();
             runs[i].deinit(allocator);
             return err;
@@ -1369,7 +1369,7 @@ fn multiKeySortK(
             .spill_words = if (spill != null) Spill.runWords(K + 1 + W, num_threads) else 0,
             .spill_max_runs = @max(2, 256 / num_threads) - 1,
         };
-        threads[i] = std.Thread.spawn(.{}, sortWorkerThread, .{&contexts[i]}) catch |err| {
+        threads[i] = @import("platform.zig").spawn(sortWorkerThread, .{&contexts[i]}) catch |err| {
             failed.store(true, .monotonic); // stops the workers already running
             for (threads[0..spawned]) |t| t.join();
             return err;
@@ -1398,7 +1398,7 @@ fn multiKeySortK(
     for (contexts) |c| {
         // In the order written, which is file order.
         for (c.spilled.items) |r| {
-            const run: []align(1) const Entry = std.mem.bytesAsSlice(Entry, spilled[r.at..][0 .. r.words * 8]);
+            const run: []align(1) const Entry = std.mem.bytesAsSlice(Entry, spilled[@intCast(r.at)..][0..@intCast(r.words * 8)]);
             try runs_list.append(allocator, @alignCast(run));
         }
         const items = multiEntries(Entry, c.multi.items);
@@ -1429,7 +1429,7 @@ fn multiKeySortK(
     defer allocator.free(lines);
     for (merged[from..to], lines) |entry, *line| {
         const loc = entry.loc;
-        line.* = data[loc >> 24 ..][0 .. loc & 0xFFFFFF];
+        line.* = data[@intCast(loc >> 24)..][0..@intCast(loc & 0xFFFFFF)];
     }
     try writeLines(allocator, data, lines, output_indices, opts.delimiter, writer);
 }
@@ -2182,7 +2182,7 @@ fn streamScan(
         for (threads[0..spawned]) |t| t.join();
     }
     for (threads) |*t| {
-        t.* = try std.Thread.spawn(.{}, Stream.work, .{&st});
+        t.* = try @import("platform.zig").spawn(Stream.work, .{&st});
         spawned += 1;
     }
 
@@ -2268,7 +2268,7 @@ fn finishScan(
         var spawned: usize = 0;
         defer for (threads[0..spawned]) |t| t.join();
         for (contexts, threads) |*c, *t| {
-            t.* = try std.Thread.spawn(.{}, workerThread, .{c});
+            t.* = try @import("platform.zig").spawn(workerThread, .{c});
             spawned += 1;
         }
         for (threads) |t| t.join();

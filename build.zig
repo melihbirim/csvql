@@ -237,6 +237,44 @@ pub fn build(b: *std.Build) void {
         _ = node_step;
     }
 
+    // Browser playground: the engine as wasm32-wasi with threads, next to
+    // the static page that hosts it (web/).
+    // Build: zig build wasm -Doptimize=ReleaseFast   → zig-out/playground/
+    {
+        const wasm = b.addExecutable(.{
+            .name = "csvql",
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{
+                    .cpu_arch = .wasm32,
+                    .os_tag = .wasi,
+                    // What threads and the SIMD scanners need; every browser
+                    // with SharedArrayBuffer has all three.
+                    .cpu_features_add = std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory, .simd128 }),
+                }),
+                .optimize = optimize,
+                .root_source_file = b.path("src/wasm.zig"),
+                .single_threaded = false,
+                .strip = true,
+                .link_libc = true,
+            }),
+        });
+        wasm.entry = .disabled; // a library: the page calls the exports
+        wasm.rdynamic = true;
+        wasm.wasi_exec_model = .reactor;
+        wasm.import_memory = true; // one memory, made by the page, shared by all workers
+        wasm.shared_memory = true;
+        wasm.stack_size = 16 << 20; // the sequential path keeps megabyte buffers on the stack
+        wasm.initial_memory = 64 << 20;
+        wasm.max_memory = 65536 * 65535; // wasm32's limit, less a page
+        const wasm_step = b.step("wasm", "Build the browser playground (zig-out/playground)");
+        wasm_step.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = .{ .custom = "playground" } } }).step);
+        wasm_step.dependOn(&b.addInstallDirectory(.{
+            .source_dir = b.path("web"),
+            .install_dir = .{ .custom = "playground" },
+            .install_subdir = "",
+        }).step);
+    }
+
     // Tests
     const test_step = b.step("test", "Run unit tests");
     // Zig's own x86_64 backend, the default for Debug on Linux, makes code

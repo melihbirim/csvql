@@ -661,7 +661,7 @@ pub fn mergeSortedRunsMulti(
         const part_out = out[at..][0..size];
         at += size;
         if (size == 0) continue;
-        threads[spawned] = try std.Thread.spawn(.{}, Part.run, .{ runs, plan, p, part_out });
+        threads[spawned] = try @import("platform.zig").spawn(Part.run, .{ runs, plan, p, part_out });
         spawned += 1;
     }
     std.debug.assert(at == out.len);
