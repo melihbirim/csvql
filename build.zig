@@ -381,6 +381,7 @@ pub fn build(b: *std.Build) void {
         "group_table", // the hash table of GROUP BY
         "join_index", // the hash index of JOIN
         "memfile", // scratch files kept in memory
+        "missing_column", // the ORDER BY column a query misspelled
         "parallel_mmap", // chunks for the workers
         "row_index", // where each record starts
         "row_sort", // ORDER BY over whole rows

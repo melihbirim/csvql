@@ -5,6 +5,7 @@ const RowIndex = @import("row_index.zig").RowIndex;
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
 const text_columns = @import("text_columns.zig");
+const missing_column = @import("missing_column.zig");
 const simd = @import("simd.zig");
 const fast_sort = @import("fast_sort.zig");
 const row_sort = @import("row_sort.zig");
@@ -626,7 +627,7 @@ pub fn executeParallelMapped(
 
         if (query.order_by) |order_by| {
             const order_by_raw_idx = try resolveOrderRawIdx(allocator, order_by.column, output_indices, output_header, lower_header) orelse
-                return error.OrderByColumnNotFound;
+                return missing_column.orderBy(order_by.column, &.{ output_header, lower_header });
             // A text column (DuckDB's type, text_columns) sorts as strings
             // even where its values parse as numbers.
             const order_text = text_columns.isText(allocator, data, data_start, opts, opts.text_scope, order_by_raw_idx);
@@ -1151,7 +1152,7 @@ fn executeMultiKeySort(
         var functions = false;
         for (raw_keys, cols, 0..) |*rk, *col, i| {
             const k: parser.OrderByKey = if (i == 0) .{ .column = ob.column, .order = ob.order, .nulls_first = ob.nulls_first } else ob.secondary[i - 1];
-            col.* = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return error.OrderByColumnNotFound;
+            col.* = try resolveOrderRawIdx(allocator, k.column, output_indices, output_header, lower_header) orelse return missing_column.orderBy(k.column, &.{ output_header, lower_header });
             rk.* = .{ .col = col.*, .order = k.order, .nulls_first = k.nulls_first, .text = false };
             functions = functions or col.* >= first_computed;
         }

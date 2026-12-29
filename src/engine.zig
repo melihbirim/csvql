@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const file_map = @import("file_map.zig");
 const text_columns = @import("text_columns.zig");
+const missing_column = @import("missing_column.zig");
 const group_table = @import("group_table.zig");
 const row_sort = @import("row_sort.zig");
 const ResolvedOrderKey = row_sort.Key;
@@ -185,7 +186,7 @@ fn resolveOrderKeySrc(
     for (low_hdr, 0..) |name, idx| {
         if (std.mem.eql(u8, name, col)) return .{ .out_idx = null, .raw_idx = idx, .order = order };
     }
-    return error.OrderByColumnNotFound;
+    return missing_column.orderBy(col, &.{ out_hdr, low_hdr });
 }
 
 /// Multi-key sort comparator context — used when ORDER BY has ≥ 2 columns.
@@ -610,6 +611,7 @@ fn stageXlsx(allocator: Allocator, staged: *std.ArrayList(memfile.FileWithPath),
 }
 
 pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.File, opts: options_mod.Options) !void {
+    missing_column.reset(opts.deny_columns.len == 0);
     // --root sandbox: reject any file outside the allowed trees before opening.
     try ensureReadable(allocator, parsed.file_path, opts);
     for (parsed.joins) |j| try ensureReadable(allocator, j.right_file, opts);
@@ -2664,7 +2666,12 @@ fn executeJoinImpl(
                 const midx = if (pos >= 1 and pos <= n_out) output_indices.items[pos - 1] else blk: {
                     if (std.mem.indexOfScalar(u8, k.column, '.') == null and (bare_count.get(k.column) orelse 0) > 1)
                         return error.AmbiguousColumnReference;
-                    break :blk col_map.get(k.column) orelse return error.OrderByColumnNotFound;
+                    break :blk col_map.get(k.column) orelse {
+                        var names = std.ArrayListUnmanaged([]const u8){};
+                        var it = col_map.keyIterator();
+                        while (it.next()) |name| try names.append(aa, name.*);
+                        return missing_column.orderBy(k.column, &.{ output_header_names.items, names.items });
+                    };
                 };
                 const col_idx = if (pos >= 1 and pos <= n_out) pos - 1 else if (std.mem.indexOfScalar(usize, output_indices.items, midx)) |p| p else blk: {
                     const h = std.mem.indexOfScalar(usize, hidden.items, midx) orelse h: {
@@ -3510,7 +3517,7 @@ test "findRaggedLine: short and long rows, quotes, CRLF, blank lines" {
 pub fn describeError(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ColumnNotFound => "column not found",
-        error.OrderByColumnNotFound => "ORDER BY column not found",
+        error.OrderByColumnNotFound => missing_column.message() orelse "ORDER BY column not found",
         error.JoinColumnNotFound => "JOIN ON column not found",
         error.AmbiguousColumnReference => "column name is ambiguous across joined files; qualify it as table.column",
         error.DeniedColumn => "query reads a column that is denied by --deny-columns",
@@ -6910,7 +6917,7 @@ fn resolveGroupOrder(a: Allocator, ob: parser.OrderBy, out: *const GroupOutput, 
     const keys = try a.alloc(ResolvedOrderKey, 1 + ob.secondary.len);
     for (keys, 0..) |*k, i| {
         const col, const dir, const nulls_first = if (i == 0) .{ ob.column, ob.order, ob.nulls_first } else .{ ob.secondary[i - 1].column, ob.secondary[i - 1].order, ob.secondary[i - 1].nulls_first };
-        const ref = (try resolveGroupOrderIdx(col, out.header, out.query.columns, out.query.group_by, a)) orelse return error.OrderByColumnNotFound;
+        const ref = (try resolveGroupOrderIdx(col, out.header, out.query.columns, out.query.group_by, a)) orelse return missing_column.orderBy(col, &.{ out.header, out.query.group_by });
         k.* = .{ .col_idx = switch (ref) {
             .output => |o| o,
             .group_key => |g| n_out + g,
@@ -6995,6 +7002,37 @@ fn runQueryForTestOpts(allocator: Allocator, tmp: *std.testing.TmpDir, csv_conte
     try execute(allocator, query, out_file, opts);
     try out_file.seekTo(0);
     return out_file.readToEndAlloc(allocator, 64 * 1024);
+}
+
+test "ORDER BY column not found: the message names it and the closest column" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer missing_column.reset(true);
+    var data = std.ArrayListUnmanaged(u8){};
+    defer data.deinit(allocator);
+    try data.appendSlice(allocator, "customer_id,Unit Price\n");
+    // Once small (executeSequential) and once over 1 MiB (parallel_mmap).
+    for ([_]usize{ 3, 200_000 }) |rows| {
+        for (0..rows) |_| try data.appendSlice(allocator, "12345,6\n");
+        const cases = [_]struct { sql: []const u8, want: []const u8, deny: []const []const u8 = &.{} }{
+            .{ .sql = "SELECT * FROM '{s}' ORDER BY custumoer_id LIMIT 1", .want = "\"custumoer_id\". Did you mean \"customer_id\"?" },
+            .{ .sql = "SELECT * FROM '{s}' ORDER BY customer_id, custumer_id LIMIT 1", .want = "\"custumer_id\". Did you mean \"customer_id\"?" },
+            .{ .sql = "SELECT customer_id FROM '{s}' ORDER BY \"Unit Prize\" LIMIT 1", .want = "\"unit prize\". Did you mean \"unit price\"?" },
+            .{ .sql = "SELECT customer_id AS c, COUNT(*) AS total FROM '{s}' GROUP BY customer_id ORDER BY totl", .want = "\"totl\". Did you mean \"total\"?" },
+            .{ .sql = "SELECT a.customer_id FROM '{s}' a JOIN '{s}' b ON a.customer_id = b.\"Unit Price\" ORDER BY a.custmer_id", .want = "\"a.custmer_id\". Did you mean \"a.customer_id\"?" },
+            .{ .sql = "SELECT * FROM '{s}' ORDER BY nothing_like_it LIMIT 1", .want = "\"nothing_like_it\"" },
+            // A denied column's name is not given away.
+            .{ .sql = "SELECT * FROM '{s}' ORDER BY custumoer_id LIMIT 1", .want = "\"custumoer_id\"", .deny = &.{"customer_id"} },
+        };
+        for (cases) |c| {
+            try std.testing.expectError(error.OrderByColumnNotFound, runQueryForTestOpts(allocator, &tmp, data.items, c.sql, .{ .deny_columns = c.deny }));
+            const got = describeError(error.OrderByColumnNotFound).?;
+            errdefer std.debug.print("{d} rows: {s}\n", .{ rows, c.sql });
+            try std.testing.expectEqualStrings("ORDER BY column not found: ", got[0..27]);
+            try std.testing.expectEqualStrings(c.want, got[27..]);
+        }
+    }
 }
 
 test "arithmetic: SELECT columns, aggregate arguments, GROUP BY and HAVING" {
