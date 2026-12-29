@@ -72,10 +72,12 @@ def paste_tokens(path):
         return tok(fh.read())
 
 
-def mcp_call(sql):
+def mcp_call(sql, root):
     """Run one csv_query through `csvql --mcp` (stdio JSON-RPC) and return the text the
     model receives. This is the real cost; the CLI's CSV stdout is cheaper and is not what
-    an agent sees."""
+    an agent sees. `root` is the folder the server may read: without it the server
+    allows only the working directory and answers a query on any other file with an
+    error text, which is short and would be counted as a cheap answer."""
     msgs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -84,7 +86,7 @@ def mcp_call(sql):
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
          "params": {"name": "csv_query", "arguments": {"sql": sql}}},
     ]
-    proc = subprocess.run([CSVQL, "--mcp"], input="".join(json.dumps(m) + "\n" for m in msgs),
+    proc = subprocess.run([CSVQL, "--mcp", "--root", root], input="".join(json.dumps(m) + "\n" for m in msgs),
                           capture_output=True, text=True, timeout=300)
     for line in proc.stdout.splitlines():
         try:
@@ -94,7 +96,10 @@ def mcp_call(sql):
         if obj.get("id") == 2:
             if "error" in obj:
                 sys.exit(f"csv_query failed: {obj['error']}")
-            return "".join(c.get("text", "") for c in obj["result"]["content"])
+            text = "".join(c.get("text", "") for c in obj["result"]["content"])
+            if obj["result"].get("isError"):
+                sys.exit(f"csv_query failed: {text}")
+            return text
     sys.exit(f"no MCP response for: {sql}\n{proc.stdout[:500]}{proc.stderr[:500]}")
 
 
@@ -103,7 +108,7 @@ def query_tokens(path):
     total = 0
     for question, sql in QA:
         q = sql.format(f=path)
-        total += tok(question) + tok(q) + tok(mcp_call(q))
+        total += tok(question) + tok(q) + tok(mcp_call(q, os.path.dirname(os.path.abspath(path))))
     return total
 
 
