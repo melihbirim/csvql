@@ -364,7 +364,7 @@ jobs:
       run: |
         zig build
         python -u -X faulthandler python/test_csvql.py || {
-          which gdb || sudo apt-get install -y -q gdb >/dev/null
+          which gdb || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q --no-install-recommends gdb >/dev/null; }
           gdb -batch -ex run -ex bt -ex "info registers rip rsp" -ex "thread apply all bt 12" --args python -u python/test_csvql.py 2>&1 | tail -80
           exit 1
         }
