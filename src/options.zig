@@ -70,6 +70,9 @@ pub const Options = struct {
     no_input_header: bool = false,
     /// Append a JSONL audit record per query to this file (`--audit`). null = off.
     audit_path: ?[]const u8 = null,
+    /// A directory a full sort may write its sorted runs to (`--spill-dir`), so
+    /// it holds a bounded part of them in memory. null = never write them.
+    spill_dir: ?[]const u8 = null,
     /// Allowed root directories (`--root`). Empty = unrestricted (current behavior).
     /// When set, file access is confined to these trees (see engine.ensurePathAllowed).
     roots: []const []const u8 = &.{},

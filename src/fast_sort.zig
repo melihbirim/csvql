@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
+const file_map = @import("file_map.zig");
 
 // ============================================================================
 // Hardware-Aware Sort Strategy Selection
@@ -560,6 +561,14 @@ pub const MergePlan = struct {
 /// Plans a merge of MultiKeyEntry runs, each sorted by lessThanThenLoc, into
 /// `parts` parts of about equal size, cut at sampled rows.
 pub fn planMergeMulti(comptime E: type, allocator: Allocator, runs: []const []const E, parts_wanted: usize) !MergePlan {
+    return planMergeMultiMapped(E, allocator, runs, parts_wanted, &.{});
+}
+
+/// planMergeMulti for runs that are slices of the mapped file `mapped`
+/// (a sort's spill file): planning reads rows all over every run, which
+/// would leave the whole file counted in memory, so each run's pages are
+/// given back once it is read.
+pub fn planMergeMultiMapped(comptime E: type, allocator: Allocator, runs: []const []const E, parts_wanted: usize, mapped: []const u8) !MergePlan {
     if (runs.len > 256) return error.TooManyRuns;
     const parts = @max(@as(usize, 1), parts_wanted);
 
@@ -570,14 +579,16 @@ pub fn planMergeMulti(comptime E: type, allocator: Allocator, runs: []const []co
         if (run.len == 0) continue;
         const n = @min(samples_per_run, run.len);
         for (0..n) |s| try samples.append(allocator, run[s * run.len / n]);
+        releaseRun(E, mapped, run);
     }
     std.mem.sort(E, samples.items, {}, E.lessThan);
 
     // cuts[p * runs.len + r] = first index in run r not below part p's
     // starting bound; part 0 starts at 0 and the last part ends at run.len.
     const cuts = try allocator.alloc(usize, (parts + 1) * runs.len);
-    for (0..parts + 1) |p| {
-        for (runs, 0..) |run, r| {
+    for (runs, 0..) |run, r| {
+        defer releaseRun(E, mapped, run);
+        for (0..parts + 1) |p| {
             cuts[p * runs.len + r] = if (p == 0)
                 0
             else if (p == parts or samples.items.len == 0)
@@ -591,6 +602,12 @@ pub fn planMergeMulti(comptime E: type, allocator: Allocator, runs: []const []co
         }
     }
     return .{ .cuts = cuts, .parts = parts, .runs = runs.len };
+}
+
+fn releaseRun(comptime E: type, mapped: []const u8, run: []const E) void {
+    if (mapped.len == 0) return;
+    const from = @intFromPtr(run.ptr) - @intFromPtr(mapped.ptr);
+    file_map.releaseRange(mapped, from, from + run.len * @sizeOf(E));
 }
 
 /// Merges part `p` of `plan` into `out` (plan.partLen(p) rows). Equal rows

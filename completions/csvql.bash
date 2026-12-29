@@ -35,6 +35,10 @@ _csvql() {
             done < <(compgen -d -- "$tail")
             return 0
             ;;
+        --spill-dir)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
         --deny-columns)
             return 0
             ;;
@@ -48,7 +52,7 @@ _csvql() {
     esac
 
     if [[ $cur == -* ]]; then
-        COMPREPLY=( $(compgen -W '-h --help -v --version --no-header --no-input-header -o --output -d --delimiter --json --jsonl --table --no-table --markdown --wrap --threads --strict --schema --mcp --root --audit --deny-columns --max-join-rows' -- "$cur") )
+        COMPREPLY=( $(compgen -W '-h --help -v --version --no-header --no-input-header -o --output -d --delimiter --json --jsonl --table --no-table --markdown --wrap --threads --strict --schema --mcp --root --audit --spill-dir --deny-columns --max-join-rows' -- "$cur") )
         return 0
     fi
 
