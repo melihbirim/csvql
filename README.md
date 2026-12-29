@@ -15,6 +15,8 @@ green,32447
 yellow,967553
 ```
 
+**[Try it in your browser](https://csvql.birim.one)**: drop in a CSV and query it. Nothing to install, and the file is not uploaded.
+
 ## Installation
 
 ```bash
