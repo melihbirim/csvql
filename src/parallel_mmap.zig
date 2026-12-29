@@ -266,7 +266,12 @@ const Spill = struct {
         var dir = try std.fs.cwd().openDir(path, .{});
         defer dir.close();
         var name_buf: [40]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "csvql-sort-{x}.tmp", .{std.crypto.random.int(u64)});
+        // Not std.crypto.random: it keeps its state in a page-aligned
+        // threadlocal, and with one in the shared library a thread crashed
+        // on exit in the Debug build for x86-64 Linux.
+        var id: u64 = undefined;
+        try std.posix.getrandom(std.mem.asBytes(&id));
+        const name = try std.fmt.bufPrint(&name_buf, "csvql-sort-{x}.tmp", .{id});
         const file = try dir.createFile(name, .{ .read = true, .exclusive = true, .mode = 0o600 });
         // No name from here on: the file goes when it is closed, also when
         // the process is killed.
