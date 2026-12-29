@@ -363,7 +363,11 @@ jobs:
       shell: bash
       run: |
         zig build
-        python python/test_csvql.py
+        python -u -X faulthandler python/test_csvql.py || {
+          which gdb || sudo apt-get install -y -q gdb >/dev/null
+          gdb -batch -ex run -ex bt -ex "info registers rip rsp" -ex "thread apply all bt 12" --args python -u python/test_csvql.py 2>&1 | tail -80
+          exit 1
+        }
 
     - name: Build shared library (ReleaseFast) and test
       shell: bash
