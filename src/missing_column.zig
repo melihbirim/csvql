@@ -1,20 +1,27 @@
 //! Which ORDER BY column a query named that does not exist, and the column it
 //! probably meant. An error value cannot carry either, so the lookup that
 //! fails notes them here and `engine.describeError` reads them back.
-//! Per thread: the lookup runs on the thread that called `engine.execute`.
+//! One note for the process: the callers that print it (CLI, MCP, playground)
+//! run one query at a time. Not threadlocal, which crashes in the shared
+//! library (see parallel_mmap.zig); nor a Mutex, whose Debug build has one.
+//! That library's callers may run queries on several threads but never read
+//! the note, so a thread that finds it `busy` leaves it alone.
 const std = @import("std");
 const ident_space = @import("parser.zig").ident_space;
 
 /// A longer name is left out of the message.
 const max_name = 64;
 
-threadlocal var buf: [256]u8 = undefined;
-threadlocal var text: []const u8 = "";
-threadlocal var may_suggest: bool = true;
+var buf: [256]u8 = undefined;
+var text: []const u8 = "";
+var may_suggest: bool = true;
+var busy: std.atomic.Value(bool) = .init(false);
 
 /// Forget the last query. `suggest` is false when some column names may not
 /// be shown (--deny-columns): then only the name the query used is.
 pub fn reset(suggest: bool) void {
+    if (busy.swap(true, .acquire)) return;
+    defer busy.store(false, .release);
     text = "";
     may_suggest = suggest;
 }
@@ -22,6 +29,8 @@ pub fn reset(suggest: bool) void {
 /// Note that ORDER BY's `name` was not found, and return the error for it.
 /// `headers` are the lists of names it could have been.
 pub fn orderBy(name: []const u8, headers: []const []const []const u8) error{OrderByColumnNotFound} {
+    if (busy.swap(true, .acquire)) return error.OrderByColumnNotFound;
+    defer busy.store(false, .release);
     text = "";
     if (name.len == 0 or name.len > max_name) return error.OrderByColumnNotFound;
     var best: ?[]const u8 = null;
