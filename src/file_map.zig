@@ -69,6 +69,7 @@ pub const Releaser = struct {
 /// Releaser does: they read the same again, from the page cache.
 pub fn releaseRange(data: []const u8, from: usize, to: usize) void {
     if (builtin.os.tag == .windows) return;
+    if (comptime builtin.os.tag == .wasi) return; // nothing is mapped: see `map`
     const page = std.heap.pageSize();
     const base = @intFromPtr(data.ptr);
     const lo = std.mem.alignForward(usize, base + from, page);
@@ -142,6 +143,13 @@ pub fn hugePages(mem: []u8) void {
 
 pub const huge_page = 2 << 20;
 
+/// What the WebAssembly host provides in place of mmap.
+const wasi_host = struct {
+    /// The address, in this module's memory, of the whole content of the
+    /// open file `fd`, or 0 where the host does not hold it.
+    extern "env" fn csvql_map(fd: i32) usize;
+};
+
 /// Map `size` bytes of `file` read-only. Release with `unmap`.
 /// A zero-length file yields an empty slice (neither OS can map 0 bytes).
 pub fn map(file: std.fs.File, size: u64) ![]const u8 {
@@ -158,6 +166,14 @@ pub fn map(file: std.fs.File, size: u64) ![]const u8 {
         return ptr[0..len];
     }
 
+    if (comptime builtin.os.tag == .wasi) {
+        // No mmap in WebAssembly. The host already holds the whole file in
+        // this module's memory (src/wasm.zig), so it gives that back: no copy.
+        const at = wasi_host.csvql_map(file.handle);
+        if (at == 0) return error.MapFailed;
+        return @as([*]const u8, @ptrFromInt(at))[0..len];
+    }
+
     const mapped = try std.posix.mmap(null, len, std.posix.PROT.READ, .{ .TYPE = .SHARED }, file.handle, 0);
     std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
     if (comptime builtin.os.tag.isDarwin()) remapped.add(mapped, file.handle);
@@ -166,6 +182,7 @@ pub fn map(file: std.fs.File, size: u64) ![]const u8 {
 
 pub fn unmap(data: []const u8) void {
     if (data.len == 0) return;
+    if (comptime builtin.os.tag == .wasi) return; // the host owns the bytes
     if (builtin.os.tag == .windows) {
         _ = win.UnmapViewOfFile(data.ptr);
     } else {

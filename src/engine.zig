@@ -1329,7 +1329,7 @@ const JoinCtx = struct {
     /// --max-join-rows (#310): joined rows past WHERE, counted across all
     /// workers. 0 = no cap; then `produced` is never touched.
     max_rows: u64 = 0,
-    produced: ?*std.atomic.Value(u64) = null,
+    produced: ?*std.atomic.Value(usize) = null,
     /// ORDER BY or DISTINCT: rows are kept here, not written, and sorted,
     /// deduplicated and cut to OFFSET/LIMIT once the join is done.
     collect: ?*JoinCollect = null,
@@ -1779,7 +1779,7 @@ const JoinWorkerCtx = struct {
     where_cols: []const JoinWhereCol,
     opts: options_mod.Options,
     parent_allocator: Allocator,
-    produced: *std.atomic.Value(u64),
+    produced: *std.atomic.Value(usize),
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
@@ -1869,7 +1869,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
                     error.WrongStart => {},
                 };
                 if (stream.start != part.start) {
-                    if (part.counted > 0) _ = w.produced.fetchSub(part.counted, .monotonic);
+                    if (part.counted > 0) _ = w.produced.fetchSub(@intCast(part.counted), .monotonic);
                     part.start = stream.start;
                     continue;
                 }
@@ -2359,7 +2359,7 @@ fn executeJoinImpl(
     const aa = arena.allocator();
     const joins = query.joins;
     std.debug.assert(joins.len > 0);
-    var join_rows_produced = std.atomic.Value(u64).init(0);
+    var join_rows_produced = std.atomic.Value(usize).init(0);
 
     // ── Step 1: Read base schema (header only; rows are streamed in Step 4) ──
     const base_file = try std.fs.cwd().openFile(query.file_path, .{});
@@ -2845,7 +2845,7 @@ fn executeJoinImpl(
                 defer for (threads[0..spawned]) |t| t.join();
                 errdefer stream.turns.done(false); // the threads there are stop
                 for (threads, workers) |*t, *wk| {
-                    t.* = try std.Thread.spawn(.{}, joinWorker, .{wk});
+                    t.* = try @import("platform.zig").spawn(joinWorker, .{wk});
                     spawned += 1;
                 }
             }
@@ -3470,7 +3470,7 @@ fn findRaggedLine(allocator: Allocator, data: []const u8, delimiter: u8, num_thr
             var spawned: usize = 0;
             defer for (threads[0..spawned]) |t| t.join();
             for (counters[1..]) |*c| {
-                threads[spawned] = try std.Thread.spawn(.{}, FieldCounter.run, .{c});
+                threads[spawned] = try @import("platform.zig").spawn(FieldCounter.run, .{c});
                 spawned += 1;
             }
             counters[0].run();
@@ -4658,7 +4658,7 @@ fn executeScalarAgg(
                 var spawned: usize = 0;
                 defer for (threads[0..spawned]) |t| t.join();
                 for (thread_ctxs, threads) |*c, *t| {
-                    t.* = try std.Thread.spawn(.{}, scalarAggWorkerThread, .{c});
+                    t.* = try @import("platform.zig").spawn(scalarAggWorkerThread, .{c});
                     spawned += 1;
                 }
             }
@@ -6308,7 +6308,7 @@ fn eachWorker(gpa: Allocator, comptime f: anytype, workers: anytype, args: anyty
         var spawned: usize = 0;
         defer for (handles[0..spawned]) |h| h.join();
         for (workers, handles) |*w, *h| {
-            h.* = try std.Thread.spawn(.{}, f, .{w} ++ args);
+            h.* = try @import("platform.zig").spawn(f, .{w} ++ args);
             spawned += 1;
         }
     }
@@ -6859,7 +6859,7 @@ fn executeGroupBy(
             var spawned: usize = 0;
             defer for (threads[0..spawned]) |t| t.join();
             for (workers, threads) |*w, *t| {
-                t.* = try std.Thread.spawn(.{}, gbWorkerThread, .{w});
+                t.* = try @import("platform.zig").spawn(gbWorkerThread, .{w});
                 spawned += 1;
             }
         }
@@ -14234,7 +14234,7 @@ fn runStdinForTest(allocator: Allocator, tmp: *std.testing.TmpDir, data: []const
             }
         };
         const fds = try std.posix.pipe();
-        const feeder = try std.Thread.spawn(.{}, Feed.run, .{ fds[1], data });
+        const feeder = try @import("platform.zig").spawn(Feed.run, .{ fds[1], data });
         defer feeder.join();
         const in = std.fs.File{ .handle = fds[0] };
         defer in.close();

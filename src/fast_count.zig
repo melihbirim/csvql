@@ -307,7 +307,7 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
                 .skip_blank = skip_blank,
                 .mapped = mapped,
             };
-            handles[i] = try std.Thread.spawn(.{}, Worker.run, .{w});
+            handles[i] = try @import("platform.zig").spawn(Worker.run, .{w});
         }
         for (handles) |h| h.join();
 

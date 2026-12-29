@@ -1,6 +1,6 @@
 # Requirements: csvql playground
 
-Status: requirements agreed 2026-12-29. Feasibility spike done. No feature code written yet.
+Status: requirements agreed 2026-12-29. First version built and deployed the same day to Cloudflare Pages (`csvql.pages.dev`). The optional real dataset is not built. The spike section below is a record of the feasibility test, not of the shipped code.
 
 ## Goal
 

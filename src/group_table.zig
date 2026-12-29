@@ -562,7 +562,7 @@ pub fn Parts(comptime Order: type) type {
                 var spawned: usize = 0;
                 defer for (handles[0..spawned]) |h| h.join();
                 for (workers[1..], handles) |*w, *h| {
-                    h.* = try std.Thread.spawn(.{}, run, .{w});
+                    h.* = try @import("platform.zig").spawn(run, .{w});
                     spawned += 1;
                 }
                 run(&workers[0]);
@@ -732,7 +732,7 @@ test "Shards: workers' tables fold into one count per key" {
         }
     };
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*t, w| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &shards, w });
+    for (&threads, 0..) |*t, w| t.* = try @import("platform.zig").spawn(Worker.run, .{ &shards, w });
     for (threads) |t| t.join();
     var total: usize = 0;
     for (shards.shards, 0..) |*s, i| {
@@ -820,7 +820,7 @@ test "Shards.absorbKeys: each key is new to one worker" {
     var threads: [4]std.Thread = undefined;
     for (&workers) |*w| w.* = .{ .table = Table.init(a, a, layout), .shards = &shards };
     defer for (&workers) |*w| w.table.deinit();
-    for (&threads, &workers, 0..) |*t, *w, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ w, 3_000 * i });
+    for (&threads, &workers, 0..) |*t, *w, i| t.* = try @import("platform.zig").spawn(Worker.run, .{ w, 3_000 * i });
     for (threads) |t| t.join();
     var new: usize = 0;
     for (workers) |w| {

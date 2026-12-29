@@ -21,7 +21,7 @@ pub const Row = [*]const u8;
 const next_len = 8;
 
 fn nextOf(row: Row) ?Row {
-    return @ptrFromInt(std.mem.readInt(u64, row[0..8], .little));
+    return @ptrFromInt(@as(usize, @intCast(std.mem.readInt(u64, row[0..8], .little))));
 }
 
 /// A slot: the address of its first row in the low 48 bits, 0 for none, and
@@ -129,7 +129,7 @@ pub const JoinIndex = struct {
     pub fn find(self: *const JoinIndex, key: []const u8, hash: u32) Matches {
         const slot = self.slots[hash >> @intCast(self.shift)];
         const none = slot & hashBit(hash) == 0 or key.len == 0;
-        return .{ .key = key, .row = if (none) null else @ptrFromInt(slot & addr_mask) };
+        return .{ .key = key, .row = if (none) null else @ptrFromInt(@as(usize, @intCast(slot & addr_mask))) };
     }
 
     /// Ask for the slot of a hash that `find` will look for soon.
@@ -140,7 +140,7 @@ pub const JoinIndex = struct {
     /// As prefetchSlot, for the slot's first row, once the slot is there.
     pub inline fn prefetchRow(self: *const JoinIndex, hash: u32) void {
         const slot = self.slots[hash >> @intCast(self.shift)];
-        if (slot & hashBit(hash) != 0) @prefetch(@as(Row, @ptrFromInt(slot & addr_mask)), .{});
+        if (slot & hashBit(hash) != 0) @prefetch(@as(Row, @ptrFromInt(@as(usize, @intCast(slot & addr_mask)))), .{});
     }
 
     /// Set the key's and the kept columns' places in `out`, which has one for
@@ -321,7 +321,7 @@ fn runAll(gpa: Allocator, comptime T: type, items: []T, comptime run: fn (*T) vo
     var spawned: usize = 0;
     defer for (threads[0..spawned]) |t| t.join();
     for (items, threads) |*item, *t| {
-        t.* = try std.Thread.spawn(.{}, run, .{item});
+        t.* = try @import("platform.zig").spawn(run, .{item});
         spawned += 1;
     }
 }

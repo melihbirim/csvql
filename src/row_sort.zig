@@ -936,7 +936,7 @@ pub fn writeMergedRuns(
         defer for (handles[0..spawned]) |t| t.join();
         errdefer turns.done(false); // the threads there are stop
         for (workers, handles) |*w, *h| {
-            h.* = try std.Thread.spawn(.{}, Part.run, .{ w, &turns, parts, writer });
+            h.* = try @import("platform.zig").spawn(Part.run, .{ w, &turns, parts, writer });
             spawned += 1;
         }
     }
