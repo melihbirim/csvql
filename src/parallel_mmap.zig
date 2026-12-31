@@ -604,6 +604,34 @@ pub fn executeParallelMapped(
         @as(usize, if (query.order_by != null) 256 else std.math.maxInt(usize)),
     );
 
+    // Opt in only for simple projections. Run before ChunkPlan so that a
+    // guessed split inside a long field cannot fault its tail into memory.
+    if (std.mem.eql(u8, std.posix.getenv("LAB_MODE") orelse "", "2") and
+        query.order_by == null and !opts.strict and opts.format == .csv and opts.delimiter == ',' and
+        computed.len == 0 and !query.distinct and query.where_expr == null and query.limit < 0 and query.offset <= 0 and
+        header.len < 256 and output_indices.len > 0 and output_indices.len <= 256 and data_start > 0 and data[data_start - 1] == '\n')
+    {
+        const template = WorkerContext{
+            .data = data,
+            .file_path = query.file_path,
+            .preopened = if (parser.isStdin(query.file_path)) input_file else null,
+            .chunk = undefined,
+            .query = query,
+            .lower_header = lower_header,
+            .output_indices = output_indices,
+            .computed = computed,
+            .scratch = std.heap.ArenaAllocator.init(allocator),
+            .where_column_idx = where_column_idx,
+            .output_buf = std.ArrayList(u8){},
+            .key_fragments = writer.jsonKeys(),
+            .format = opts.format,
+            .allocator = allocator,
+            .delimiter = opts.delimiter,
+            .strict = opts.strict,
+        };
+        try writer.flush(); // the header goes out before any row
+        return Lab.runLab(template, input_file, data_start, output_file, num_threads);
+    }
     // Split into chunks at record boundaries. A guessed boundary can sit
     // inside a quoted field; each path below checks the hand-offs after its
     // workers ran and, if one did not hold, runs them again (csv.ChunkPlan).
@@ -2639,3 +2667,309 @@ test "RecordCopier writes a record as the output step writes it from the file" {
     @memset(long, 'L');
     try std.testing.expectEqual(@as(?[]const u8, null), RecordCopier.record(try RecordCopier.copy(records.allocator(), long, &.{long}, &.{0}, ',')));
 }
+
+const Lab = struct {
+    // Only the ordered consumer may perform recovery. It starts at a proven
+    // record boundary and never emits bytes from a speculative failed slot.
+    const Recovery = struct {
+        const Field = struct { from: usize = 0, to: usize = 0, escaped: bool = false, quote: bool = false };
+        input: [65536]u8 = undefined,
+        scratch: [32768]u8 = undefined,
+        out: [65536]u8 = undefined,
+        begin: usize = 0,
+        end: usize = 0,
+        used: usize = 0,
+        file: std.fs.File,
+        dest: std.fs.File,
+        size: usize,
+        fn get(r: *Recovery, p: usize) !u8 {
+            if (p < r.begin or p >= r.end) {
+                r.begin = p;
+                r.end = p + try r.file.preadAll(&r.input, p);
+                if (r.end == p) return error.UnexpectedEof;
+            }
+            return r.input[p - r.begin];
+        }
+        fn flush(r: *Recovery) !void {
+            try r.dest.writeAll(r.out[0..r.used]);
+            r.used = 0;
+        }
+        fn put(r: *Recovery, c: u8) !void {
+            if (r.used == r.out.len) try r.flush();
+            r.out[r.used] = c;
+            r.used += 1;
+        }
+        fn emitField(r: *Recovery, f: Field, single: bool) !void {
+            const quote = f.quote or (single and f.from == f.to);
+            if (quote) try r.put('"');
+            var at = f.from;
+            while (at < f.to) {
+                var part: []const u8 = undefined;
+                if (at >= r.begin and at < r.end) {
+                    part = r.input[at - r.begin .. @min(f.to, r.end) - r.begin];
+                } else {
+                    const len = @min(f.to - at, r.scratch.len);
+                    if (try r.file.preadAll(r.scratch[0..len], at) != len) return error.UnexpectedEof;
+                    part = r.scratch[0..len];
+                }
+                if (f.quote and !f.escaped) {
+                    for (part) |ch| {
+                        if (ch == '"') try r.put('"');
+                        try r.put(ch);
+                    }
+                } else {
+                    if (part.len > r.out.len - r.used) try r.flush();
+                    @memcpy(r.out[r.used..][0..part.len], part);
+                    r.used += part.len;
+                }
+                at += part.len;
+            }
+            if (quote) try r.put('"');
+        }
+        fn replay(r: *Recovery, l: *Lab, from: usize, until: usize) !usize {
+            var p = from;
+            var fs: [256]Field = undefined;
+            while (p < until) {
+                const row_start = p;
+                var count: usize = 0;
+                while (true) {
+                    var f = Field{ .from = p };
+                    if (p < r.size and try r.get(p) == '"') {
+                        p += 1;
+                        f.from = p;
+                        f.escaped = true;
+                        while (p < r.size) {
+                            const ch = try r.get(p);
+                            if (ch == '"') {
+                                if (p + 1 < r.size and try r.get(p + 1) == '"') {
+                                    f.quote = true;
+                                    p += 2;
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (ch == ',' or ch == '\r' or ch == '\n') f.quote = true;
+                            p += 1;
+                        }
+                        f.to = p;
+                        if (p < r.size) p += 1;
+                        while (p < r.size) {
+                            const ch = try r.get(p);
+                            if (ch == ',' or ch == '\n') break;
+                            p += 1;
+                        }
+                    } else {
+                        while (p < r.size) {
+                            const ch = try r.get(p);
+                            if (ch == ',' or ch == '\n') break;
+                            if (ch == '"' or (ch == '\r' and p + 1 < r.size and try r.get(p + 1) != '\n')) f.quote = true;
+                            p += 1;
+                        }
+                        f.to = p;
+                        if (p > f.from and (p == r.size or try r.get(p) == '\n') and try r.get(p - 1) == '\r') f.to -= 1;
+                    }
+                    if (count < fs.len) fs[count] = f;
+                    count += 1;
+                    if (p == r.size or try r.get(p) == '\n') break;
+                    p += 1;
+                }
+                const blank = count == 1 and p - row_start <= 1 and fs[0].from == fs[0].to and !fs[0].escaped;
+                if (p < r.size) p += 1;
+                if (blank and l.template.lower_header.len > 1) continue;
+                const cols = l.template.output_indices;
+                for (cols, 0..) |idx, j| {
+                    if (j > 0) try r.put(',');
+                    try r.emitField(if (idx < count) fs[idx] else .{}, cols.len == 1);
+                }
+                try r.put('\n');
+            }
+            try r.flush();
+            return p;
+        }
+    };
+    const Run = struct { a: usize, b: usize };
+    const Slot = struct { buf: std.ArrayList(u8) = .empty, retry: bool = false, done: bool = false, start: usize = 0, end: usize = 0 };
+    file: std.fs.File,
+    base: usize,
+    size: usize,
+    step: usize,
+    total: usize,
+    template: WorkerContext,
+    runs: []const Run,
+    slots: []Slot,
+    next: usize = 0,
+    sent: usize = 0,
+    failed: bool = false,
+    lock: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    fn canonical(line: []const u8, pos: []const usize, start: usize) bool {
+        var p: usize = 0;
+        for (0..pos.len + 1) |j| {
+            const e = if (j < pos.len) pos[j] - start else line.len;
+            const field = line[p..e];
+            p = e + 1;
+            if (field.len == 0) continue;
+            if (field[0] != '"') {
+                if (std.mem.indexOfAny(u8, field, "\"\r\n") != null) return false;
+                continue;
+            }
+            if (field.len < 2 or field[field.len - 1] != '"') return false;
+            var needed = false;
+            var i: usize = 1;
+            while (i < field.len - 1) : (i += 1) {
+                switch (field[i]) {
+                    '"' => {
+                        if (i + 1 >= field.len - 1 or field[i + 1] != '"') return false;
+                        i += 1;
+                        needed = true;
+                    },
+                    ',', '\n', '\r' => needed = true,
+                    else => {},
+                }
+            }
+            if (!needed) return false;
+        }
+        return true;
+    }
+    fn render(l: *Lab, k: usize, slot: *Slot, b: []u8) !void {
+        const lo = l.base + k * l.step;
+        const off = lo - 1;
+        const end = @min(lo + l.step, l.size) - off;
+        const n = @min(b.len, l.size - off);
+        if (try l.file.preadAll(b[0..n], off) != n) return error.Read;
+        const bytes = b[0..n];
+        var at = (std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.Long) + 1;
+        slot.start = off + at;
+        var c = l.template;
+        c.output_buf = slot.buf;
+        c.output_buf.clearRetainingCapacity();
+        defer slot.buf = c.output_buf;
+        var mem: [32768]u8 = undefined;
+        var arena = std.heap.FixedBufferAllocator.init(&mem);
+        var no_growth = std.heap.FixedBufferAllocator.init(slot.buf.allocatedSlice());
+        no_growth.end_index = slot.buf.capacity;
+        c.allocator = no_growth.allocator();
+        var pos: [256]usize = undefined;
+        var fields: [256][]const u8 = undefined;
+        const width = c.lower_header.len;
+        while (at < end) {
+            const start = at;
+            const r = simd.scanRecordFused(bytes, start, ',', &pos);
+            const e = r.end orelse if (off + n == l.size) n else return error.Long;
+            at = if (e == n) e else e + 1;
+            const fin = if (e > start and bytes[e - 1] == '\r') e - 1 else e;
+            const line = bytes[start..fin];
+            if (line.len == 0 and width > 1) continue;
+            if (r.comma_count >= 256) return error.Wide;
+            const cols = pos[0..r.comma_count];
+            const plain = !r.had_quote and std.mem.indexOfScalar(u8, line, '\r') == null;
+            if (c.output_indices.len != 0 and cols.len + 1 == width and (plain or canonical(line, cols, start))) {
+                var out = &c.output_buf;
+                for (l.runs) |run| {
+                    const s = if (run.a == 0) start else cols[run.a - 1] + 1;
+                    const t = if (run.b == width) fin else cols[run.b - 1];
+                    if (c.output_indices.len == 1 and s == t) try out.appendSlice(c.allocator, "\"\"") else try out.appendSlice(c.allocator, bytes[s..t]);
+                    try out.append(c.allocator, ',');
+                }
+                out.items[out.items.len - 1] = '\n';
+            } else {
+                arena.reset();
+                try processFields(&c, try simd.fieldsFromPositionsUnescaped(line, start, cols, &fields, arena.allocator()));
+            }
+        }
+        slot.end = off + at;
+    }
+    fn work(l: *Lab) void {
+        const a = std.heap.page_allocator;
+        const b = a.alloc(u8, l.step + 16385) catch {
+            l.lock.lock();
+            l.failed = true;
+            l.cond.broadcast();
+            l.lock.unlock();
+            return;
+        };
+        defer a.free(b);
+        while (true) {
+            l.lock.lock();
+            while (!l.failed and l.next < l.total and l.next >= l.sent + l.slots.len) l.cond.wait(&l.lock);
+            if (l.failed or l.next >= l.total) {
+                l.lock.unlock();
+                return;
+            }
+            const k = l.next;
+            l.next += 1;
+            const slot = &l.slots[k % l.slots.len];
+            l.lock.unlock();
+            slot.retry = false;
+            l.render(k, slot, b) catch {
+                slot.retry = true;
+            };
+            l.lock.lock();
+            slot.done = true;
+            l.cond.broadcast();
+            l.lock.unlock();
+        }
+    }
+    fn runLab(t: WorkerContext, file: std.fs.File, base: usize, output: std.fs.File, nt: usize) !void {
+        const a = t.allocator;
+        const nw: usize = std.math.clamp(nt, 1, 8);
+        const requested = std.fmt.parseInt(usize, std.posix.getenv("LAB_KIB") orelse "512", 10) catch 512;
+        const step = std.math.clamp(requested, 64, 3072 / nw) * 1024;
+        const slots = try a.alloc(Slot, try std.math.mul(usize, nw, 2));
+        defer a.free(slots);
+        @memset(slots, .{});
+        defer for (slots) |*sl| sl.buf.deinit(a);
+        for (slots) |*sl| try sl.buf.ensureTotalCapacityPrecise(a, step + 32768);
+        var runs: [256]Run = undefined;
+        var nr: usize = 0;
+        for (t.output_indices) |i| {
+            if (nr > 0 and runs[nr - 1].b == i) {
+                runs[nr - 1].b += 1;
+            } else {
+                runs[nr] = .{ .a = i, .b = i + 1 };
+                nr += 1;
+            }
+        }
+        var lab = Lab{ .template = t, .file = file, .base = base, .size = t.data.len, .step = step, .total = (t.data.len - base + step - 1) / step, .slots = slots, .runs = runs[0..nr] };
+        var ts: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer {
+            lab.lock.lock();
+            lab.failed = true;
+            lab.cond.broadcast();
+            lab.lock.unlock();
+            for (ts[0..spawned]) |thread| thread.join();
+        }
+        for (ts[0..nw]) |*th| {
+            th.* = try std.Thread.spawn(.{}, work, .{&lab});
+            spawned += 1;
+        }
+        var recovery = Recovery{ .file = file, .dest = output, .size = t.data.len };
+        var expected = base;
+        for (0..lab.total) |k| {
+            const sl = &slots[k % slots.len];
+            lab.lock.lock();
+            while (!sl.done and !lab.failed) lab.cond.wait(&lab.lock);
+            if (lab.failed) {
+                lab.lock.unlock();
+                return error.LabRead;
+            }
+            lab.lock.unlock();
+            const limit = @min(base + (k + 1) * step, lab.size);
+            if (expected < limit) {
+                if (sl.retry or sl.start != expected or sl.end < limit) {
+                    expected = try recovery.replay(&lab, expected, limit);
+                } else {
+                    try output.writeAll(sl.buf.items);
+                    expected = sl.end;
+                }
+            }
+            lab.lock.lock();
+            sl.done = false;
+            lab.sent += 1;
+            lab.cond.broadcast();
+            lab.lock.unlock();
+        }
+        if (expected != t.data.len) return error.LabBoundary;
+    }
+};
