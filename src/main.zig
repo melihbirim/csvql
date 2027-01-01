@@ -153,6 +153,9 @@ fn exitCodeForError(err: anyerror) u8 {
         => 2,
         error.StrictModeNonNumericValue,
         error.RaggedRow,
+        error.UnclosedQuote,
+        error.TextAfterQuote,
+        error.StrayCarriageReturn,
         error.EmptyFile,
         error.NoHeader,
         => 3,
@@ -474,7 +477,7 @@ fn printQueryError(err: anyerror) void {
         std.debug.print("execution error: {}\n", .{err});
     }
     if (engine.wantsColumnHint(err)) std.debug.print("hint: csvql --schema <file> lists the columns\n", .{});
-    if (err == error.RaggedRow) std.debug.print("first at line {d}\n", .{engine.ragged_line});
+    if (engine.errorLine(err)) |line| std.debug.print("first at line {d}\n", .{line});
 }
 
 /// Append one audit record for this CLI run. `err_name` is set when the query

@@ -388,6 +388,7 @@ pub fn build(b: *std.Build) void {
         "sql_text", // quotes, spaces and comments in SQL
         "text_code", // numbers that sort as texts do
         "text_columns", // which columns are text
+        "wellformed", // input that is refused
         "file_map", // mmap on POSIX, MapViewOfFile on Windows
     }) |name| {
         const t = b.addTest(.{

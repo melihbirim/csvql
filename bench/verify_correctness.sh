@@ -1189,13 +1189,14 @@ fi
 TOTAL=$((TOTAL + 1))
 EMPTYFILE="$TMP/emptyfile.csv"
 : > "$EMPTYFILE"
-"$CSVQL" "SELECT * FROM '$EMPTYFILE'" > /dev/null 2>/dev/null
+empty_out=$("$CSVQL" "SELECT * FROM '$EMPTYFILE'" 2>&1)
 empty_rc=$?
-if [[ $empty_rc -eq 3 ]]; then
-  printf "  ${GREEN}PASS${RESET}  %s\n" "csvql-only: zero-byte file errors clearly (exit 3) instead of silently succeeding"
+empty_count=$("$CSVQL" --no-header "SELECT COUNT(*) FROM '$EMPTYFILE'" 2>&1)
+if [[ $empty_rc -eq 0 && "$empty_out" == "column0" && "$empty_count" == "0" ]]; then
+  printf "  ${GREEN}PASS${RESET}  %s\n" "zero-byte file is one column, column0, without a row, as in DuckDB"
   PASS=$((PASS + 1))
 else
-  printf "  ${RED}FAIL${RESET}  %s (exit code %d, want 3)\n" "csvql-only: zero-byte file errors clearly (exit 3) instead of silently succeeding" "$empty_rc"
+  printf "  ${RED}FAIL${RESET}  %s (exit code %d, want 0)\n" "zero-byte file is one column, column0, without a row, as in DuckDB" "$empty_rc"
   FAIL=$((FAIL + 1))
 fi
 

@@ -84,6 +84,10 @@ Run it yourself: `zig build verify -Doptimize=ReleaseFast` (or directly:
   no error, wrong rows. 210 random queries per seed over three file sizes, at 1 thread, at
   the default and from a pipe; the columns hold empty fields, ids past 2^53, `nan`, dates,
   numbers as text and quoted fields.
+- **Malformed-input differential** (`bench/verify_malformed.py`, per PR): one defect, or one
+  odd but valid shape, near the start, in the middle or at the end of a file sized for each
+  execution path, read by path, from a pipe and from a redirect: 8,568 comparisons. See
+  [Input that is refused](#input-that-is-refused).
 
 ## Oracle methodology
 
@@ -216,12 +220,36 @@ above:
 | Numeric literal with a leading `0` (`007`) or `+` (`+5`) | Parses as a number (`SUM` works) | CSV sniffer infers `VARCHAR` for the whole column, `SUM`/etc then error |
 | An integer literal **too large for `BIGINT`** (e.g. `9223372036854775808`) in a plain (non-aggregate) `SELECT` | Passed through unchanged, exact text preserved | CSV sniffer infers `DOUBLE`, reformats via IEEE-754 rounding + scientific notation even with no computation — and reformats the column's *other* values too (`123` → `123.0`) |
 | Ragged rows (fewer/more fields than the header) | Short rows padded with empty fields, long rows truncated to header width | CSV sniffer can lose confidence in the header entirely and re-infer the first row as data (`column0`, `column1`, ...) |
-| A zero-byte input file | `error.EmptyFile` (exit 3) | Returns silently with zero rows, no error |
+| `\n` and `\r\n` line ends in one file, or a `\r` as its last byte | Read: every row is right | Error |
 
 These are intentionally excluded from the differential suite's pass/fail assertions —
-asserting parity here would be asserting the wrong thing. The last four rows are locked
-in as csvql-only regression checks in `bench/verify_correctness.sh` instead of a DuckDB
+asserting parity here would be asserting the wrong thing. The rows from the leading `0`
+to the ragged rows are locked in as csvql-only regression checks in `bench/verify_correctness.sh` instead of a DuckDB
 diff, since DuckDB's own behavior in each case isn't the property being tested.
+
+### Input that is refused
+
+DuckDB stops at input a CSV reader can only guess at, and so does csvql (exit 3, with
+the line):
+
+- a quoted field that is never closed: it swallows every row after it;
+- text after a closing quote (`"5"x`), unless it is spaces;
+- a `\r` outside quotes that is not part of a `\r\n`. A file whose every line ends in
+  `\r` alone is read.
+
+Up to 3.4.0 csvql answered these with rows or values missing, and `COUNT(*)` could
+disagree with `COUNT(col)`. The scan that answers the query finds the defect, so the
+file is not read once more for it. An aggregate, `GROUP BY` or `ORDER BY` writes
+nothing. A plain `SELECT` or JOIN may have written rows by then, all from before the
+defect, so check the exit code; DuckDB's shell does the same. A `LIMIT` that is met
+before the defect never sees it; `--strict` reads the whole file first.
+`bench/verify_malformed.py` plants each defect in files of every size and compares csvql
+with DuckDB by path, pipe and redirect (8,568 comparisons).
+
+One space before an opening quote (`1, "a,b"`) is skipped; after two or more the quote is
+part of the value. Blank lines before the header are skipped, a header without a line
+break has no rows, and an empty file is one column, `column0`, without a row, all as in
+DuckDB.
 
 ### Column types past DuckDB's sample
 

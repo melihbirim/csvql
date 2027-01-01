@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const options_mod = @import("options.zig");
 const simd = @import("simd.zig");
 const file_map = @import("file_map.zig");
+const wellformed = @import("wellformed.zig");
 
 /// Re-export options so callers that only import csv can access Options/OutputFormat.
 pub const options = options_mod;
@@ -118,8 +119,20 @@ pub const ChunkPlan = struct {
     /// a record, the byte after that record. Returns true when every
     /// hand-off held. Otherwise moves each start that did not hold to its
     /// predecessor's real record end and returns false: run again.
-    /// `accept` on the `stop` field of each worker context.
+    /// `accept` on the `stop` field of each worker context. Once every
+    /// hand-off holds, a worker that is `suspect` met input csvql refuses: the
+    /// error says which (wellformed.zig). Before, it may have started in the
+    /// middle of a quoted field and seen it wrong.
     pub fn acceptWorkers(self: *ChunkPlan, contexts: anytype) !bool {
+        if (!try self.acceptStops(contexts)) return false;
+        for (contexts) |c| {
+            if (c.suspect) try wellformed.explain(self.allocator, self.data, self.delimiter, self.count());
+        }
+        return true;
+    }
+
+    /// acceptWorkers for workers that look for no such input.
+    pub fn acceptStops(self: *ChunkPlan, contexts: anytype) !bool {
         const stops = try self.allocator.alloc(usize, contexts.len);
         defer self.allocator.free(stops);
         for (contexts, 0..) |c, i| stops[i] = c.stop;
@@ -219,7 +232,6 @@ fn findRecordEndPrefixXor(data: []const u8, start: usize, delimiter: u8) ?usize 
 fn findRecordEndScalar(data: []const u8, start: usize, delimiter: u8) ?usize {
     var i = start;
     var in_quote = false;
-    var at_field_start = true;
     while (i < data.len) {
         const c = data[i];
         if (in_quote) {
@@ -229,20 +241,14 @@ fn findRecordEndScalar(data: []const u8, start: usize, delimiter: u8) ?usize {
                     continue;
                 }
                 in_quote = false;
-                at_field_start = false;
             }
             i += 1;
             continue;
         }
-        if (c == '"' and at_field_start) {
-            in_quote = true;
-            at_field_start = false;
-        } else if (c == delimiter) {
-            at_field_start = true;
+        if (c == '"') {
+            in_quote = simd.opensField(data, start, i, delimiter);
         } else if (c == '\n') {
             return i;
-        } else {
-            at_field_start = false;
         }
         i += 1;
     }
@@ -329,11 +335,35 @@ test "findRecordEndPrefixXor agrees with the scalar path or declines" {
 /// breaks every lookup for that column (issue #103).
 pub const bom = "\xEF\xBB\xBF";
 
+/// Where the first record starts: after the byte order mark and any blank
+/// lines, which DuckDB skips at the top of a file whatever its columns. A file
+/// of blank lines only has its last one as its first record.
+pub fn firstRecord(data: []const u8) usize {
+    const start: usize = if (std.mem.startsWith(u8, data, bom)) bom.len else 0;
+    var at = start;
+    while (at < data.len) {
+        const end = blankLineEnd(data, at) orelse return at;
+        if (end == data.len) return at;
+        at = end;
+    }
+    return at;
+}
+
+/// Where the line after the blank line at `at` starts, or null when the line
+/// there is not blank.
+pub fn blankLineEnd(data: []const u8, at: usize) ?usize {
+    if (data[at] == '\n') return at + 1;
+    if (data[at] == '\r' and at + 1 < data.len and data[at + 1] == '\n') return at + 2;
+    return null;
+}
+
 pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Options) !MmapHeader {
-    const bom_len: usize = if (std.mem.startsWith(u8, data, bom)) bom.len else 0;
+    const first = firstRecord(data);
+    if (first == data.len) return error.NoHeader;
     // Quote-aware, so a quoted header name may hold the delimiter or a newline.
-    const nl = findRecordEnd(data, bom_len, opts.delimiter) orelse return error.NoHeader;
-    var line = data[bom_len..nl];
+    // A header that ends the file without one has no rows.
+    const nl = findRecordEnd(data, first, opts.delimiter) orelse data.len;
+    var line = data[first..nl];
     if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
 
     // No column limit: count the fields, then fill exactly that many names.
@@ -345,7 +375,7 @@ pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Optio
     errdefer a.free(names);
     if (opts.no_input_header) {
         for (names, 0..) |*nm, i| nm.* = try std.fmt.allocPrint(a, "c{d}", .{i + 1});
-        return .{ .names = names, .data_start = bom_len, .owned = true };
+        return .{ .names = names, .data_start = first, .owned = true };
     }
     var it = simd.FieldIterator.init(line, opts.delimiter);
     var doubled_quote = false;
@@ -371,7 +401,7 @@ pub fn resolveMmapHeader(a: Allocator, data: []const u8, opts: options_mod.Optio
             done += 1;
         }
     }
-    return .{ .names = names, .data_start = nl + 1, .owned = doubled_quote };
+    return .{ .names = names, .data_start = @min(nl + 1, data.len), .owned = doubled_quote };
 }
 
 /// RFC 4180 compliant CSV reader

@@ -235,6 +235,9 @@ const Reader = struct {
     to: usize,
     /// Where its last record really ended (csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers write to one cache line.
+    suspect: bool align(std.atomic.cache_line) = false,
     err: ?anyerror = null,
 
     fn run(self: *Reader) void {
@@ -254,7 +257,9 @@ const Reader = struct {
         var pos = self.from;
         while (pos < self.to) {
             release.at(src.data.ptr + pos);
-            const nl = csv.findRecordEnd(src.data, pos, src.delimiter) orelse src.data.len;
+            const scan = simd.scanRecordEnd(src.data, pos, src.delimiter);
+            if (scan.suspect) self.suspect = true;
+            const nl = scan.end orelse src.data.len;
             var end = nl;
             if (end > pos and src.data[end - 1] == '\r') end -= 1;
             const line = src.data[pos..end];

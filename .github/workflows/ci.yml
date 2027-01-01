@@ -216,6 +216,15 @@ jobs:
     - name: Run column-comparison differential
       run: python3 bench/verify_columns.py --seed 1
 
+    # Everything above runs on well-formed CSV. This plants one defect (an
+    # open quote, text after a closing quote, a lone carriage return) or one
+    # odd but valid shape in files sized for each execution path: csvql must
+    # refuse what DuckDB refuses, naming the line, and answer the rest the
+    # same. The builds before it answered with rows or values missing. It has
+    # no seed: the files are the same each time. About 80s.
+    - name: Run malformed-input differential
+      run: python3 bench/verify_malformed.py
+
   # The N-API addon — built AND executed on every platform we publish for.
   #
   # This job exists because of #149: the npm package shipped a binding that

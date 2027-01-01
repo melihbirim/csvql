@@ -102,15 +102,55 @@ pub const FusedScanResult = struct {
     /// the scalar quote-aware state machine for this whole record, same
     /// conservative contract as findRecordEnd's existing fast path.
     had_quote: bool,
+    /// The record looks like input csvql refuses (wellformed.zig): text after
+    /// a closing quote, a '\r' that ends no line, or, where `end` is null, a
+    /// quote still open. Only with had_quote, which is then set too, so that
+    /// a caller's path for plain rows need not ask.
+    suspect: bool,
 };
 
-/// Prototype only (#139) — not yet wired into any production execution path.
 /// See findCommasSIMD's doc comment for the bitmask/@ctz technique this
-/// extends to three simultaneous target bytes instead of one.
+/// extends to three simultaneous target bytes instead of one (#139).
 pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions: []usize) FusedScanResult {
+    return scanRecord(true, data, start, delimiter, positions);
+}
+
+/// scanRecordFused without the delimiters, for a caller that needs the end
+/// only: what csv.findRecordEnd returns, and whether the record is suspect.
+pub fn scanRecordEnd(data: []const u8, start: usize, delimiter: u8) FusedScanResult {
+    return scanRecord(false, data, start, delimiter, &.{});
+}
+
+/// Whether the quote at data[pos] opens a field of the record at `start`: it
+/// is the field's first byte, or comes after one space, as in DuckDB. After
+/// more, or anything else, it is part of the value.
+pub inline fn opensField(data: []const u8, start: usize, pos: usize, delimiter: u8) bool {
+    if (pos == start) return true;
+    const prev = data[pos - 1];
+    if (prev == delimiter) return true;
+    return prev == ' ' and (pos - 1 == start or data[pos - 2] == delimiter);
+}
+
+/// The quote that opens the field at line[i..], by the same rule, or null.
+inline fn openingQuote(line: []const u8, i: usize, delimiter: u8) ?usize {
+    if (i >= line.len or line[i] > '"') return null; // most fields, in one test
+    if (line[i] == '"') return i;
+    return if (line[i] == ' ' and i + 1 < line.len and line[i + 1] == '"' and delimiter != ' ') i + 1 else null;
+}
+
+/// Whether a quoted field may close before data[from..]: a delimiter, a line
+/// break or the end comes next, after any spaces.
+fn closesAfterSpaces(data: []const u8, from: usize, delimiter: u8) bool {
+    for (data[from..]) |c| if (c != ' ') return c == delimiter or c == '\n' or c == '\r';
+    return true;
+}
+
+inline fn scanRecord(comptime want_positions: bool, data: []const u8, start: usize, delimiter: u8, positions: []usize) FusedScanResult {
     const VecSize = 16;
     const Vec = @Vector(VecSize, u8);
-    const nl_vec: Vec = @splat('\n');
+    // One comparison finds '\n' and '\r' both: the bytes up to '\r', of which
+    // the others (a tab, or control bytes) are rare and passed over.
+    const ctl_vec: Vec = @splat('\r');
     const q_vec: Vec = @splat('"');
     const delim_vec: Vec = @splat(delimiter);
 
@@ -118,10 +158,10 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
     var i: usize = start;
     var saw_quote = false;
     var in_quote = false;
+    var suspect = false;
 
     while (i + VecSize <= data.len) {
         const chunk: Vec = data[i..][0..VecSize].*;
-        const q_mask: u16 = @bitCast(@as(@Vector(VecSize, bool), chunk == q_vec));
 
         // Inside a quoted field only the closing quote matters. A chunk with no
         // quote byte is skipped whole, which is what makes long quoted text scan
@@ -129,6 +169,7 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
         // return immediately on any quote and let the caller re-scan the record
         // from the start with a scalar parser.
         if (in_quote) {
+            const q_mask: u16 = @bitCast(@as(@Vector(VecSize, bool), chunk == q_vec));
             if (q_mask == 0) {
                 i += VecSize;
                 continue;
@@ -150,10 +191,27 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
                     m &= ~(@as(u16, 1) << @intCast(bit + 1));
                     continue;
                 }
+                // The closing quote. What follows is nearly always a delimiter,
+                // then often the next field's quote, or the line's end: taken
+                // here, so that this chunk is not read again to find them.
                 in_quote = false;
-                // Resume immediately after the closing quote; the rest of this
-                // chunk has to be re-examined outside quote state.
                 i = pos + 1;
+                if (i == data.len) break;
+                if (data[i] == delimiter) {
+                    if (comma_count < positions.len) {
+                        positions[comma_count] = i;
+                        comma_count += 1;
+                    }
+                    i += 1;
+                    if (openingQuote(data, i, delimiter)) |open| {
+                        in_quote = true;
+                        i = open + 1;
+                    }
+                } else if (data[i] == '\n') {
+                    return .{ .end = i, .comma_count = comma_count, .had_quote = true, .suspect = suspect };
+                } else if (data[i] != '\r' and !closesAfterSpaces(data, i, delimiter)) {
+                    suspect = true;
+                }
                 break;
             } else {
                 i += VecSize; // only escaped pairs in this chunk, still inside
@@ -161,41 +219,34 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
             continue;
         }
 
-        const nl_mask: u16 = @bitCast(@as(@Vector(VecSize, bool), chunk == nl_vec));
-        const delim_mask: u16 = @bitCast(@as(@Vector(VecSize, bool), chunk == delim_vec));
-        const combined: u16 = nl_mask | q_mask | delim_mask;
-        if (combined == 0) {
-            i += VecSize;
-            continue;
-        }
-
-        var m = combined;
-        while (m != 0) {
-            const bit = @ctz(m);
-            const bitval: u16 = @as(u16, 1) << @intCast(bit);
-            const pos = i + bit;
-            if (q_mask & bitval != 0) {
-                // Only a quote at the start of a field opens one; elsewhere it is
-                // an ordinary byte, matching findRecordEndScalar.
-                const at_field_start = pos == start or data[pos - 1] == delimiter;
-                if (at_field_start) {
-                    saw_quote = true;
+        // One mask for every byte that matters, and the byte itself says which
+        // it is: cheaper than a mask of each to test, and delimiters, most of
+        // them, are told first.
+        const quotes: u16 = @bitCast(@as(@Vector(VecSize, bool), chunk == q_vec));
+        const controls: u16 = @bitCast(@as(@Vector(VecSize, bool), chunk <= ctl_vec));
+        const delims: u16 = if (want_positions) @bitCast(@as(@Vector(VecSize, bool), chunk == delim_vec)) else 0;
+        var m = quotes | controls | delims;
+        while (m != 0) : (m &= m - 1) {
+            const pos = i + @ctz(m);
+            const c = data[pos];
+            if (c == delimiter) {
+                if (comma_count < positions.len) {
+                    positions[comma_count] = pos;
+                    comma_count += 1;
+                }
+            } else if (c == '\n') {
+                return .{ .end = pos, .comma_count = comma_count, .had_quote = saw_quote or suspect, .suspect = suspect };
+            } else if (c == '"') {
+                saw_quote = true;
+                if (opensField(data, start, pos, delimiter)) {
                     in_quote = true;
                     i = pos + 1;
                     break;
                 }
-                saw_quote = true;
-                m &= m - 1;
-                continue;
+            } else if (c == '\r' and pos + 1 < data.len) {
+                if (data[pos + 1] == '\n') return .{ .end = pos + 1, .comma_count = comma_count, .had_quote = saw_quote or suspect, .suspect = suspect };
+                suspect = true;
             }
-            if (nl_mask & bitval != 0) {
-                return .{ .end = pos, .comma_count = comma_count, .had_quote = saw_quote };
-            }
-            if (comma_count < positions.len) {
-                positions[comma_count] = pos;
-                comma_count += 1;
-            }
-            m &= m - 1;
         } else {
             i += VecSize; // walked every set bit without leaving this chunk
         }
@@ -211,41 +262,52 @@ pub fn scanRecordFused(data: []const u8, start: usize, delimiter: u8, positions:
                     continue;
                 }
                 in_quote = false;
+                if (!closesAfterSpaces(data, i + 1, delimiter)) suspect = true;
             }
             continue;
         }
         if (c == '"') {
             saw_quote = true;
-            if (i == start or data[i - 1] == delimiter) in_quote = true;
+            if (opensField(data, start, i, delimiter)) in_quote = true;
             continue;
         }
-        if (c == '\n') return .{ .end = i, .comma_count = comma_count, .had_quote = saw_quote };
+        if (c == '\n') return .{ .end = i, .comma_count = comma_count, .had_quote = saw_quote or suspect, .suspect = suspect };
+        if (c == '\r' and i + 1 < data.len and data[i + 1] != '\n') suspect = true;
         if (c == delimiter and comma_count < positions.len) {
             positions[comma_count] = i;
             comma_count += 1;
         }
     }
-    return .{ .end = null, .comma_count = comma_count, .had_quote = saw_quote };
+    suspect = suspect or in_quote;
+    return .{ .end = null, .comma_count = comma_count, .had_quote = saw_quote or suspect, .suspect = suspect };
 }
 
 /// A field as FieldIterator returns it, from its raw bytes between two
-/// delimiters: a field that opens with a quote loses it and everything from
-/// its closing quote on (a `""` pair inside stays doubled); any other field
-/// is returned as it is.
+/// delimiters: a field that opens with a quote (see opensField) loses it and
+/// everything from its closing quote on (a `""` pair inside stays doubled);
+/// any other field is returned as it is.
 pub inline fn unquoteRawField(f: []const u8) []const u8 {
-    if (f.len == 0 or f[0] != '"') return f;
-    var i: usize = 1;
-    while (i < f.len) {
-        if (f[i] == '"') {
-            if (i + 1 < f.len and f[i + 1] == '"') {
-                i += 2;
-                continue;
+    if (f.len == 0 or f[0] > '"') return f; // most fields, in one test
+    if (f[0] == '"') return upToClosingQuote(f[1..]);
+    return if (f[0] == ' ' and f.len > 1 and f[1] == '"') upToClosingQuote(f[2..]) else f;
+}
+
+fn upToClosingQuote(inner: []const u8) []const u8 {
+    var i: usize = 0;
+    while (true) {
+        while (i + 16 <= inner.len) {
+            const c: @Vector(16, u8) = inner[i..][0..16].*;
+            const quotes: u16 = @bitCast(c == @as(@Vector(16, u8), @splat('"')));
+            if (quotes != 0) {
+                i += @ctz(quotes);
+                break;
             }
-            break;
+            i += 16;
         }
-        i += 1;
+        while (i < inner.len and inner[i] != '"') i += 1;
+        if (i + 1 >= inner.len or inner[i + 1] != '"') return inner[0..@min(i, inner.len)];
+        i += 2;
     }
-    return f[1..@min(i, f.len)];
 }
 
 /// The fields of a record from the delimiter positions scanRecordFused
@@ -271,7 +333,8 @@ pub fn fieldsFromPositionsUnescaped(line: []const u8, line_abs: usize, positions
         const e = if (k < positions.len) positions[k] - line_abs else line.len;
         const raw = line[s..e];
         var f = unquoteRawField(raw);
-        if (raw.len > 0 and raw[0] == '"' and hasDoubledQuote(f)) f = try unescapeQuotes(allocator, f);
+        // A quoted field starts past its quote.
+        if (f.ptr != raw.ptr and hasDoubledQuote(f)) f = try unescapeQuotes(allocator, f);
         out[k] = f;
         s = e + 1;
     }
@@ -540,9 +603,9 @@ pub fn parseCSVFieldsStatic(line: []const u8, buf: [][]const u8, delimiter: u8) 
     var i: usize = 0;
     while (true) {
         if (count >= buf.len) return error.TooManyColumns;
-        if (i < line.len and line[i] == '"') {
+        if (openingQuote(line, i, delimiter)) |open| {
             // Quoted field: collect until closing quote, honoring "" escape sequences.
-            i += 1; // skip opening quote
+            i = open + 1;
             const start = i;
             while (i < line.len) {
                 if (line[i] == '"') {
@@ -591,8 +654,8 @@ pub const FieldIterator = struct {
         const line = self.line;
         var i = self.i;
         var field: []const u8 = undefined;
-        if (i < line.len and line[i] == '"') {
-            i += 1;
+        if (openingQuote(line, i, self.delimiter)) |open| {
+            i = open + 1;
             const start = i;
             while (i < line.len) {
                 if (line[i] == '"') {
@@ -744,9 +807,9 @@ pub fn parseCSVFields(line: []const u8, fields: *std.ArrayList([]const u8), allo
     // Quoted fields are heap-allocated (quotes stripped, "" → "); unquoted fields are zero-copy.
     var i: usize = 0;
     while (true) {
-        if (i < line.len and line[i] == '"') {
+        if (openingQuote(line, i, delimiter)) |open| {
             // Quoted field: consume content until the matching closing quote.
-            i += 1; // skip opening quote
+            i = open + 1;
             var field_buf = std.ArrayList(u8){};
             defer field_buf.deinit(allocator);
 
