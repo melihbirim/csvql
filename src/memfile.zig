@@ -34,18 +34,11 @@ pub fn createMemoryBackedFile(allocator: Allocator, name_hint: []const u8) !std.
             return std.fs.File{ .handle = fd };
         },
         else => {
-            // No memory-backed primitive available here — fall back to a
-            // real (self-deleting) temp file, same behavior this replaced.
-            const env_var = if (builtin.os.tag == .windows) "TEMP" else "TMPDIR";
-            const tmp_dir_owned = std.process.getEnvVarOwned(allocator, env_var) catch null;
-            defer if (tmp_dir_owned) |t| allocator.free(t);
-            const tmp_dir: []const u8 = tmp_dir_owned orelse (if (builtin.os.tag == .windows) "." else "/tmp");
-            const stamp = std.time.nanoTimestamp();
-            const tmp_path = try std.fmt.allocPrint(allocator, "{s}{c}csvql_{s}_{d}.tmp", .{ tmp_dir, std.fs.path.sep, name_hint, stamp });
-            defer allocator.free(tmp_path);
-            const f = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true, .read = true });
-            std.fs.cwd().deleteFile(tmp_path) catch {}; // unlink now; fd stays valid until close()
-            return f;
+            // No memory-backed primitive available here: a real temp file,
+            // unlinked now. Its fd stays valid until close().
+            const f = try createTempFile(allocator, name_hint);
+            f.cleanup(allocator);
+            return f.file;
         },
     }
 }
@@ -77,17 +70,24 @@ pub fn createMemoryBackedFileWithPath(allocator: Allocator, name_hint: []const u
             const path = try std.fmt.allocPrint(allocator, "/proc/self/fd/{d}", .{fd});
             return .{ .file = std.fs.File{ .handle = fd }, .path = path, .owns_path = true, .is_real_file = false };
         },
-        else => {
-            const env_var = if (builtin.os.tag == .windows) "TEMP" else "TMPDIR";
-            const tmp_dir_owned = std.process.getEnvVarOwned(allocator, env_var) catch null;
-            defer if (tmp_dir_owned) |t| allocator.free(t);
-            const tmp_dir: []const u8 = tmp_dir_owned orelse (if (builtin.os.tag == .windows) "." else "/tmp");
-            const stamp = std.time.nanoTimestamp();
-            const path = try std.fmt.allocPrint(allocator, "{s}{c}csvql_{s}_{d}.tmp", .{ tmp_dir, std.fs.path.sep, name_hint, stamp });
-            const f = try std.fs.cwd().createFile(path, .{ .truncate = true, .read = true });
-            return .{ .file = f, .path = path, .owns_path = true, .is_real_file = true };
-        },
+        else => return createTempFile(allocator, name_hint),
     }
+}
+
+/// A new file in the temp directory that no other query, thread or process
+/// has: its name is random, and one that exists is refused, not opened. It
+/// stays until the caller calls cleanup().
+pub fn createTempFile(allocator: Allocator, name_hint: []const u8) !FileWithPath {
+    const env_var = if (builtin.os.tag == .windows) "TEMP" else "TMPDIR";
+    const tmp_dir_owned = std.process.getEnvVarOwned(allocator, env_var) catch null;
+    defer if (tmp_dir_owned) |t| allocator.free(t);
+    const tmp_dir: []const u8 = tmp_dir_owned orelse (if (builtin.os.tag == .windows) "C:\\Windows\\Temp" else "/tmp");
+    var id: u64 = undefined;
+    try std.posix.getrandom(std.mem.asBytes(&id)); // not std.crypto.random: see parallel_mmap.Spill
+    const path = try std.fmt.allocPrint(allocator, "{s}{c}csvql_{s}_{x}.tmp", .{ tmp_dir, std.fs.path.sep, name_hint, id });
+    errdefer allocator.free(path);
+    const f = try std.fs.cwd().createFile(path, .{ .read = true, .exclusive = true });
+    return .{ .file = f, .path = path, .owns_path = true, .is_real_file = true };
 }
 
 test "createMemoryBackedFile writes and reads back in RAM" {
@@ -112,4 +112,42 @@ test "createMemoryBackedFileWithPath is reopenable by its own path" {
     var buf: [64]u8 = undefined;
     const n = try reopened.readAll(&buf);
     try std.testing.expectEqualStrings("row1\nrow2\n", buf[0..n]);
+}
+
+test "scratch files made at the same time are not shared" {
+    // The name came from the clock alone, which moves in microseconds on
+    // macOS: two queries could write one file, and read each other's rows.
+    const Maker = struct {
+        id: usize,
+        go: *std.atomic.Value(usize),
+        made: anyerror!FileWithPath = error.NotMade,
+        fn run(self: *@This()) void {
+            // All start at once: one that is late has the clock to itself.
+            // For the same reason not testing.allocator, which takes a lock.
+            _ = self.go.fetchSub(1, .acq_rel);
+            while (self.go.load(.acquire) != 0) std.Thread.yield() catch {};
+            self.made = createTempFile(std.heap.smp_allocator, "same");
+            const f = self.made catch return;
+            f.file.writeAll(std.mem.asBytes(&self.id)) catch {};
+        }
+    };
+    var shared: usize = 0;
+    for (0..500) |_| {
+        var makers: [4]Maker = undefined;
+        var threads: [makers.len]std.Thread = undefined;
+        var go: std.atomic.Value(usize) = .init(makers.len);
+        for (&makers, 0..) |*m, id| m.* = .{ .id = id, .go = &go };
+        for (&threads, &makers) |*t, *m| t.* = try std.Thread.spawn(.{}, Maker.run, .{m});
+        for (threads) |t| t.join();
+        defer for (makers) |m| if (m.made) |f| {
+            f.file.close();
+            f.cleanup(std.heap.smp_allocator);
+        } else |_| {};
+        for (makers) |m| {
+            var got: usize = undefined;
+            _ = try (try m.made).file.preadAll(std.mem.asBytes(&got), 0);
+            if (got != m.id) shared += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), shared);
 }
