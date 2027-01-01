@@ -182,6 +182,14 @@ export function makeImports(shared, { stdout, stderr, exports }) {
       stat(buf, FILE, f.len);
       return 0;
     },
+    // ftruncate. The engine only ever shortens a scratch file; writes grow one.
+    fd_filestat_set_size(fd, size) {
+      const f = open(fd);
+      if (!f) return ERRNO.BADF;
+      if (!f.writable || Number(size) > f.len) return ERRNO.NOTSUP;
+      tab().setUint32(f.entry + 8, Number(size), true);
+      return 0;
+    },
     path_filestat_get(fd, flags, p, n, buf) {
       const f = lookup(text(p, n));
       if (!f) return ERRNO.NOENT;
