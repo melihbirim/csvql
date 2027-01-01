@@ -19,6 +19,7 @@ const Allocator = std.mem.Allocator;
 const csv = @import("csv.zig");
 const fast_count = @import("fast_count.zig");
 const file_map = @import("file_map.zig");
+const simd = @import("simd.zig");
 
 pub const Error = error{ UnclosedQuote, TextAfterQuote, StrayCarriageReturn };
 
@@ -38,14 +39,13 @@ const Record = struct {
     defect: ?Defect = null,
 };
 
-/// The record of `data` at `start`, byte by byte, by csvql's quote rule (a
-/// quote opens a field only at its start), up to its first defect.
+/// The record of `data` at `start`, byte by byte, by csvql's quote rule
+/// (simd.opensField), up to its first defect.
 fn scanRecord(data: []const u8, start: usize, delimiter: u8) Record {
     var i = start;
-    var field_start = true;
     while (i < data.len) : (i += 1) {
         const c = data[i];
-        if (c == '"' and field_start) {
+        if (c == '"' and simd.opensField(data, start, i, delimiter)) {
             const open = i;
             i += 1;
             while (true) : (i += 1) {
@@ -57,12 +57,11 @@ fn scanRecord(data: []const u8, start: usize, delimiter: u8) Record {
             const after = afterSpaces(data, i + 1);
             if (after < data.len and data[after] != delimiter and data[after] != '\n' and data[after] != '\r')
                 return .{ .next = data.len + 1, .defect = .{ .at = i, .err = error.TextAfterQuote } };
-            field_start = false;
         } else if (c == '\n') {
             return .{ .next = i + 1 };
         } else if (c == '\r' and i + 1 < data.len and data[i + 1] != '\n') {
             return .{ .next = data.len + 1, .defect = .{ .at = i, .err = error.StrayCarriageReturn } };
-        } else field_start = c == delimiter;
+        }
     }
     return .{ .next = data.len + 1 };
 }
@@ -194,6 +193,7 @@ pub fn replacement(allocator: Allocator, data: []const u8, delimiter: u8, headed
     errdefer allocator.free(out);
     var quoted = false;
     var field_start = true;
+    var after_space = false; // one, at a field's start (simd.opensField)
     var lines: usize = 1;
     for (out, 0..) |*c, i| {
         if (i < csv.bom.len and std.mem.startsWith(u8, data, csv.bom)) continue;
@@ -203,7 +203,7 @@ pub fn replacement(allocator: Allocator, data: []const u8, delimiter: u8, headed
             continue;
         }
         switch (c.*) {
-            '"' => if (field_start or data[i - 1] == '"') {
+            '"' => if (field_start or after_space or data[i - 1] == '"') {
                 quoted = true;
             },
             '\r' => {
@@ -216,6 +216,7 @@ pub fn replacement(allocator: Allocator, data: []const u8, delimiter: u8, headed
             },
             else => {},
         }
+        after_space = field_start and c.* == ' ';
         field_start = c.* == delimiter or c.* == '\n';
     }
     return out;
@@ -325,7 +326,6 @@ test "replacement: no bytes, and lines that end in a carriage return alone" {
 }
 
 test "the scan that answers queries finds the same record, fields and defects" {
-    const simd = @import("simd.zig");
     var prng = std.Random.DefaultPrng.init(758);
     const random = prng.random();
     var buf: [90]u8 = undefined;
@@ -350,7 +350,9 @@ test "the scan that answers queries finds the same record, fields and defects" {
             } else if (c == '\n') {
                 break at;
             } else if (c == '"') {
-                quoted = at == start or data[at - 1] == delimiter;
+                const before = data[start..at];
+                quoted = before.len == 0 or before[before.len - 1] == delimiter or std.mem.eql(u8, before, " ") or
+                    (before.len > 1 and before[before.len - 1] == ' ' and before[before.len - 2] == delimiter);
             } else if (c == delimiter) {
                 want[n] = at;
                 n += 1;
@@ -371,4 +373,61 @@ test "the scan that answers queries finds the same record, fields and defects" {
         try std.testing.expectEqual(defect, only_end.suspect);
     }
     try std.testing.expect(refused > 20_000 and refused < 180_000);
+}
+
+test "fast_count counts the records, or says it cannot, whatever the quotes" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(759);
+    const random = prng.random();
+    const fields = [_][]const u8{ "", "a", "bcdefghij", " k ", "\"x\"", "\"y,\nz\"", " \"p,\nq\"", " \"r\"  ", "\"s\"\"t\"", "\"\"" };
+    const ends = [_][]const u8{ ",", ",", "\n", "\r\n" };
+    const odd = [_][]const u8{ "t\"u", "  \"v\"", "\"", "\"w\"x", "\r" };
+    var counted: usize = 0;
+    var refused: usize = 0;
+    var buf = std.ArrayList(u8){};
+    defer buf.deinit(a);
+    for (0..40_000) |round| {
+        buf.clearRetainingCapacity();
+        for (0..random.uintLessThan(usize, 120)) |_| {
+            // One file in four has a literal quote or a defect here and there.
+            const from: []const []const u8 = if (round % 4 == 0 and random.uintLessThan(usize, 40) == 0) &odd else &fields;
+            try buf.appendSlice(a, from[random.uintLessThan(usize, from.len)]);
+            try buf.appendSlice(a, ends[random.uintLessThan(usize, ends.len)]);
+        }
+        const data = buf.items;
+
+        var want: u64 = 0;
+        var defect = false;
+        var literal = false;
+        var at: usize = 0;
+        while (at < data.len and !defect) {
+            const rec = scanRecord(data, at, ',');
+            defect = rec.defect != null;
+            want += 1;
+            // A quote outside a quoted field that opens none.
+            var i = at;
+            var quoted = false;
+            while (i < @min(rec.next, data.len)) : (i += 1) {
+                if (data[i] != '"') continue;
+                if (!quoted) {
+                    quoted = simd.opensField(data, at, i, ',');
+                    if (!quoted) literal = true;
+                } else if (i + 1 < data.len and data[i + 1] == '"') i += 1 else quoted = false;
+            }
+            at = rec.next;
+        }
+        errdefer std.debug.print("{f}: {d} records, defect {}, literal {}\n", .{ std.json.fmt(data, .{}), want, defect, literal });
+        const got = fast_count.countRecords(a, data, false, 1 + random.uintLessThan(usize, 4), ',', false, false) catch |err| {
+            try std.testing.expectEqual(error.MalformedCsv, err);
+            try std.testing.expect(defect);
+            refused += 1;
+            continue;
+        };
+        if (got) |count| {
+            try std.testing.expect(!defect);
+            try std.testing.expectEqual(want, count);
+            counted += 1;
+        } else try std.testing.expect(literal or defect);
+    }
+    try std.testing.expect(counted > 30_000 and refused > 1_000);
 }

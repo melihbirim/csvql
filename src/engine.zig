@@ -4731,7 +4731,7 @@ fn executeScalarAgg(
     // Null when a quote inside an unquoted field defeats its parity count;
     // the general scan below counts those files exactly.
     const fast_count_n: ?u64 = if (bare_count_star) counted: {
-        const n = fast_count.countRecords(
+        break :counted fast_count.countRecords(
             allocator,
             data[hinfo.data_start..],
             false, // data_start already skips the header
@@ -4746,8 +4746,6 @@ fn executeScalarAgg(
             },
             else => return err,
         };
-        if (n == null) try wellformed.explain(allocator, data, opts.delimiter, num_cores_sa);
-        break :counted n;
     } else null;
     if (fast_count_n) |n| {
         accum.count = @intCast(n);
@@ -14658,5 +14656,32 @@ test "a column name with a comma works in every clause" {
         const got = try runQueryForTest(allocator, &tmp, data, c[0]);
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "one space before a quote opens the field on every route, two do not, as in DuckDB" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A file for the sequential path, and one over its 1 MiB.
+    for ([_]usize{ 1, 160_000 }) |rows| {
+        var text = std.ArrayList(u8){};
+        defer text.deinit(a);
+        try text.appendSlice(a, "a, \"b\"\n");
+        for (0..rows) |_| try text.appendSlice(a, "1,plain\n");
+        try text.appendSlice(a, " \"2\", \"x,\"\"y\nz\" \n3,  \"two\"\n");
+        const count = try std.fmt.allocPrint(a, "COUNT(*)\n{d}\n", .{rows + 2});
+        defer a.free(count);
+        for ([_][2][]const u8{
+            .{ "SELECT COUNT(*) FROM '{s}'", count },
+            .{ "SELECT a, b FROM '{s}' WHERE b <> 'plain'", "a,b\n2,\"x,\"\"y\nz\"\n3,\"  \"\"two\"\"\"\n" },
+            .{ "SELECT b FROM '{s}' ORDER BY a DESC LIMIT 2", "b\n\"  \"\"two\"\"\"\n\"x,\"\"y\nz\"\n" },
+            .{ "SELECT MAX(a), MAX(b) FROM '{s}' WHERE a = 2", "MAX(a),MAX(b)\n2,\"x,\"\"y\nz\"\n" },
+            .{ "SELECT b, COUNT(*) FROM '{s}' WHERE a > 1 GROUP BY b ORDER BY b DESC LIMIT 1", "b,COUNT(*)\n\"x,\"\"y\nz\",1\n" },
+        }) |c| {
+            const got = try runQueryForTest(a, &tmp, text.items, c[0]);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(c[1], got);
+        }
     }
 }

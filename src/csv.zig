@@ -232,7 +232,6 @@ fn findRecordEndPrefixXor(data: []const u8, start: usize, delimiter: u8) ?usize 
 fn findRecordEndScalar(data: []const u8, start: usize, delimiter: u8) ?usize {
     var i = start;
     var in_quote = false;
-    var at_field_start = true;
     while (i < data.len) {
         const c = data[i];
         if (in_quote) {
@@ -242,20 +241,14 @@ fn findRecordEndScalar(data: []const u8, start: usize, delimiter: u8) ?usize {
                     continue;
                 }
                 in_quote = false;
-                at_field_start = false;
             }
             i += 1;
             continue;
         }
-        if (c == '"' and at_field_start) {
-            in_quote = true;
-            at_field_start = false;
-        } else if (c == delimiter) {
-            at_field_start = true;
+        if (c == '"') {
+            in_quote = simd.opensField(data, start, i, delimiter);
         } else if (c == '\n') {
             return i;
-        } else {
-            at_field_start = false;
         }
         i += 1;
     }

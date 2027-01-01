@@ -41,6 +41,10 @@ SHAPES = [
     ("cr in quotes", '{k},"q\rz"', "\n"), ("lf in quotes", '{k},"q\nz"', "\n"), ("lf in quotes, cr file", '{k},"q\nz"', "\r"),
     ("literal quote", '{k},a"b', "\n"), ("literal quote pair", '{k},a""b', "\n"), ("escaped quotes", '{k},"a""b"""', "\n"),
     ("blank line", "{k},q\n", "\n"),
+    ("space before quote", '{k}, "q, z"', "\n"), ("space before first quote", ' "{k}", "q""z" ', "\n"),
+    ("space before quote, cr file", '{k}, "q\nz"', "\r"), ("lf after a space and a quote", '{k}, "q\nz"', "\n"),
+    ("two spaces before quote", '{k},  "q"', "\n"), ("space, open quote", '{k}, "q', "\n"),
+    ("space, text after quote", '{k}, "b"b', "\n"),
 ]
 LENIENT = [("lf in crlf", "{k},q\n{k},r", "\r\n"), ("crlf in lf", "{k},q\r\n{k},r", "\n")]
 # rows, to land under 1 MiB, between 1 and 10, and over 10

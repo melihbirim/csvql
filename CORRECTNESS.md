@@ -217,7 +217,6 @@ above:
 | An integer literal **too large for `BIGINT`** (e.g. `9223372036854775808`) in a plain (non-aggregate) `SELECT` | Passed through unchanged, exact text preserved | CSV sniffer infers `DOUBLE`, reformats via IEEE-754 rounding + scientific notation even with no computation — and reformats the column's *other* values too (`123` → `123.0`) |
 | Ragged rows (fewer/more fields than the header) | Short rows padded with empty fields, long rows truncated to header width | CSV sniffer can lose confidence in the header entirely and re-infer the first row as data (`column0`, `column1`, ...) |
 | `\n` and `\r\n` line ends in one file, or a `\r` as its last byte | Read: every row is right | Error |
-| A space before an opening quote (` "a,b"`) | The quote is part of the value, and the comma splits it | The field is quoted |
 
 These are intentionally excluded from the differential suite's pass/fail assertions —
 asserting parity here would be asserting the wrong thing. The rows from the leading `0`
@@ -242,9 +241,10 @@ nothing. A plain `SELECT` or JOIN may have written rows by then, all from before
 check the exit code; DuckDB's shell does the same. A `LIMIT` that is met before the
 defect never sees it; `--strict` reads the whole file first.
 `bench/verify_malformed.py` plants each defect in files of every size and compares csvql
-with DuckDB by path, pipe and redirect (6,804 comparisons).
+with DuckDB by path, pipe and redirect (8,568 comparisons).
 
-Blank lines before the header are skipped, a header without a line break has no rows,
+One space before an opening quote (`1, "a,b"`) is skipped; after two or more the quote is
+part of the value. Blank lines before the header are skipped, a header without a line break has no rows,
 and an empty file is one column, `column0`, without a row, all as in DuckDB.
 
 ### Column types past DuckDB's sample

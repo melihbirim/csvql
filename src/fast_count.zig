@@ -111,8 +111,9 @@ fn quoteMayEndAt(rest: []const u8, at: usize, delimiter: u8) bool {
 /// Whether a quote of `closing` in the block at `at` has something after it
 /// that may not be there. `fine` are the bytes that may.
 inline fn badClose(closing: u64, fine: u64, rest: []const u8, at: usize, delimiter: u8) bool {
-    const next_fine = at + BLOCK >= rest.len or mayFollowQuote(rest[at + BLOCK], delimiter);
-    var left = closing & ~nextIs(fine, next_fine);
+    // A quote that is the block's last byte is always looked at: reading the
+    // byte after every block for it cost more.
+    var left = closing & ~nextIs(fine, false);
     while (left != 0) : (left &= left - 1) {
         if (!quoteMayEndAt(rest, at + @ctz(left), delimiter)) return true;
     }
@@ -128,6 +129,24 @@ inline fn opensAfter(c: u8, delimiter: u8) bool {
 /// Only blocks with a quote need it, so it is read here, not carried.
 inline fn firstOk(data: []const u8, at: usize, delimiter: u8, after_field_start: bool) u64 {
     return @intFromBool(if (at == 0) after_field_start else opensAfter(data[at - 1], delimiter));
+}
+
+/// The quotes of `cand`, in the block at `at`, that can open no field. The
+/// masks settle all but two kinds: the block's first byte, whose previous byte
+/// is in the block before, and a quote after one space at a field's start
+/// (simd.opensField). `pre` holds the two bytes before data[0].
+inline fn strayQuotes(cand: u64, data: []const u8, at: usize, pre: [2]u8, delimiter: u8, after_field_start: bool) u64 {
+    var left = cand;
+    while (left != 0) : (left &= left - 1) {
+        const pos = at + @ctz(left);
+        if (pos == 0 and after_field_start) continue;
+        const prev = if (pos >= 1) data[pos - 1] else pre[1];
+        if (pos > 0 and opensAfter(prev, delimiter)) continue;
+        const prev2 = if (pos >= 2) data[pos - 2] else pre[pos];
+        if (prev == ' ' and (prev2 == delimiter or prev2 == '\n')) continue;
+        return left; // one settles it
+    }
+    return 0;
 }
 
 /// Whether the newline at data[at] ends a blank line: an empty line, or a
@@ -214,39 +233,28 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
                     if (half == 0) in_a += @popCount(nl) else in_b += @popCount(nl);
                 }
             } else {
-                const px = prefixXor(q);
-                // Newlines outside a quoted field, under each hypothesis.
-                const when0 = nl & ~px;
-                const when1 = nl & px;
-                // Quote state before each byte under "started outside", and
-                // the bytes a quote may open a field after.
-                const before = (px << 1) ^ (@as(u64, 0) -% @as(u64, carry));
+                // Quote state after each byte and before it, under "started
+                // outside"; the other hypothesis is the complement. No branch
+                // on `carry`, which no predictor can guess.
+                const inside = prefixXor(q) ^ (@as(u64, 0) -% @as(u64, carry));
+                const before = (inside << 1) | carry;
                 const delim = maskOf(block, delimiter);
-                const ok = ((delim | raw_nl | q) << 1) | firstOk(data, i + half * BLOCK, delimiter, after_field_start);
-                stray0 |= q & ~before & ~ok;
-                stray1 |= q & before & ~ok;
-                const px0 = px ^ (@as(u64, 0) -% @as(u64, carry)); // inside, under "started outside"
+                const ok = (delim | raw_nl | q) << 1;
                 const fine = delim | raw_nl | cr | q;
-                bad0 = bad0 or (lone_cr & ~px0) != 0 or badClose(q & before, fine, rest, i + half * BLOCK, delimiter);
-                bad1 = bad1 or (lone_cr & px0) != 0 or badClose(q & ~before, fine, rest, i + half * BLOCK, delimiter);
-                if (carry == 0) {
-                    if (half == 0) {
-                        out_a += @popCount(when0);
-                        in_a += @popCount(when1);
-                    } else {
-                        out_b += @popCount(when0);
-                        in_b += @popCount(when1);
-                    }
-                } else {
-                    if (half == 0) {
-                        out_a += @popCount(when1);
-                        in_a += @popCount(when0);
-                    } else {
-                        out_b += @popCount(when1);
-                        in_b += @popCount(when0);
-                    }
+                // A stray quote settles a hypothesis (countRecords), and the
+                // wrong one meets its first within a few fields: no more work
+                // for it then.
+                if (stray0 == 0) {
+                    (if (half == 0) &out_a else &out_b).* += @popCount(nl & ~inside);
+                    stray0 = strayQuotes(q & ~before & ~ok, data, i + half * BLOCK, pre, delimiter, after_field_start);
+                    bad0 = bad0 or (lone_cr & ~inside) != 0 or badClose(q & before, fine, rest, i + half * BLOCK, delimiter);
                 }
-                carry ^= @intCast(@popCount(q) & 1);
+                if (stray1 == 0) {
+                    (if (half == 0) &in_a else &in_b).* += @popCount(nl & inside);
+                    stray1 = strayQuotes(q & before & ~ok, data, i + half * BLOCK, pre, delimiter, after_field_start);
+                    bad1 = bad1 or (lone_cr & inside) != 0 or badClose(q & ~before, fine, rest, i + half * BLOCK, delimiter);
+                } else if (stray0 != 0) return .{ .stray_if_outside = true, .stray_if_inside = true };
+                carry = @intCast(inside >> 63);
             }
         }
     }
@@ -263,26 +271,25 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
             }
             if (carry == 0) out_a += @popCount(nl) else in_a += @popCount(nl);
         } else {
-            const px = prefixXor(q);
-            const when0 = nl & ~px;
-            const when1 = nl & px;
-            const before = (px << 1) ^ (@as(u64, 0) -% @as(u64, carry));
+            const inside = prefixXor(q) ^ (@as(u64, 0) -% @as(u64, carry));
+            const before = (inside << 1) | carry;
             const delim = maskOf(block, delimiter);
-            const ok = ((delim | raw_nl | q) << 1) | firstOk(data, i, delimiter, after_field_start);
-            stray0 |= q & ~before & ~ok;
-            stray1 |= q & before & ~ok;
-            const px0 = px ^ (@as(u64, 0) -% @as(u64, carry)); // inside, under "started outside"
+            const ok = (delim | raw_nl | q) << 1;
             const fine = delim | raw_nl | cr | q;
-            bad0 = bad0 or (lone_cr & ~px0) != 0 or badClose(q & before, fine, rest, i, delimiter);
-            bad1 = bad1 or (lone_cr & px0) != 0 or badClose(q & ~before, fine, rest, i, delimiter);
-            if (carry == 0) {
-                out_a += @popCount(when0);
-                in_a += @popCount(when1);
-            } else {
-                out_a += @popCount(when1);
-                in_a += @popCount(when0);
+            // A stray quote settles a hypothesis (countRecords), and the
+            // wrong one meets its first within a few fields: no more work
+            // for it then.
+            if (stray0 == 0) {
+                out_a += @popCount(nl & ~inside);
+                stray0 = strayQuotes(q & ~before & ~ok, data, i, pre, delimiter, after_field_start);
+                bad0 = bad0 or (lone_cr & ~inside) != 0 or badClose(q & before, fine, rest, i, delimiter);
             }
-            carry ^= @intCast(@popCount(q) & 1);
+            if (stray1 == 0) {
+                in_a += @popCount(nl & inside);
+                stray1 = strayQuotes(q & before & ~ok, data, i, pre, delimiter, after_field_start);
+                bad1 = bad1 or (lone_cr & inside) != 0 or badClose(q & ~before, fine, rest, i, delimiter);
+            } else if (stray0 != 0) return .{ .stray_if_outside = true, .stray_if_inside = true };
+            carry = @intCast(inside >> 63);
         }
     }
     out.if_outside = out_a + out_b;
@@ -297,7 +304,7 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
         defer tail_ok = opensAfter(data[i], delimiter);
         switch (data[i]) {
             '"' => {
-                if (!tail_ok) {
+                if (!tail_ok and strayQuotes(1, data, i, pre, delimiter, after_field_start) != 0) {
                     if (in_quote_outside_hyp) stray_tail1 = true else stray_tail0 = true;
                 }
                 if (!quoteMayEndAt(rest, i, delimiter)) {
