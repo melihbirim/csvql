@@ -67,6 +67,8 @@ export fn csvql_run(sql: [*]const u8, len: usize, threads: usize, format: u32) c
         else
             @errorName(err);
         std.fs.File.stderr().writeAll(msg) catch {};
+        if (engine.errorLine(err)) |line|
+            std.fs.File.stderr().writeAll(std.fmt.bufPrint(&buf, "\nfirst at line {d}", .{line}) catch "") catch {};
         return 1;
     };
     return 0;
