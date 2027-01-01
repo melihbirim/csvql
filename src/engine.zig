@@ -14607,6 +14607,7 @@ test "input a reader can only guess at is refused, and odd but clear input is re
     }) |c| for (queries) |q| {
         try std.testing.expectError(c[1], runQueryForTest(allocator, &tmp, c[0], q));
         try std.testing.expectEqual(@as(?usize, c[2]), errorLine(c[1]));
+        if (builtin.os.tag == .windows) continue; // runStdinForTest needs POSIX pipes
         const sql = try std.mem.replaceOwned(u8, allocator, q, "{s}", "-");
         defer allocator.free(sql);
         for ([_]bool{ true, false }) |piped| {
@@ -14627,6 +14628,7 @@ test "input a reader can only guess at is refused, and odd but clear input is re
         const got = try runQueryForTest(allocator, &tmp, c[0], c[1]);
         defer allocator.free(got);
         try std.testing.expectEqualStrings(c[2], got);
+        if (builtin.os.tag == .windows) continue; // runStdinForTest needs POSIX pipes
         const sql = try std.mem.replaceOwned(u8, allocator, c[1], "{s}", "-");
         defer allocator.free(sql);
         for ([_]bool{ true, false }) |piped| {
