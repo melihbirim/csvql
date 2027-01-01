@@ -1239,8 +1239,8 @@ pub const RecordWriter = struct {
     /// For CSV: writes the row unless `no_header` is true.
     /// For JSON/JSONL: stores column names for use as object keys (ignores `no_header`).
     pub fn writeHeader(self: *RecordWriter, fields: []const []const u8, no_header: bool) !void {
-        // A quoted identifier carries 0x1F for each space (parser.ident_space);
-        // print the space.
+        // A quoted identifier carries 0x1F for each space and 0x1E for each
+        // comma (parser.ident_space, ident_comma); print those.
         const a = std.heap.page_allocator;
         const shown = try a.alloc([]const u8, fields.len);
         defer a.free(shown);
@@ -1249,9 +1249,10 @@ pub const RecordWriter = struct {
         };
         for (fields, 0..) |f, i| {
             shown[i] = f;
-            if (std.mem.indexOfScalar(u8, f, 0x1F) != null) {
+            if (std.mem.indexOfAny(u8, f, "\x1E\x1F") != null) {
                 const copy = try a.dupe(u8, f);
                 std.mem.replaceScalar(u8, copy, 0x1F, ' ');
+                std.mem.replaceScalar(u8, copy, 0x1E, ',');
                 shown[i] = copy;
             }
         }

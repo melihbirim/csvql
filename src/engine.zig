@@ -394,10 +394,12 @@ pub fn deniedColumnIn(sql: []const u8, deny: []const []const u8) ?[]const u8 {
 }
 
 /// Case-insensitive, with a space in `name` also matching parser.ident_space,
-/// which is how a quoted identifier's spaces reach the parsed SQL (#280).
+/// which is how a quoted identifier's spaces reach the parsed SQL (#280), and a
+/// comma parser.ident_comma.
 fn sameName(sql_part: []const u8, name: []const u8) bool {
     for (sql_part, name) |a, b| {
         if (b == ' ' and (a == ' ' or a == parser.ident_space)) continue;
+        if (b == ',' and (a == ',' or a == parser.ident_comma)) continue;
         if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
     }
     return true;
@@ -449,7 +451,7 @@ fn allowedColumns(allocator: Allocator, path: []const u8, opts: options_mod.Opti
         if (nameHoldsDenied(name, opts.deny_columns)) continue :outer;
         if (std.mem.indexOfAny(u8, name, "\t\"'") != null) return error.DeniedColumnSelectStar;
         const ref = try allocator.dupe(u8, name);
-        std.mem.replaceScalar(u8, ref, ' ', parser.ident_space);
+        parser.hideIdentBytes(ref);
         try out.append(allocator, ref);
     }
     if (out.items.len == 0) return error.DeniedColumn;
@@ -2274,7 +2276,7 @@ fn executeStagedJoin(
                 found = true;
                 for (names) |name| {
                     const ref = try aa.dupe(u8, name); // as the parser writes a quoted name
-                    std.mem.replaceScalar(u8, ref, ' ', parser.ident_space);
+                    parser.hideIdentBytes(ref);
                     const dup = dup_names.contains(try normalizedName(aa, name));
                     try selected.append(aa, if (dup) try std.fmt.allocPrint(aa, "{s}.{s} AS {s}", .{ alias, ref, ref }) else ref);
                 }
@@ -11364,6 +11366,26 @@ test "column names with spaces: quoted identifiers, deny list and SELECT * (#280
     const star = try runQueryForTestOpts(allocator, &tmp, data, "SELECT * FROM '{s}'", deny);
     defer allocator.free(star);
     try std.testing.expectEqualStrings("First Name,city\nAnn,New York\nBob,Boston\n", star);
+}
+
+test "a column name with a comma works in every clause" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "a,\"City, State\"\n1,x\n2,y\n3,x\n";
+    for ([_][2][]const u8{
+        .{ "SELECT \"City, State\", a FROM '{s}'", "\"City, State\",a\nx,1\ny,2\nx,3\n" },
+        .{ "SELECT a FROM '{s}' WHERE \"City, State\" = 'y'", "a\n2\n" },
+        .{ "SELECT a FROM '{s}' WHERE \"City, State\" IN ('y', 'x,y')", "a\n2\n" },
+        .{ "SELECT a FROM '{s}' ORDER BY \"City, State\" DESC, a", "a\n2\n1\n3\n" },
+        .{ "SELECT [City, State], SUM(a) AS s FROM '{s}' GROUP BY [City, State] ORDER BY s", "\"City, State\",s\ny,2\nx,4\n" },
+        .{ "SELECT MAX(`City, State`) AS m FROM '{s}'", "m\ny\n" },
+        .{ "SELECT UPPER(\"City, State\") AS u FROM '{s}' LIMIT 1", "u\nX\n" },
+    }) |c| {
+        const got = try runQueryForTest(allocator, &tmp, data, c[0]);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
 }
 
 test "ORDER BY on one thread writes the same bytes as on four" {
