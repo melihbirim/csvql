@@ -198,8 +198,9 @@ fn toolCsvQuery(
         // Refused or failed queries are audited too: blocked attempts are what
         // a reviewer looks for first (#308).
         if (g_audit) |ap| audit.record(allocator, ap, sql, null, null, @errorName(err));
+        var line_buf: [48]u8 = undefined;
         const msg = if (engine.describeError(err)) |d|
-            try std.fmt.allocPrint(allocator, "Query error: {s} ({s}){s}", .{ d, @errorName(err), if (engine.wantsColumnHint(err)) ". Call csv_schema to see the columns." else "" })
+            try std.fmt.allocPrint(allocator, "Query error: {s} ({s}){s}{s}", .{ d, @errorName(err), atLine(&line_buf, err), if (engine.wantsColumnHint(err)) ". Call csv_schema to see the columns." else "" })
         else
             try std.fmt.allocPrint(allocator, "Query error: {s}", .{@errorName(err)});
         defer allocator.free(msg);
@@ -270,10 +271,11 @@ fn toolCsvSchema(
 
     const res = runQuery(allocator, sql, .json) catch |err| {
         if (g_audit) |ap| audit.record(allocator, ap, sql, null, null, @errorName(err));
+        var line_buf: [48]u8 = undefined;
         const msg = try std.fmt.allocPrint(
             allocator,
-            "Error reading '{s}': {s}",
-            .{ file, @errorName(err) },
+            "Error reading '{s}': {s}{s}",
+            .{ file, @errorName(err), atLine(&line_buf, err) },
         );
         defer allocator.free(msg);
         try sendToolError(allocator, id, msg, resp);
@@ -551,6 +553,12 @@ fn sendToolResult(
 }
 
 /// Send a tool error result (isError: true).
+/// Where in the file the error is, when it is about one line of it.
+fn atLine(buf: []u8, err: anyerror) []const u8 {
+    const line = engine.errorLine(err) orelse return "";
+    return std.fmt.bufPrint(buf, ", first at line {d}", .{line}) catch "";
+}
+
 fn sendToolError(
     allocator: Allocator,
     id: ?std.json.Value,
@@ -663,6 +671,29 @@ test "runQuery injects DEFAULT_ROW_CAP when the query has no LIMIT" {
     defer allocator.free(limited.output);
     try std.testing.expect(!limited.row_capped);
     try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, limited.output, "{"));
+}
+
+test "an error about a broken CSV names the line" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "a,b\n1,2\n3,\"x\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath("t.csv", &path_buf);
+    const sql = try std.fmt.allocPrint(allocator, "SELECT COUNT(*) FROM '{s}'", .{path});
+    defer allocator.free(sql);
+
+    var args = std.json.ObjectMap.init(allocator);
+    defer args.deinit();
+    try args.put("sql", .{ .string = sql });
+    try args.put("file", .{ .string = path });
+    for ([_]*const @TypeOf(toolCsvQuery){ toolCsvQuery, toolCsvSchema }) |tool| {
+        var resp = ManagedList.init(allocator);
+        defer resp.deinit();
+        try tool(allocator, null, args, &resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "UnclosedQuote") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "first at line 3") != null);
+    }
 }
 
 test "csv_list finds CSV files in subfolders" {
