@@ -41,6 +41,11 @@ description: "Notes on building csvql, an analytical CSV query engine for AI age
 </header>
 
 <main class="wrap">
+  <a class="post" href="newline-in-quoted-field-parallel-csv.html">
+    <div class="date">2027-01-01</div>
+    <h2>A Newline Inside a Quoted CSV Field Can Break a Parallel Scan. Here Is How csvql Checks.</h2>
+    <p>A line break inside quotes makes it impossible to split a CSV safely by looking for newlines. How csvql checks each split, and what a wrong guess costs.</p>
+  </a>
   <a class="post" href="number-column-turns-to-text-late-in-csv.html">
     <div class="date">2026-12-29</div>
     <h2>One "n/a" at Row 40,000: What a CSV Number Column Does in csvql, DuckDB, Polars and DataFusion</h2>
