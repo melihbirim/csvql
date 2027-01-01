@@ -61,7 +61,7 @@ for (const threads of [1, 4]) {
   assert.equal(await query(`SELECT o.order_id, n."City, State" FROM 'orders.csv' o JOIN 'names.csv' n ON o.country = n.code WHERE o.order_id < 0`), 'order_id,"City, State"\n');
   assert.equal(await query(`SELECT "City, State" FROM 'names.csv'`), '"City, State"\n"Austin, TX"\nBerlin\n');
   const broken = await engine.run("SELECT COUNT(*) FROM 'broken.csv'");
-  assert.match(broken.error ?? "", /UnclosedQuote/);
+  assert.equal(broken.error, "a quoted field is never closed (UnclosedQuote)\nfirst at line 3");
 }
 
 clearTimeout(timer);
