@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const parser = @import("parser.zig");
 const engine = @import("engine.zig");
 const options_mod = @import("options.zig");
+const memfile = @import("memfile.zig");
 
 const napi = @cImport(@cInclude("node_api.h"));
 
@@ -94,16 +95,10 @@ fn runQuery(sql: []const u8, format: options_mod.OutputFormat) ![]u8 {
     const opts = options_mod.Options{ .format = format, .table_mode = .off };
 
     if (builtin.os.tag == .windows) {
-        const tmp_dir = std.process.getEnvVarOwned(allocator, "TEMP") catch
-            try allocator.dupe(u8, "C:\\Windows\\Temp");
-        defer allocator.free(tmp_dir);
-        const tmp_path = try std.fmt.allocPrint(allocator, "{s}\\csvql_{d}.tmp", .{ tmp_dir, std.time.nanoTimestamp() });
-        defer allocator.free(tmp_path);
-        const tmp_file = try std.fs.createFileAbsolute(tmp_path, .{ .read = true });
-        defer {
-            tmp_file.close();
-            std.fs.deleteFileAbsolute(tmp_path) catch {};
-        }
+        const tmp = try memfile.createTempFile(allocator, "node");
+        defer tmp.cleanup(allocator);
+        const tmp_file = tmp.file;
+        defer tmp_file.close();
         try engine.execute(allocator, q, tmp_file, opts);
         try tmp_file.seekTo(0);
         return tmp_file.readToEndAlloc(allocator, 256 * 1024 * 1024);

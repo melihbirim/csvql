@@ -17,6 +17,7 @@ const parser = @import("parser.zig");
 const engine = @import("engine.zig");
 const options_mod = @import("options.zig");
 const audit = @import("audit.zig");
+const memfile = @import("memfile.zig");
 const Allocator = std.mem.Allocator;
 
 // Zig 0.15: std.ArrayList is unmanaged (allocator per-call).
@@ -400,31 +401,11 @@ const QueryResult = struct {
 };
 
 /// Run one query to a temp file and return its raw output.
-/// Uses the OS temp dir (TMPDIR/TEMP) with a unique name so it works on
-/// Windows too and parallel test processes don't collide.
 fn runOnce(allocator: Allocator, q: parser.Query, format: options_mod.OutputFormat) ![]u8 {
-    const tmp_base = if (builtin.os.tag == .windows)
-        (std.process.getEnvVarOwned(allocator, "TEMP") catch null)
-    else
-        (std.process.getEnvVarOwned(allocator, "TMPDIR") catch null);
-    defer if (tmp_base) |b| allocator.free(b);
-    const base = tmp_base orelse (if (builtin.os.tag == .windows) "." else "/tmp");
-
-    const name = try std.fmt.allocPrint(allocator, ".csvql_mcp_{d}.tmp", .{std.time.nanoTimestamp()});
-    defer allocator.free(name);
-    const tmp_path = try std.fs.path.join(allocator, &.{ base, name });
-    defer allocator.free(tmp_path);
-    const absolute = std.fs.path.isAbsolute(tmp_path);
-
-    const tmp_file = if (absolute)
-        try std.fs.createFileAbsolute(tmp_path, .{ .read = true })
-    else
-        try std.fs.cwd().createFile(tmp_path, .{ .read = true });
-    defer {
-        tmp_file.close();
-        if (absolute) std.fs.deleteFileAbsolute(tmp_path) catch {} else std.fs.cwd().deleteFile(tmp_path) catch {};
-    }
-
+    const tmp = try memfile.createTempFile(allocator, "mcp");
+    defer tmp.cleanup(allocator);
+    const tmp_file = tmp.file;
+    defer tmp_file.close();
     try engine.execute(allocator, q, tmp_file, sandboxOptions(format));
 
     try tmp_file.seekTo(0);
