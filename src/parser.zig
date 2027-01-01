@@ -827,40 +827,22 @@ pub fn isWriteStatement(sql: []const u8) bool {
 /// headers turn it back into a space (#280).
 pub const ident_space: u8 = 0x1F;
 
-/// The same for a comma ("City, State"), which would split the list the name
-/// is in.
-pub const ident_comma: u8 = 0x1E;
-
-/// A byte of a column name as the parsed SQL has it.
-fn identByte(c: u8) u8 {
-    return switch (c) {
-        ' ' => ident_space,
-        ',' => ident_comma,
-        else => c,
-    };
-}
-
-/// `name`, in place, as the parser writes a quoted identifier.
-pub fn hideIdentBytes(name: []u8) void {
-    for (name) |*c| c.* = identByte(c.*);
-}
-
 /// Whether a FROM names standard input.
 pub fn isStdin(path: []const u8) bool {
     return std.mem.eql(u8, path, "-") or std.mem.eql(u8, path, "stdin");
 }
 
-/// Lowercase a header name into `dst` (same length) with spaces and
-/// commas mapped as identByte does, so it matches a quoted identifier from the query.
+/// Lowercase a header name into `dst` (same length) with spaces mapped to
+/// ident_space, so it matches a quoted identifier from the query.
 pub fn normalizeHeaderName(dst: []u8, src: []const u8) void {
-    for (src, 0..) |c, i| dst[i] = std.ascii.toLower(identByte(c));
+    for (src, 0..) |c, i| dst[i] = if (c == ' ') ident_space else std.ascii.toLower(c);
 }
 
-/// Rewrite quoted identifiers to bare names, with identByte for spaces and commas.
+/// Rewrite quoted identifiers to bare names with ident_space for spaces.
 /// Backticks and brackets are always identifiers. A double-quoted string is
 /// one only where it cannot be a value: not after a comparison operator,
 /// LIKE, ILIKE, THEN or ELSE, not inside an IN (...) list, and only when it
-/// looks like a name (no leading or trailing space or comma).
+/// looks like a name (no leading or trailing space).
 fn rewriteQuotedIdentifiers(allocator: Allocator, input: []const u8) ![]u8 {
     var out = std.ArrayList(u8){};
     errdefer out.deinit(allocator);
@@ -901,7 +883,7 @@ fn rewriteQuotedIdentifiers(allocator: Allocator, input: []const u8) ![]u8 {
                 const name = input[i + 1 .. end];
                 const is_ident = c != '"' or (!in_list and !inValuePosition(out.items) and looksLikeName(name));
                 if (is_ident) {
-                    for (name) |ch| try out.append(allocator, identByte(ch));
+                    for (name) |ch| try out.append(allocator, if (ch == ' ') ident_space else ch);
                 } else {
                     try out.appendSlice(allocator, input[i .. end + 1]);
                 }
@@ -916,9 +898,8 @@ fn rewriteQuotedIdentifiers(allocator: Allocator, input: []const u8) ![]u8 {
 }
 
 fn looksLikeName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for ([_]u8{ name[0], name[name.len - 1] }) |ch| if (ch == ' ' or ch == ',') return false;
-    for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == ' ' or ch == '_' or ch == '-' or ch == '.' or ch == ',')) return false;
+    if (name.len == 0 or name[0] == ' ' or name[name.len - 1] == ' ') return false;
+    for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == ' ' or ch == '_' or ch == '-' or ch == '.')) return false;
     return true;
 }
 
@@ -1406,7 +1387,7 @@ pub fn parseAt(allocator: Allocator, raw_input: []const u8, now_ts: i64) !Query 
 /// known here.
 fn selectedPlace(columns: []const []const u8, key: []const u8) ?usize {
     if (for (key) |c| {
-        if (!isAliasIdentChar(c) and c != '.' and c != ident_space and c != ident_comma) break false;
+        if (!isAliasIdentChar(c) and c != '.' and c != ident_space) break false;
     } else true) return null;
     for (columns, 1..) |col, place| {
         const expr = sql_text.splitAlias(col).expr;
@@ -2558,8 +2539,8 @@ fn bindValue(arena: Allocator, column: []const u8, op: Operator, value: []const 
             .as_text = false,
         } };
         if (kind == .call) return error.UnsupportedWhereFunction;
-        // A space or comma there means it was written `First Name` or [First Name].
-        if (std.mem.indexOfAny(u8, value, &.{ ident_space, ident_comma }) != null) return error.ColumnNotFound;
+        // A space there means it was written `First Name` or [First Name].
+        if (std.mem.indexOfScalar(u8, value, ident_space) != null) return error.ColumnNotFound;
         return null;
     };
     const left = cols.index(column) orelse return error.ColumnNotFound;

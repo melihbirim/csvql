@@ -8,7 +8,6 @@
 //! the note, so a thread that finds it `busy` leaves it alone.
 const std = @import("std");
 const ident_space = @import("parser.zig").ident_space;
-const ident_comma = @import("parser.zig").ident_comma;
 
 /// A longer name is left out of the message.
 const max_name = 64;
@@ -52,7 +51,7 @@ pub fn orderBy(name: []const u8, headers: []const []const []const u8) error{Orde
     // A header is file content: no control characters reach the terminal.
     // The parser's stand-in for a space in a quoted name is one of them.
     for (buf[0..text.len]) |*c| {
-        if (c.* == ident_space) c.* = ' ' else if (c.* == ident_comma) c.* = ',' else if (std.ascii.isControl(c.*)) c.* = '?';
+        if (c.* == ident_space) c.* = ' ' else if (std.ascii.isControl(c.*)) c.* = '?';
     }
     return error.OrderByColumnNotFound;
 }
@@ -83,7 +82,7 @@ fn distance(a: []const u8, b: []const u8) usize {
 }
 
 fn lower(c: u8) u8 {
-    return if (c == ident_space) ' ' else if (c == ident_comma) ',' else std.ascii.toLower(c);
+    return if (c == ident_space) ' ' else std.ascii.toLower(c);
 }
 
 test "distance: typos count one each, case none" {
