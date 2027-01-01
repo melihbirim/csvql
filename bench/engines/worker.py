@@ -92,7 +92,7 @@ def make_query(engine, fmt, shape, path):
         }[shape]
 
     if engine == "pyarrow":
-        import pyarrow as pa, pyarrow.compute as pc, pyarrow.csv as pacsv, pyarrow.parquet as pq
+        import pyarrow.compute as pc, pyarrow.csv as pacsv, pyarrow.parquet as pq
         cols = COLS[shape]
         if fmt == "csv":
             load = lambda: pacsv.read_csv(path, convert_options=pacsv.ConvertOptions(include_columns=cols))
