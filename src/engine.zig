@@ -2,6 +2,7 @@ const std = @import("std");
 const parser = @import("parser.zig");
 const csv = @import("csv.zig");
 const bulk_csv = @import("bulk_csv.zig");
+const wellformed = @import("wellformed.zig");
 const parallel_mmap = @import("parallel_mmap.zig");
 const fast_count = @import("fast_count.zig");
 const DistinctRows = @import("distinct_rows.zig").DistinctRows;
@@ -393,10 +394,12 @@ pub fn deniedColumnIn(sql: []const u8, deny: []const []const u8) ?[]const u8 {
 }
 
 /// Case-insensitive, with a space in `name` also matching parser.ident_space,
-/// which is how a quoted identifier's spaces reach the parsed SQL (#280).
+/// which is how a quoted identifier's spaces reach the parsed SQL (#280), and a
+/// comma parser.ident_comma.
 fn sameName(sql_part: []const u8, name: []const u8) bool {
     for (sql_part, name) |a, b| {
         if (b == ' ' and (a == ' ' or a == parser.ident_space)) continue;
+        if (b == ',' and (a == ',' or a == parser.ident_comma)) continue;
         if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
     }
     return true;
@@ -448,7 +451,7 @@ fn allowedColumns(allocator: Allocator, path: []const u8, opts: options_mod.Opti
         if (nameHoldsDenied(name, opts.deny_columns)) continue :outer;
         if (std.mem.indexOfAny(u8, name, "\t\"'") != null) return error.DeniedColumnSelectStar;
         const ref = try allocator.dupe(u8, name);
-        std.mem.replaceScalar(u8, ref, ' ', parser.ident_space);
+        parser.hideIdentBytes(ref);
         try out.append(allocator, ref);
     }
     if (out.items.len == 0) return error.DeniedColumn;
@@ -600,7 +603,12 @@ pub fn resolveQuery(allocator: Allocator, query: *parser.Query, opts: options_mo
 fn stageXlsx(allocator: Allocator, staged: *std.ArrayList(memfile.FileWithPath), path: []const u8) ![]const u8 {
     const csv_bytes = try xlsx.fileToCsv(allocator, path);
     defer allocator.free(csv_bytes);
-    const f = try memfile.createMemoryBackedFileWithPath(allocator, "xlsx");
+    return stageBytes(allocator, staged, csv_bytes);
+}
+
+/// The path of a memory-backed file that holds `csv_bytes`.
+fn stageBytes(allocator: Allocator, staged: *std.ArrayList(memfile.FileWithPath), csv_bytes: []const u8) ![]const u8 {
+    const f = try memfile.createMemoryBackedFileWithPath(allocator, "staged");
     staged.append(allocator, f) catch |err| {
         f.file.close();
         f.cleanup(allocator);
@@ -608,6 +616,58 @@ fn stageXlsx(allocator: Allocator, staged: *std.ArrayList(memfile.FileWithPath),
     };
     try f.file.writeAll(csv_bytes);
     return f.path;
+}
+
+/// Refuse the file when its header is not CSV csvql can answer for, as DuckDB
+/// does. The scan that answers the query checks the rows
+/// (simd.FusedScanResult.suspect), so no query reads the file once more.
+/// Returns what to read in its place when it is empty or its lines end in a
+/// carriage return alone (wellformed.replacement), which the caller frees.
+fn checkInput(allocator: Allocator, file: std.fs.File, opts: options_mod.Options) !?[]u8 {
+    const st = try file.stat();
+    if (st.kind != .file) return null;
+    if (st.size == 0) {
+        // /proc files say 0 and have bytes.
+        var byte: [1]u8 = undefined;
+        if (try file.pread(&byte, 0) > 0) return null;
+        return try wellformed.replacement(allocator, "", opts.delimiter, !opts.no_input_header);
+    }
+    const data = try file_map.map(file, st.size);
+    defer file_map.unmap(data);
+    if (try wellformed.replacement(allocator, data, opts.delimiter, !opts.no_input_header)) |bytes| {
+        errdefer allocator.free(bytes);
+        try wellformed.check(allocator, bytes, opts.delimiter, 1);
+        return bytes;
+    }
+    const first = csv.firstRecord(data);
+    const end = csv.findRecordEnd(data, first, opts.delimiter) orelse data.len;
+    try wellformed.checkRecord(data[first..end], 1 + std.mem.count(u8, data[0..first], "\n"), opts.delimiter);
+    return null;
+}
+
+/// checkInput for a file named in the query: the path to read.
+fn checkedPath(allocator: Allocator, staged: *std.ArrayList(memfile.FileWithPath), path: []const u8, opts: options_mod.Options) ![]const u8 {
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    const bytes = try checkInput(allocator, file, opts) orelse return path;
+    defer allocator.free(bytes);
+    return stageBytes(allocator, staged, bytes);
+}
+
+/// checkInput for standard input held in `file`: the file to read, which the
+/// caller closes when it is not `file`.
+fn checkedFile(allocator: Allocator, file: std.fs.File, opts: options_mod.Options) !std.fs.File {
+    const bytes = try checkInput(allocator, file, opts) orelse return file;
+    defer allocator.free(bytes);
+    return memoryFile(allocator, bytes);
+}
+
+fn memoryFile(allocator: Allocator, bytes: []const u8) !std.fs.File {
+    const f = try memfile.createMemoryBackedFile(allocator, "staged");
+    errdefer f.close();
+    try f.writeAll(bytes);
+    try f.seekTo(0);
+    return f;
 }
 
 pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.File, opts: options_mod.Options) !void {
@@ -631,10 +691,13 @@ pub fn execute(allocator: Allocator, parsed: parser.Query, output_file: std.fs.F
     var staged_joins: ?[]parser.JoinClause = null;
     defer if (staged_joins) |j| allocator.free(j);
     if (xlsx.isXlsx(query.file_path)) query.file_path = @constCast(try stageXlsx(allocator, &staged, query.file_path));
+    if (!parser.isStdin(query.file_path)) query.file_path = @constCast(try checkedPath(allocator, &staged, query.file_path, opts));
     for (query.joins, 0..) |j, ji| {
-        if (!xlsx.isXlsx(j.right_file)) continue;
+        const sheet = if (xlsx.isXlsx(j.right_file)) try stageXlsx(allocator, &staged, j.right_file) else j.right_file;
+        const path = try checkedPath(allocator, &staged, sheet, opts);
+        if (path.ptr == j.right_file.ptr) continue;
         if (staged_joins == null) staged_joins = try allocator.dupe(parser.JoinClause, query.joins);
-        staged_joins.?[ji].right_file = @constCast(try stageXlsx(allocator, &staged, j.right_file));
+        staged_joins.?[ji].right_file = @constCast(path);
     }
     if (staged_joins) |j| query.joins = j;
 
@@ -703,13 +766,21 @@ fn executeStdin(allocator: Allocator, parsed: parser.Query, stdin: std.fs.File, 
         defer spool.cleanup(allocator);
         defer spool.file.close();
         try spoolTo(stdin, spool.file);
+        if (try checkInput(allocator, spool.file, opts)) |bytes| {
+            defer allocator.free(bytes);
+            try spool.file.setEndPos(0);
+            try spool.file.seekTo(0);
+            try spool.file.writeAll(bytes);
+        }
         if (opts.strict) try checkFieldCounts(allocator, spool.file, opts);
         query.file_path = @constCast(spool.path);
         return executeRetryingLateText(allocator, query, output_file, opts, null);
     }
     if (isWholeFile(stdin)) {
-        if (opts.strict) try checkFieldCounts(allocator, stdin, opts);
-        return executeRetryingLateText(allocator, query, output_file, opts, stdin);
+        const input = try checkedFile(allocator, stdin, opts);
+        defer if (input.handle != stdin.handle) input.close();
+        if (opts.strict) try checkFieldCounts(allocator, input, opts);
+        return executeRetryingLateText(allocator, query, output_file, opts, input);
     }
     if (hasAggregates(query) or query.group_by.len > 0 or query.order_by != null) {
         // These read a mapped file (#175) and may read it again, for a late
@@ -720,13 +791,24 @@ fn executeStdin(allocator: Allocator, parsed: parser.Query, stdin: std.fs.File, 
         const spool = try memfile.createMemoryBackedFile(allocator, "stdin_spool");
         defer spool.close();
         try spoolTo(stdin, spool);
-        if (opts.strict) try checkFieldCounts(allocator, spool, opts);
-        return executeRetryingLateText(allocator, query, output_file, opts, spool);
+        const input = try checkedFile(allocator, spool, opts);
+        defer if (input.handle != spool.handle) input.close();
+        if (opts.strict) try checkFieldCounts(allocator, input, opts);
+        return executeRetryingLateText(allocator, query, output_file, opts, input);
     }
     // The rest streams, in the memory of its longest record.
     var reader = try bulk_csv.BulkCsvReader.initStream(allocator, stdin);
     defer reader.deinit();
     reader.delimiter = opts.delimiter;
+    // No line break but `\r` leaves the whole input as the first record.
+    const head = try reader.peek(1);
+    if (try wellformed.replacement(allocator, head, opts.delimiter, !opts.no_input_header)) |bytes| {
+        defer allocator.free(bytes);
+        const input = try memoryFile(allocator, bytes);
+        defer input.close();
+        try wellformed.check(allocator, bytes, opts.delimiter, 1);
+        return executeRetryingLateText(allocator, query, output_file, opts, input);
+    }
     var bound = std.heap.ArenaAllocator.init(allocator);
     defer bound.deinit();
     if (query.where_expr) |we| if (parser.hasNamedValues(we)) {
@@ -1707,6 +1789,8 @@ const JoinPart = struct {
     /// or a LIMIT.
     rows: usize = 0,
     ends: std.ArrayListUnmanaged(usize) = .empty,
+    /// The worker the chunk is read by, which may have met input csvql refuses.
+    w: *JoinWorkerCtx,
 
     /// A chunk with this much to write waits for its turn, then writes as it
     /// goes: one base row may join any number of right rows.
@@ -1728,6 +1812,7 @@ const JoinPart = struct {
         self.ends.clearRetainingCapacity();
         self.rows = 0;
         self.counted = 0;
+        self.w.suspect = false;
     }
 
     /// Write what is there, once it is this chunk's turn. error.WrongStart: the
@@ -1736,6 +1821,9 @@ const JoinPart = struct {
     fn flush(self: *JoinPart) !void {
         try self.takeTurn();
         const s = self.stream;
+        // The chunk starts where it should, so what it met is real. The rows
+        // before it are out, none of it is.
+        if (self.w.suspect) try wellformed.explain(self.gpa, s.data, s.delimiter, options_mod.effectiveThreadCount(self.w.opts));
         var out = self.buf.items;
         if (s.most != null) {
             const ends = self.ends.items;
@@ -1785,6 +1873,10 @@ const JoinWorkerCtx = struct {
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers, side by side in an array, write to one cache
+    /// line: a GROUP BY on 4 threads took twice as long when they did.
+    suspect: bool align(std.atomic.cache_line) = false,
     /// No ORDER BY: write the rows.
     stream: ?*JoinStream = null,
     /// ORDER BY without LIMIT: keep this chunk's rows (output columns, then
@@ -1853,7 +1945,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
     defer probe.deinit();
 
     if (w.stream) |stream| {
-        var part = JoinPart{ .gpa = w.parent_allocator, .stream = stream };
+        var part = JoinPart{ .gpa = w.parent_allocator, .stream = stream, .w = w };
         defer part.buf.deinit(w.parent_allocator);
         defer part.ends.deinit(w.parent_allocator);
         ctx.part = &part;
@@ -1920,7 +2012,7 @@ fn joinWorkerRun(w: *JoinWorkerCtx) !void {
 /// then its rows are asked for ahead, as each is a wait for memory when the
 /// right table is large.
 const JoinProbe = struct {
-    w: *const JoinWorkerCtx,
+    w: *JoinWorkerCtx,
     splitter: simd.FieldSplitter,
     unescape: std.heap.ArenaAllocator,
     /// `batch` merged rows of `width` values, one after the other.
@@ -1929,7 +2021,7 @@ const JoinProbe = struct {
 
     const batch = 32;
 
-    fn init(w: *const JoinWorkerCtx, a: Allocator) !JoinProbe {
+    fn init(w: *JoinWorkerCtx, a: Allocator) !JoinProbe {
         const width = w.total_w + w.computed.len;
         const merged = try a.alloc([]const u8, batch * width);
         @memset(merged, "");
@@ -1966,7 +2058,9 @@ const JoinProbe = struct {
             _ = self.unescape.reset(.retain_capacity);
             var n: usize = 0;
             while (n < batch and pos < to) {
-                const nl = csv.findRecordEnd(data, pos, w.delimiter) orelse data.len;
+                const scan = simd.scanRecordEnd(data, pos, w.delimiter);
+                if (scan.suspect) w.suspect = true;
+                const nl = scan.end orelse data.len;
                 var end = nl;
                 if (end > pos and data[end - 1] == '\r') end -= 1;
                 const line = data[pos..end];
@@ -2182,7 +2276,7 @@ fn executeStagedJoin(
                 found = true;
                 for (names) |name| {
                     const ref = try aa.dupe(u8, name); // as the parser writes a quoted name
-                    std.mem.replaceScalar(u8, ref, ' ', parser.ident_space);
+                    parser.hideIdentBytes(ref);
                     const dup = dup_names.contains(try normalizedName(aa, name));
                     try selected.append(aa, if (dup) try std.fmt.allocPrint(aa, "{s}.{s} AS {s}", .{ alias, ref, ref }) else ref);
                 }
@@ -2432,7 +2526,7 @@ fn executeJoinImpl(
         const right_data = try file_map.map(rf, right_size);
         right_srcs[ji].data = right_data;
 
-        const body = if (std.mem.startsWith(u8, right_data, csv.bom)) csv.bom.len else 0;
+        const body = csv.firstRecord(right_data);
         const hdr_end = csv.findRecordEnd(right_data, body, opts.delimiter) orelse right_data.len;
         const hdr_line = std.mem.trimRight(u8, right_data[body..hdr_end], "\r");
         var hdr_splitter = simd.FieldSplitter.init(aa);
@@ -2858,13 +2952,19 @@ fn executeJoinImpl(
             }
             for (workers) |wk| if (wk.err) |e| {
                 for (workers) |*x| x.freeRows();
+                // The rows that came before end whole.
+                if (!buffered and wellformed.refuses(e)) writer.flush() catch {};
                 return e;
             };
             if (!buffered) {
                 try writer.finish();
                 return writer.flush();
             }
-            if (!try plan.acceptWorkers(workers)) {
+            const accepted = plan.acceptWorkers(workers) catch |e| {
+                for (workers) |*wk| wk.freeRows();
+                return e;
+            };
+            if (!accepted) {
                 for (workers) |*wk| wk.freeRows();
                 continue :retry;
             }
@@ -3425,13 +3525,17 @@ const FieldCounter = struct {
     ragged: ?usize = null,
     /// See csv.ChunkPlan.accept.
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers, side by side in an array, write to one cache
+    /// line: a GROUP BY on 4 threads took twice as long when they did.
+    suspect: bool align(std.atomic.cache_line) = false,
 
     fn run(self: *FieldCounter) void {
         var pages = file_map.Releaser.init(self.data, self.from);
         var at = self.from;
         while (at < self.to) {
             pages.at(self.data.ptr + at);
-            const n, const next = count(self.data, at, self.delimiter);
+            const n, const next = count(self.data, at, self.delimiter, &self.suspect);
             if (n != 0 and n != self.fields and self.ragged == null) self.ragged = at;
             at = next;
         }
@@ -3440,9 +3544,10 @@ const FieldCounter = struct {
 
     /// The fields of the record at `at`, 0 for a blank line, and where the next
     /// one starts.
-    fn count(data: []const u8, at: usize, delimiter: u8) struct { usize, usize } {
+    fn count(data: []const u8, at: usize, delimiter: u8, suspect: *bool) struct { usize, usize } {
         var delimiters: [256]usize = undefined;
         const scan = simd.scanRecordFused(data, at, delimiter, &delimiters);
+        if (scan.suspect) suspect.* = true;
         const end = scan.end orelse data.len;
         const line = std.mem.trimRight(u8, data[at..end], "\r");
         if (line.len == 0) return .{ 0, end + 1 };
@@ -3459,8 +3564,9 @@ const FieldCounter = struct {
 /// Blank lines are skipped, as the scan paths skip them.
 fn findRaggedLine(allocator: Allocator, data: []const u8, delimiter: u8, num_threads: usize) !?usize {
     var start: usize = if (std.mem.startsWith(u8, data, csv.bom)) csv.bom.len else 0;
+    var suspect = false; // execute has checked the header
     const fields = while (start < data.len) {
-        const n, start = FieldCounter.count(data, start, delimiter);
+        const n, start = FieldCounter.count(data, start, delimiter, &suspect);
         if (n > 0) break n;
     } else return null;
     if (start >= data.len) return null;
@@ -3547,6 +3653,9 @@ pub fn describeError(err: anyerror) ?[]const u8 {
         error.NegativeLimitNotAllowed => "LIMIT cannot be negative",
         error.NegativeOffsetNotAllowed => "OFFSET cannot be negative",
         error.StrictModeNonNumericValue => "--strict: a non-numeric value was compared as a number",
+        error.UnclosedQuote => "a quoted field is never closed",
+        error.TextAfterQuote => "there is text after the closing quote of a field",
+        error.StrayCarriageReturn => "a carriage return outside quotes does not end a line as the others do",
         error.RaggedRow => "--strict: a row has a different number of fields than the header",
         error.JoinRowLimit => "JOIN produced more rows than --max-join-rows allows; add a WHERE filter or check the ON key",
         error.ReadOnly => "csvql is read only; only SELECT is supported",
@@ -3555,6 +3664,15 @@ pub fn describeError(err: anyerror) ?[]const u8 {
         error.XlsxTooLarge => ".xlsx sheet is too large to load",
         error.XlsxNoSheets, error.XlsxMissingSheet => ".xlsx workbook has no readable sheet",
         error.XlsxBadSharedString => ".xlsx shared strings table is damaged",
+        else => null,
+    };
+}
+
+/// The 1-based line of the input an error is about, when it is about one.
+pub fn errorLine(err: anyerror) ?usize {
+    return switch (err) {
+        error.RaggedRow => ragged_line,
+        error.UnclosedQuote, error.TextAfterQuote, error.StrayCarriageReturn => wellformed.bad_line,
         else => null,
     };
 }
@@ -4612,15 +4730,25 @@ fn executeScalarAgg(
 
     // Null when a quote inside an unquoted field defeats its parity count;
     // the general scan below counts those files exactly.
-    const fast_count_n: ?u64 = if (bare_count_star) try fast_count.countRecords(
-        allocator,
-        data[hinfo.data_start..],
-        false, // data_start already skips the header
-        num_cores_sa,
-        opts.delimiter,
-        lower_header.len > 1, // DuckDB skips blank lines unless there is one column
-        true, // data is the mapped file
-    ) else null;
+    const fast_count_n: ?u64 = if (bare_count_star) counted: {
+        const n = fast_count.countRecords(
+            allocator,
+            data[hinfo.data_start..],
+            false, // data_start already skips the header
+            num_cores_sa,
+            opts.delimiter,
+            lower_header.len > 1, // DuckDB skips blank lines unless there is one column
+            true, // data is the mapped file
+        ) catch |err| switch (err) {
+            error.MalformedCsv => {
+                try wellformed.explain(allocator, data, opts.delimiter, num_cores_sa);
+                return err; // not reached: both scans find the same defects
+            },
+            else => return err,
+        };
+        if (n == null) try wellformed.explain(allocator, data, opts.delimiter, num_cores_sa);
+        break :counted n;
+    } else null;
     if (fast_count_n) |n| {
         accum.count = @intCast(n);
     } else {
@@ -4676,7 +4804,11 @@ fn executeScalarAgg(
                     return e;
                 }
             }
-            if (!try plan.acceptWorkers(thread_ctxs)) {
+            const accepted = plan.acceptWorkers(thread_ctxs) catch |e| {
+                for (thread_ctxs) |*c| c.arena.deinit();
+                return e;
+            };
+            if (!accepted) {
                 for (thread_ctxs) |*c| c.arena.deinit();
                 continue :retry;
             }
@@ -4855,6 +4987,10 @@ const GbWorkerCtx = struct {
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers, side by side in an array, write to one cache
+    /// line: a GROUP BY on 4 threads took twice as long when they did.
+    suspect: bool align(std.atomic.cache_line) = false,
 };
 
 /// WHERE filter + GROUP BY accumulation for a single parsed line.
@@ -5510,6 +5646,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
                     try seam_buf.appendSlice(aa, work[scan..]);
                     break;
                 };
+                if (fused.suspect) ctx.suspect = true;
                 var line: []const u8 = work[scan..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 const row_start = scan;
@@ -5564,6 +5701,7 @@ fn gbWorkerScan(ctx: *GbWorkerCtx) !void {
     // Flush any partial line remaining in the seam buffer
     ctx.stop = ctx.chunk_end - seam_buf.items.len;
     if (seam_buf.items.len > 0) {
+        if (simd.scanRecordEnd(seam_buf.items, 0, ctx.delimiter).suspect) ctx.suspect = true;
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len > 0 or csv.blankLineIsRow(ctx.lower_header.len)) try gbProcessRecord(ctx, aa, &splitter, &key_buf, line, &unescape_arena);
@@ -5594,6 +5732,10 @@ const ScalarAggWorkerCtx = struct {
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers, side by side in an array, write to one cache
+    /// line: a GROUP BY on 4 threads took twice as long when they did.
+    suspect: bool align(std.atomic.cache_line) = false,
 };
 
 fn scalarAggWorkerThread(ctx: *ScalarAggWorkerCtx) void {
@@ -5689,6 +5831,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                     try seam_buf.appendSlice(aa, work[scan..]);
                     break;
                 };
+                if (fused.suspect) ctx.suspect = true;
                 var line: []const u8 = work[scan..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 scan = nl + 1;
@@ -5804,6 +5947,7 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
     // Flush remaining seam bytes (last line without trailing newline).
     ctx.stop = ctx.chunk_end - seam_buf.items.len;
     if (seam_buf.items.len > 0) {
+        if (simd.scanRecordEnd(seam_buf.items, 0, ctx.delimiter).suspect) ctx.suspect = true;
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len > 0 or csv.blankLineIsRow(ctx.lower_header.len)) row: {
@@ -14344,7 +14488,10 @@ test "standard input answers as a file does, from a pipe and from a redirect" {
             }
         };
     }
-    try std.testing.expectError(error.EmptyFile, runStdinForTest(allocator, &tmp, "", true, "SELECT * FROM '-'", .{}));
+    const none = try runStdinForTest(allocator, &tmp, "", true, "SELECT * FROM '-'", .{});
+    defer allocator.free(none);
+    try std.testing.expectEqualStrings("column0\n", none);
+    try std.testing.expectError(error.EmptyFile, runStdinForTest(allocator, &tmp, "", true, "SELECT * FROM '-'", .{ .no_input_header = true }));
 
     // --strict checks a pipe too: its rows as they come, or all of them first.
     const ragged = "a,b\n1,\"x\ny\"\n\n2\n";
@@ -14446,4 +14593,70 @@ test "--spill-dir: a sort through spilled runs writes what it writes without the
     var entries: usize = 0;
     while (try it.next()) |_| entries += 1;
     try std.testing.expectEqual(@as(usize, 2), entries); // input.csv, output.csv
+}
+
+test "input a reader can only guess at is refused, and odd but clear input is read, as in DuckDB" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const queries = [_][]const u8{ "SELECT COUNT(*) FROM '{s}'", "SELECT COUNT(*) AS n, MAX(a) FROM '{s}'", "SELECT * FROM '{s}'", "SELECT a FROM '{s}' ORDER BY a", "SELECT a, COUNT(*) FROM '{s}' GROUP BY a", "SELECT * FROM '{s}' LIMIT 9" };
+    for ([_]struct { []const u8, anyerror, usize }{
+        .{ "a,b\n1,2\n1,\"x\n3,4\n", error.UnclosedQuote, 3 },
+        .{ "a,\"b\n1,2\n", error.UnclosedQuote, 1 }, // in the header
+        .{ "a,b\n\"5\"x,2\n", error.TextAfterQuote, 2 },
+        .{ "a,b\n5\" x,2\n\"5\"x,2\n", error.TextAfterQuote, 3 }, // after a literal quote
+        .{ "a,b\n1,2\r3,4\n", error.StrayCarriageReturn, 2 },
+        .{ "a,b\r1,2\r3,4\n", error.StrayCarriageReturn, 3 },
+        .{ "a,b\n\r1,2\n\r3,4\n\r", error.StrayCarriageReturn, 2 },
+    }) |c| for (queries) |q| {
+        try std.testing.expectError(c[1], runQueryForTest(allocator, &tmp, c[0], q));
+        try std.testing.expectEqual(@as(?usize, c[2]), errorLine(c[1]));
+        const sql = try std.mem.replaceOwned(u8, allocator, q, "{s}", "-");
+        defer allocator.free(sql);
+        for ([_]bool{ true, false }) |piped| {
+            try std.testing.expectError(c[1], runStdinForTest(allocator, &tmp, c[0], piped, sql, .{}));
+            try std.testing.expectEqual(@as(?usize, c[2]), errorLine(c[1]));
+        }
+    };
+    for ([_][3][]const u8{
+        .{ "\n\r\na,b\n1,2\n", "SELECT * FROM '{s}'", "a,b\n1,2\n" },
+        .{ "\na,b\n1,2\n", "SELECT COUNT(*) FROM '{s}'", "COUNT(*)\n1\n" },
+        .{ "a,b\r1,\"x\ry\"\r3,4", "SELECT * FROM '{s}'", "a,b\n1,\"x\ry\"\n3,4\n" },
+        .{ "a,b", "SELECT COUNT(*) FROM '{s}'", "COUNT(*)\n0\n" },
+        .{ "a,b", "SELECT a, COUNT(*) FROM '{s}' GROUP BY a", "a,COUNT(*)\n" },
+        .{ "", "SELECT * FROM '{s}'", "column0\n" },
+        .{ "", "SELECT COUNT(*) FROM '{s}'", "COUNT(*)\n0\n" },
+        .{ "a\n\"x\"  \n", "SELECT * FROM '{s}'", "a\nx\n" },
+    }) |c| {
+        const got = try runQueryForTest(allocator, &tmp, c[0], c[1]);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(c[2], got);
+        const sql = try std.mem.replaceOwned(u8, allocator, c[1], "{s}", "-");
+        defer allocator.free(sql);
+        for ([_]bool{ true, false }) |piped| {
+            const in = try runStdinForTest(allocator, &tmp, c[0], piped, sql, .{});
+            defer allocator.free(in);
+            try std.testing.expectEqualStrings(c[2], in);
+        }
+    }
+}
+
+test "a column name with a comma works in every clause" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "a,\"City, State\"\n1,x\n2,y\n3,x\n";
+    for ([_][2][]const u8{
+        .{ "SELECT \"City, State\", a FROM '{s}'", "\"City, State\",a\nx,1\ny,2\nx,3\n" },
+        .{ "SELECT a FROM '{s}' WHERE \"City, State\" = 'y'", "a\n2\n" },
+        .{ "SELECT a FROM '{s}' WHERE \"City, State\" IN ('y', 'x,y')", "a\n2\n" },
+        .{ "SELECT a FROM '{s}' ORDER BY \"City, State\" DESC, a", "a\n2\n1\n3\n" },
+        .{ "SELECT [City, State], SUM(a) AS s FROM '{s}' GROUP BY [City, State] ORDER BY s", "\"City, State\",s\ny,2\nx,4\n" },
+        .{ "SELECT MAX(`City, State`) AS m FROM '{s}'", "m\ny\n" },
+        .{ "SELECT UPPER(\"City, State\") AS u FROM '{s}' LIMIT 1", "u\nX\n" },
+    }) |c| {
+        const got = try runQueryForTest(allocator, &tmp, data, c[0]);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
 }

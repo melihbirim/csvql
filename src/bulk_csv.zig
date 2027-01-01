@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const csv = @import("csv.zig");
 const simd = @import("simd.zig");
+const wellformed = @import("wellformed.zig");
 
 /// Reads a file or a pipe record by record, from front to back. The memory it
 /// takes is a buffer that holds the longest record.
@@ -20,6 +21,9 @@ pub const BulkCsvReader = struct {
     /// with more than one column: csv.blankLineIsRow. The caller sets it
     /// once it has read the header. Off, a blank line is one empty field.
     skip_blank: bool = false,
+    /// No record is returned yet: blank lines before the first are skipped
+    /// whatever its columns, as csv.firstRecord does.
+    before_first: bool = true,
     /// The line the record last read starts on, from 1.
     line: usize = 0,
     /// The line the next one does.
@@ -76,6 +80,12 @@ pub const BulkCsvReader = struct {
         }
     }
 
+    /// Whether the input goes on.
+    fn more(self: *BulkCsvReader) !bool {
+        if (self.at == self.len) try self.fill();
+        return self.at < self.len;
+    }
+
     /// Read until the buffer holds `wanted` bytes or the file ends.
     fn readTo(self: *BulkCsvReader, wanted: usize) !void {
         while (self.len < wanted and !self.eof) {
@@ -126,7 +136,9 @@ pub const BulkCsvReader = struct {
             self.next_line += 1;
             if (scan.had_quote) self.next_line += std.mem.count(u8, line, "\n");
             if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (self.skip_blank and line.len == 0) continue;
+            if (line.len == 0 and (self.skip_blank or (self.before_first and try self.more()))) continue;
+            self.before_first = false;
+            if (scan.suspect) try wellformed.checkRecord(data[start..self.at], self.line, self.delimiter);
 
             if (scan.comma_count == max_positions) {
                 // As many positions as there is room for: maybe not all.

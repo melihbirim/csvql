@@ -11,6 +11,7 @@ const fast_sort = @import("fast_sort.zig");
 const row_sort = @import("row_sort.zig");
 const scalar = @import("scalar.zig");
 const TextCode = @import("text_code.zig").TextCode;
+const wellformed = @import("wellformed.zig");
 const options_mod = @import("options.zig");
 const Allocator = std.mem.Allocator;
 
@@ -62,6 +63,9 @@ const WorkerContext = struct {
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers write to one cache line.
+    suspect: bool align(std.atomic.cache_line) = false,
 
     fn deinit(ctx: *WorkerContext) void {
         ctx.output_buf.deinit(ctx.allocator);
@@ -73,6 +77,7 @@ const WorkerContext = struct {
         ctx.output_buf.clearRetainingCapacity();
         ctx.marks.clearRetainingCapacity();
         ctx.rows = 0;
+        ctx.suspect = false;
     }
 
     fn render(ctx: *WorkerContext) !void {
@@ -231,6 +236,9 @@ const SortWorkerContext = struct {
     err: ?anyerror = null,
     /// Where the chunk's last record really ended (see csv.ChunkPlan.accept).
     stop: usize = 0,
+    /// It met input csvql refuses (see csv.ChunkPlan.acceptWorkers). Aligned
+    /// so that no two workers write to one cache line.
+    suspect: bool align(std.atomic.cache_line) = false,
     /// Row sort (rowSort): keep each row that passes WHERE here, not as an
     /// entry, and sort them when the chunk is done.
     row_run: ?*RowRun = null,
@@ -1882,6 +1890,7 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
         // A record that runs past the chunk means the next chunk did not
         // start at a record; record where this one began.
         if (fused.end == null) ctx.stop = ctx.chunk.start + line_start;
+        if (fused.had_quote and fused.suspect) ctx.suspect = true;
         const line_end = (fused.end orelse chunk_data.len) - line_start;
 
         var line = chunk_data[line_start..][0..line_end];
@@ -2214,6 +2223,9 @@ fn streamScan(
             try finishScan(allocator, data, expected, num_threads, template, json, any, skip, left, if (written) |*w| w else null, output_file);
             return;
         }
+        // The piece is where a record starts, so what it met is real: the rows
+        // before it are out, none of it is.
+        if (c.suspect) try wellformed.explain(allocator, data, template.delimiter, num_threads);
         expected = end;
         try cutChunk(c, if (written) |*w| w else null, &skip, left);
         left -= c.rows;
@@ -2492,6 +2504,7 @@ fn processChunk(ctx: *WorkerContext) !void {
                     try seam_buf.appendSlice(arena_alloc, work[scan..]);
                     break;
                 };
+                if (fused.suspect) ctx.suspect = true;
                 var line: []const u8 = work[scan..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 const row_start = scan;
@@ -2544,6 +2557,7 @@ fn processChunk(ctx: *WorkerContext) !void {
     if (seam_buf.items.len > 0) {
         ctx.stop = ctx.chunk.end - seam_buf.items.len;
         ctx.line_at = ctx.stop;
+        if (simd.scanRecordEnd(seam_buf.items, 0, ctx.delimiter).suspect) ctx.suspect = true;
         var line: []const u8 = seam_buf.items;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len > 0) try processOneLine(ctx, arena_alloc, &fields, line) else try processBlankLine(ctx);

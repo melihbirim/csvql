@@ -29,6 +29,10 @@
 //! also notes, under each hypothesis, whether it saw an opening quote
 //! anywhere else; countRecords then returns null and the caller counts with
 //! the exact scan. Blocks without a quote skip that check like the rest.
+//!
+//! The same pass finds the input csvql refuses (wellformed.zig): a quote left
+//! open, text after a closing quote, a `\r` that ends no line. The last two
+//! are noted under each hypothesis too; the first is the state at the end.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -71,7 +75,49 @@ const ChunkCount = struct {
     /// a field start, where csvql reads the quote as a literal byte.
     stray_if_outside: bool = false,
     stray_if_inside: bool = false,
+    /// Whether the chunk holds a defect, under each hypothesis.
+    bad_if_outside: bool = false,
+    bad_if_inside: bool = false,
 };
+
+/// Bit i set where byte i+1 of the block at `at` is in `mask`'s class;
+/// `next_in` says it of the first byte after the block.
+inline fn nextIs(mask: u64, next_in: bool) u64 {
+    return (mask >> 1) | (@as(u64, @intFromBool(next_in)) << 63);
+}
+
+/// The `\r` of a block that no `\n` follows. The last byte of `data` counts
+/// as followed: `tail` is what comes after `data`, or null at the end.
+inline fn loneCr(cr: u64, nl: u64, data: []const u8, at: usize, tail: ?u8) u64 {
+    if (cr == 0) return 0;
+    const next: u8 = if (at + BLOCK < data.len) data[at + BLOCK] else tail orelse '\n';
+    return cr & ~nextIs(nl, next == '\n');
+}
+
+/// Whether what follows a closing quote may: a delimiter, a line break, the
+/// quote of a `""` pair, the end, or spaces before one of those but the quote.
+inline fn mayFollowQuote(c: u8, delimiter: u8) bool {
+    return c == delimiter or c == '\n' or c == '\r' or c == '"';
+}
+
+/// A chunk's `rest` is the data from the chunk's start to the end of the file.
+fn quoteMayEndAt(rest: []const u8, at: usize, delimiter: u8) bool {
+    if (at + 1 >= rest.len or mayFollowQuote(rest[at + 1], delimiter)) return true;
+    const after = @import("wellformed.zig").afterSpaces(rest, at + 1);
+    if (after == at + 1) return false;
+    return after >= rest.len or (rest[after] != '"' and mayFollowQuote(rest[after], delimiter));
+}
+
+/// Whether a quote of `closing` in the block at `at` has something after it
+/// that may not be there. `fine` are the bytes that may.
+inline fn badClose(closing: u64, fine: u64, rest: []const u8, at: usize, delimiter: u8) bool {
+    const next_fine = at + BLOCK >= rest.len or mayFollowQuote(rest[at + BLOCK], delimiter);
+    var left = closing & ~nextIs(fine, next_fine);
+    while (left != 0) : (left &= left - 1) {
+        if (!quoteMayEndAt(rest, at + @ctz(left), delimiter)) return true;
+    }
+    return false;
+}
 
 /// Whether a quote right after byte `c` can open a quoted field.
 inline fn opensAfter(c: u8, delimiter: u8) bool {
@@ -116,16 +162,21 @@ inline fn dropBlankLines(nl: u64, prev_nl: *u64, data: []const u8, at: usize, pr
 }
 
 /// Count newlines outside quoted fields in `data`, both hypotheses at once.
+/// `rest` is `data` and what follows it in the file.
 /// `after_field_start` says whether the byte before `data` lets a quote at
 /// data[0] open a field (true at the start of the data). `mapped` says
 /// `data` is a mapped file, whose pages are given back once counted.
-fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]u8, skip_blank: bool, mapped: bool) ChunkCount {
+fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_start: bool, pre: [2]u8, skip_blank: bool, mapped: bool) ChunkCount {
     var out = ChunkCount{};
     // Newline mask of the previous block, seeded from the bytes before
     // `data` (bit 63 is the byte just before it).
     var prev_nl: u64 = (@as(u64, @intFromBool(pre[1] == '\n')) << 63) | (@as(u64, @intFromBool(pre[0] == '\n')) << 62);
     var stray0: u64 = 0;
     var stray1: u64 = 0;
+    // The same for the defects.
+    var bad0 = false;
+    var bad1 = false;
+    const tail: ?u8 = if (rest.len > data.len) rest[data.len] else null;
     // Quote state for the "started outside" hypothesis. The other hypothesis
     // is always its complement, so one bit tracks both.
     var carry: u1 = 0;
@@ -145,8 +196,14 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]
         inline for (0..2) |half| {
             const block: *const [BLOCK]u8 = @ptrCast(data[i + half * BLOCK ..][0..BLOCK]);
             const q = maskOf(block, '"');
-            const nl = dropBlankLines(maskOf(block, '\n'), &prev_nl, data, i + half * BLOCK, pre, skip_blank);
+            const raw_nl = maskOf(block, '\n');
+            const nl = dropBlankLines(raw_nl, &prev_nl, data, i + half * BLOCK, pre, skip_blank);
+            const cr = maskOf(block, '\r');
+            const lone_cr = loneCr(cr, raw_nl, data, i + half * BLOCK, tail);
             if (q == 0) {
+                if (lone_cr != 0) {
+                    if (carry == 0) bad0 = true else bad1 = true;
+                }
                 // No quote in this block, so quote state cannot change inside
                 // it and every newline is outside a field exactly when the
                 // incoming state says so. This is every block of an unquoted
@@ -164,9 +221,14 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]
                 // Quote state before each byte under "started outside", and
                 // the bytes a quote may open a field after.
                 const before = (px << 1) ^ (@as(u64, 0) -% @as(u64, carry));
-                const ok = ((maskOf(block, delimiter) | nl | q) << 1) | firstOk(data, i + half * BLOCK, delimiter, after_field_start);
+                const delim = maskOf(block, delimiter);
+                const ok = ((delim | raw_nl | q) << 1) | firstOk(data, i + half * BLOCK, delimiter, after_field_start);
                 stray0 |= q & ~before & ~ok;
                 stray1 |= q & before & ~ok;
+                const px0 = px ^ (@as(u64, 0) -% @as(u64, carry)); // inside, under "started outside"
+                const fine = delim | raw_nl | cr | q;
+                bad0 = bad0 or (lone_cr & ~px0) != 0 or badClose(q & before, fine, rest, i + half * BLOCK, delimiter);
+                bad1 = bad1 or (lone_cr & px0) != 0 or badClose(q & ~before, fine, rest, i + half * BLOCK, delimiter);
                 if (carry == 0) {
                     if (half == 0) {
                         out_a += @popCount(when0);
@@ -191,17 +253,28 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]
     while (i + BLOCK <= data.len) : (i += BLOCK) {
         const block: *const [BLOCK]u8 = @ptrCast(data[i..][0..BLOCK]);
         const q = maskOf(block, '"');
-        const nl = dropBlankLines(maskOf(block, '\n'), &prev_nl, data, i, pre, skip_blank);
+        const raw_nl = maskOf(block, '\n');
+        const nl = dropBlankLines(raw_nl, &prev_nl, data, i, pre, skip_blank);
+        const cr = maskOf(block, '\r');
+        const lone_cr = loneCr(cr, raw_nl, data, i, tail);
         if (q == 0) {
+            if (lone_cr != 0) {
+                if (carry == 0) bad0 = true else bad1 = true;
+            }
             if (carry == 0) out_a += @popCount(nl) else in_a += @popCount(nl);
         } else {
             const px = prefixXor(q);
             const when0 = nl & ~px;
             const when1 = nl & px;
             const before = (px << 1) ^ (@as(u64, 0) -% @as(u64, carry));
-            const ok = ((maskOf(block, delimiter) | nl | q) << 1) | firstOk(data, i, delimiter, after_field_start);
+            const delim = maskOf(block, delimiter);
+            const ok = ((delim | raw_nl | q) << 1) | firstOk(data, i, delimiter, after_field_start);
             stray0 |= q & ~before & ~ok;
             stray1 |= q & before & ~ok;
+            const px0 = px ^ (@as(u64, 0) -% @as(u64, carry)); // inside, under "started outside"
+            const fine = delim | raw_nl | cr | q;
+            bad0 = bad0 or (lone_cr & ~px0) != 0 or badClose(q & before, fine, rest, i, delimiter);
+            bad1 = bad1 or (lone_cr & px0) != 0 or badClose(q & ~before, fine, rest, i, delimiter);
             if (carry == 0) {
                 out_a += @popCount(when0);
                 in_a += @popCount(when1);
@@ -227,10 +300,17 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]
                 if (!tail_ok) {
                     if (in_quote_outside_hyp) stray_tail1 = true else stray_tail0 = true;
                 }
+                if (!quoteMayEndAt(rest, i, delimiter)) {
+                    // It closes a field under the hypothesis that is inside.
+                    if (in_quote_outside_hyp) bad0 = true else bad1 = true;
+                }
                 in_quote_outside_hyp = !in_quote_outside_hyp;
             },
             '\n' => if (!skip_blank or !endsBlankLine(data, i, pre)) {
                 if (in_quote_outside_hyp) out.if_inside += 1 else out.if_outside += 1;
+            },
+            '\r' => if (i + 1 < rest.len and rest[i + 1] != '\n') {
+                if (in_quote_outside_hyp) bad1 = true else bad0 = true;
             },
             else => {},
         }
@@ -240,11 +320,14 @@ fn countChunk(data: []const u8, delimiter: u8, after_field_start: bool, pre: [2]
     out.flips_state = in_quote_outside_hyp;
     out.stray_if_outside = stray0 != 0 or stray_tail0;
     out.stray_if_inside = stray1 != 0 or stray_tail1;
+    out.bad_if_outside = bad0;
+    out.bad_if_inside = bad1;
     return out;
 }
 
 const Worker = struct {
     data: []const u8,
+    rest: []const u8,
     delimiter: u8,
     after_field_start: bool,
     pre: [2]u8,
@@ -253,7 +336,7 @@ const Worker = struct {
     result: ChunkCount = .{},
 
     fn run(self: *Worker) void {
-        self.result = countChunk(self.data, self.delimiter, self.after_field_start, self.pre, self.skip_blank, self.mapped);
+        self.result = countChunk(self.data, self.rest, self.delimiter, self.after_field_start, self.pre, self.skip_blank, self.mapped);
     }
 };
 
@@ -265,6 +348,8 @@ const Worker = struct {
 ///
 /// Null when a quote sits inside an unquoted field (see the file comment):
 /// parity cannot count that file, and the caller must use the exact scan.
+/// error.MalformedCsv when the data has a defect; wellformed.explain says
+/// which.
 ///
 /// `skip_blank`: blank lines (empty, or a lone `\r`) are not records, as
 /// DuckDB reads a file with more than one column. With one column a blank
@@ -286,8 +371,9 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
     const start_pre = [2]u8{ 0, '\n' };
 
     if (usable == 1) {
-        const c = countChunk(data, delimiter, true, start_pre, skip_blank, mapped);
+        const c = countChunk(data, data, delimiter, true, start_pre, skip_blank, mapped);
         if (c.stray_if_outside) return null;
+        if (c.bad_if_outside or c.flips_state) return error.MalformedCsv;
         newlines = c.if_outside;
     } else {
         const workers = try allocator.alloc(Worker, usable);
@@ -301,6 +387,7 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
             const end = if (i == usable - 1) data.len else (i + 1) * per;
             w.* = .{
                 .data = data[start..end],
+                .rest = data[start..],
                 .delimiter = delimiter,
                 .after_field_start = start == 0 or opensAfter(data[start - 1], delimiter),
                 .pre = if (start == 0) start_pre else .{ if (start >= 2) data[start - 2] else start_pre[1], data[start - 1] },
@@ -314,11 +401,14 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
         // One iteration per thread. A record cannot start inside a quoted
         // field, so the first chunk begins outside one.
         var inside = false;
+        var bad = false;
         for (workers) |w| {
             if (if (inside) w.result.stray_if_inside else w.result.stray_if_outside) return null;
             newlines += if (inside) w.result.if_inside else w.result.if_outside;
+            bad = bad or if (inside) w.result.bad_if_inside else w.result.bad_if_outside;
             if (w.result.flips_state) inside = !inside;
         }
+        if (bad or inside) return error.MalformedCsv;
     }
 
     // A final record with no trailing newline was never counted, unless it
@@ -442,6 +532,7 @@ test "countRecords: a stray quote at a block's first byte is still seen" {
     try std.testing.expectEqual(@as(?u64, null), try countRecords(a, &buf, false, 1, ',', false, false));
     // A comma there instead makes it a field start: an empty quoted field.
     buf[63] = ',';
+    buf[66] = ','; // text may not follow its closing quote
     try std.testing.expectEqual(@as(?u64, 95), try countRecords(a, &buf, false, 1, ',', false, false));
 }
 
@@ -525,8 +616,8 @@ test "countChunk: a blank line at the chunk start sees the bytes before the chun
         .{ .data = &crlf, .pre = .{ '\n', 'y' }, .want = 2 },
     };
     for (cases) |c| {
-        try std.testing.expectEqual(c.want, countChunk(c.data, ',', true, c.pre, true, false).if_outside);
-        try std.testing.expectEqual(@as(u64, 2), countChunk(c.data, ',', true, c.pre, false, false).if_outside);
+        try std.testing.expectEqual(c.want, countChunk(c.data, c.data, ',', true, c.pre, true, false).if_outside);
+        try std.testing.expectEqual(@as(u64, 2), countChunk(c.data, c.data, ',', true, c.pre, false, false).if_outside);
     }
 }
 
