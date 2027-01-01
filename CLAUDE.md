@@ -47,6 +47,7 @@ The engine as multi-threaded WebAssembly on a static page. Data stays in the bro
 
 - `src/wasm.zig`: entry point and exports. `src/platform.zig`: thread spawning that also works on WASI. `web/`: the page and its WASI host layer.
 - Build: `zig build wasm -Doptimize=ReleaseFast` (output in `zig-out/playground/`). A local server must send the two headers in `web/_headers`, or the page has no threads.
+- Check: `node tests/playground_smoke.mjs` after a build. CI runs it. A build that links can still fail to start when the engine uses a WASI call that `web/wasi.js` lacks.
 - Deploy: `wrangler pages deploy zig-out/playground --project-name csvql --branch main`. Cloudflare Pages project `csvql`, domain `csvql.birim.one`. Deploy only when asked.
 - Start engine threads with `platform.spawn`, never `std.Thread.spawn`: std's WASI version can hang on join.
 - New code that indexes with a `u64` needs an `@intCast` to build for wasm32.

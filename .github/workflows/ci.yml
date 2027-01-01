@@ -242,6 +242,32 @@ jobs:
   # nodejs/index.js falls back to zig-out/lib/csvql.node when no bundled
   # binary is present, so building in place is enough for the tests to find
   # it — no need to stage binaries/ the way release.yml does.
+  playground:
+    name: Browser playground
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Zig
+      uses: ./.github/actions/setup-zig
+      with:
+        version: 0.15.2
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Build (ReleaseFast)
+      run: zig build wasm -Doptimize=ReleaseFast
+
+    # Building is not enough: the engine can link while asking for a WASI call
+    # that web/wasi.js lacks, and then the page does not start.
+    - name: Start the engine and run queries
+      run: node tests/playground_smoke.mjs
+
   node-addon:
     name: Node addon (${{ matrix.os }})
     strategy:
