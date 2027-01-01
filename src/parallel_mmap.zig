@@ -32,6 +32,34 @@ inline fn rowValue(computed: []const scalar.ScalarSpec, fields: []const []const 
     return scalar.eval(computed[col - first_computed], fields, a);
 }
 
+/// Output columns that are neighbours in the file, in its order: in a row
+/// without quotes, one piece of it. `SELECT b, a, c, d` is b, a and c..d.
+const ColumnRun = struct {
+    first: usize,
+    last: usize,
+
+    /// The runs of a query's output, or none when its rows cannot be put
+    /// together from pieces of the file: a field has to be computed, quoted or
+    /// written as JSON.
+    fn of(a: Allocator, output_indices: []const usize, columns: usize, format: options_mod.OutputFormat, delimiter: u8) ![]const ColumnRun {
+        // A comma in a field is quoted whatever the delimiter, and so is the
+        // only field of a row when it is empty (csv.fieldNeedsQuotes).
+        if (format != .csv or delimiter != ',' or output_indices.len < 2) return &.{};
+        var runs: std.ArrayList(ColumnRun) = .empty;
+        errdefer runs.deinit(a);
+        for (output_indices) |idx| {
+            if (idx >= columns) {
+                runs.deinit(a);
+                return &.{};
+            }
+            if (runs.items.len > 0 and runs.items[runs.items.len - 1].last + 1 == idx) {
+                runs.items[runs.items.len - 1].last = idx;
+            } else try runs.append(a, .{ .first = idx, .last = idx });
+        }
+        return runs.toOwnedSlice(a);
+    }
+};
+
 const WorkerContext = struct {
     data: []const u8, // the mapped file, read in place on Linux
     file_path: []const u8, // read with pread elsewhere
@@ -40,6 +68,7 @@ const WorkerContext = struct {
     query: parser.Query,
     lower_header: []const []const u8,
     output_indices: []const usize,
+    runs: []const ColumnRun,
     computed: []const scalar.ScalarSpec,
     /// A row's function values.
     scratch: std.heap.ArenaAllocator,
@@ -760,6 +789,8 @@ pub fn executeParallelMapped(
         } else {
             // ===== Non-ORDER BY path =====
             // Workers render rows as output bytes, written in file order.
+            const runs = try ColumnRun.of(allocator, output_indices, lower_header.len, opts.format, opts.delimiter);
+            defer allocator.free(runs);
             const template = WorkerContext{
                 .data = data,
                 .file_path = query.file_path,
@@ -768,6 +799,7 @@ pub fn executeParallelMapped(
                 .query = query,
                 .lower_header = lower_header,
                 .output_indices = output_indices,
+                .runs = runs,
                 .computed = computed,
                 .scratch = std.heap.ArenaAllocator.init(allocator),
                 .where_column_idx = where_column_idx,
@@ -2235,8 +2267,14 @@ fn streamScan(
             try output_file.writeAll(out);
             any = true;
         }
-        c.output_buf.clearAndFree(allocator);
         c.marks.clearAndFree(allocator);
+        // The piece that no worker takes before this one counts as written
+        // gets the buffer: new memory costs a page fault for every 4 KB.
+        if (k + st.window < slots.len) {
+            c.output_buf.clearRetainingCapacity();
+            slots[k + st.window].output_buf = c.output_buf;
+            c.output_buf = .empty;
+        } else c.output_buf.clearAndFree(allocator);
         if (left == 0) break;
         st.mutex.lock();
         st.written = k + 1;
@@ -2330,7 +2368,7 @@ fn processOneLine(
 ) !void {
     fields.clearRetainingCapacity();
     try simd.parseCSVFields(line, fields, arena_alloc, ctx.delimiter);
-    try processFields(ctx, fields.items);
+    try processFields(ctx, fields.items, null);
 }
 
 /// WHERE filter + projection for an already-split record. Shared by the
@@ -2342,12 +2380,15 @@ const blank_row = [_][]const u8{""};
 
 /// A blank line: skipped, or with one column, a row whose value is empty.
 fn processBlankLine(ctx: *WorkerContext) !void {
-    if (csv.blankLineIsRow(ctx.lower_header.len)) try processFields(ctx, &blank_row);
+    if (csv.blankLineIsRow(ctx.lower_header.len)) try processFields(ctx, &blank_row, null);
 }
 
+/// `plain`: for a row without quotes, whose fields are slices of it, the bytes
+/// from its start on.
 fn processFields(
     ctx: *WorkerContext,
     fields: []const []const u8,
+    plain: ?[]const u8,
 ) !void {
     // Fast WHERE evaluation using direct index lookup (avoid HashMap!)
     if (ctx.query.where_expr) |expr| {
@@ -2390,7 +2431,9 @@ fn processFields(
     if (ctx.computed.len > 0) _ = ctx.scratch.reset(.retain_capacity);
     const scratch = ctx.scratch.allocator();
     const out = ctx.output_buf.items.len;
-    if (ctx.format == .csv) {
+    if (plain != null and ctx.runs.len > 0 and fields.len >= ctx.lower_header.len) {
+        try appendRuns(ctx, fields, plain.?);
+    } else if (ctx.format == .csv) {
         for (ctx.output_indices, 0..) |idx, j| {
             if (j > 0) try ctx.output_buf.append(ctx.allocator, ctx.delimiter);
             const value = rowValue(ctx.computed, fields, idx, scratch);
@@ -2423,6 +2466,36 @@ fn processFields(
         .out = out,
         .at = ctx.line_at,
     });
+}
+
+/// Write a row without quotes from `ctx.runs`, `row` being the bytes from its
+/// start on.
+inline fn appendRuns(ctx: *WorkerContext, fields: []const []const u8, row: []const u8) !void {
+    const step = 32;
+    // Most pieces are short: copied 32 bytes at a time, past their end, they
+    // need no call and no branch on their length. Not at the end of `row`.
+    const last = fields[fields.len - 1];
+    const line_len = @intFromPtr(last.ptr) + last.len - @intFromPtr(row.ptr);
+    const room = row.len - line_len >= step;
+    const out = &ctx.output_buf;
+    for (ctx.runs) |run| {
+        const from = fields[run.first].ptr;
+        const to = fields[run.last];
+        const len = @intFromPtr(to.ptr) + to.len - @intFromPtr(from);
+        try out.ensureUnusedCapacity(ctx.allocator, len + step);
+        const dst = out.items.ptr + out.items.len;
+        if (room) {
+            var i: usize = 0;
+            while (true) {
+                dst[i..][0..step].* = from[i..][0..step].*;
+                i += step;
+                if (i >= len) break;
+            }
+        } else @memcpy(dst[0..len], from[0..len]);
+        dst[len] = ',';
+        out.items.len += len + 1;
+    }
+    out.items[out.items.len - 1] = '\n';
 }
 
 fn processChunk(ctx: *WorkerContext) !void {
@@ -2516,7 +2589,7 @@ fn processChunk(ctx: *WorkerContext) !void {
                 if (fused.comma_count == comma_positions.len) {
                     try processOneLine(ctx, arena_alloc, &fields, line);
                 } else {
-                    try processFields(ctx, try simd.fieldsFromPositionsUnescaped(line, row_start, comma_positions[0..fused.comma_count], &field_stk, arena_alloc));
+                    try processFields(ctx, try simd.fieldsFromPositionsUnescaped(line, row_start, comma_positions[0..fused.comma_count], &field_stk, arena_alloc), null);
                 }
                 continue;
             }
@@ -2537,7 +2610,7 @@ fn processChunk(ctx: *WorkerContext) !void {
             // 256 positions filled means 257 or more fields: split the
             // (quote-free) row into the splitter's growable list instead.
             if (fused.comma_count == comma_positions.len) {
-                try processFields(ctx, try splitter.splitWide(work[row_start..content_end], ctx.delimiter));
+                try processFields(ctx, try splitter.splitWide(work[row_start..content_end], ctx.delimiter), null);
                 continue;
             }
 
@@ -2550,7 +2623,7 @@ fn processChunk(ctx: *WorkerContext) !void {
             }
             field_stk[count] = work[s..content_end];
             count += 1;
-            try processFields(ctx, field_stk[0..count]);
+            try processFields(ctx, field_stk[0..count], work[row_start..]);
         }
     }
     // Flush any partial line in the seam buffer (last line without trailing newline)

@@ -7141,7 +7141,7 @@ fn runQueryForTestOpts(allocator: Allocator, tmp: *std.testing.TmpDir, csv_conte
     defer out_file.close();
     try execute(allocator, query, out_file, opts);
     try out_file.seekTo(0);
-    return out_file.readToEndAlloc(allocator, 64 * 1024);
+    return out_file.readToEndAlloc(allocator, 8 << 20);
 }
 
 test "ORDER BY column not found: the message names it and the closest column" {
@@ -14424,6 +14424,72 @@ fn runStdinForTest(allocator: Allocator, tmp: *std.testing.TmpDir, data: []const
     }
     try out_file.seekTo(0);
     return out_file.readToEndAlloc(allocator, 256 * 1024 * 1024);
+}
+
+test "columns in any order, on rows of every shape, over 1 MiB" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var prng = std.Random.DefaultPrng.init(416);
+    const random = prng.random();
+    const values = [_][]const u8{ "", "", "7", "plain", "sixteen bytes ab", "with no comma but longer than one copy step", "a value of thirty-two bytes, no.", "one that is longer than two steps of the copy, so it loops again" };
+    const orders = [_][5]?usize{
+        .{ 1, 0, 2, 3, 4 },          .{ 4, 3, 2, 1, 0 },             .{ 0, 1, 2, 3, 4 },          .{ 2, 2, 3, null, null },
+        .{ 3, 4, null, null, null }, .{ 1, null, null, null, null }, .{ 4, 0, null, null, null },
+    };
+    for ([_][]const u8{ "\n", "\r\n" }) |end| {
+        var text = std.ArrayList(u8){};
+        defer text.deinit(a);
+        var want: [orders.len]std.ArrayList(u8) = @splat(.empty);
+        defer for (&want) |*w| w.deinit(a);
+        const names = [_][]const u8{ "a", "b", "c", "d", "e" };
+        try text.appendSlice(a, "a,b,c,d,e");
+        var row = names;
+        var line: usize = 0;
+        while (true) : (line += 1) {
+            for (orders, &want) |order, *w| {
+                var out: [5][]const u8 = undefined;
+                var n: usize = 0;
+                for (order) |col| if (col) |c| {
+                    out[n] = row[c];
+                    n += 1;
+                };
+                try csv.appendCsvRecord(w, a, out[0..n], ',');
+            }
+            if (text.items.len > 1_200_000) break; // no line end after the last row
+            try text.appendSlice(a, end);
+            // One row in eight is short, one too long: padded, and cut.
+            const fields: usize = switch (random.uintLessThan(usize, 8)) {
+                0 => random.intRangeAtMost(usize, 1, 4),
+                1 => 7,
+                else => 5,
+            };
+            row = @splat("");
+            for (0..fields) |i| {
+                // Never blank: that line is skipped.
+                const v = if (i == 0) "1" else values[random.uintLessThan(usize, values.len)];
+                if (i < 5) row[i] = v;
+                if (i > 0) try text.append(a, ',');
+                const quoted = std.mem.indexOfScalar(u8, v, ',') != null;
+                if (quoted) try text.append(a, '"');
+                try text.appendSlice(a, v);
+                if (quoted) try text.append(a, '"');
+            }
+        }
+        for (orders, want) |order, w| {
+            var sql = std.ArrayList(u8){};
+            defer sql.deinit(a);
+            try sql.appendSlice(a, "SELECT ");
+            for (order, 0..) |col, i| if (col) |c| {
+                if (i > 0) try sql.append(a, ',');
+                try sql.appendSlice(a, names[c]);
+            };
+            try sql.appendSlice(a, " FROM '{s}'");
+            const got = try runQueryForTest(a, &tmp, text.items, sql.items);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(w.items, got);
+        }
+    }
 }
 
 test "standard input answers as a file does, from a pipe and from a redirect" {
