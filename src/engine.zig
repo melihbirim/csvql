@@ -1199,9 +1199,9 @@ fn executeSequential(
         }
 
         // OPTIMIZATION: Fast WHERE evaluation using direct index lookup
-        if (query.where_expr) |expr| {
-            if (expr == .comparison) {
-                const comp = expr.comparison;
+        if (query.where_expr) |*expr| {
+            if (expr.* == .comparison) {
+                const comp = &expr.comparison;
 
                 // Use precomputed column index for direct access
                 if (where_column_idx) |col_idx| {
@@ -1221,11 +1221,11 @@ fn executeSequential(
                                 .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                 .like => parser.matchLike(field_value, comp.value),
                                 .ilike => parser.matchILike(field_value, comp.value),
-                                .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
+                                .between, .is_null, .is_not_null => parser.compareValues(comp.*, field_value),
                             };
                         } else {
                             // String comparison
-                            matches = parser.compareValues(comp, field_value);
+                            matches = parser.compareValues(comp.*, field_value);
                         }
 
                         if (!matches) continue;
@@ -1243,7 +1243,7 @@ fn executeSequential(
                 }
             } else {
                 // Complex expressions (AND/OR/NOT): evaluate directly without per-row HashMap
-                if (!parser.evaluateDirect(expr, record, lower_header)) {
+                if (!parser.evaluateDirect(expr.*, record, lower_header)) {
                     continue;
                 }
             }
@@ -1596,9 +1596,9 @@ const JoinTopRows = struct {
 fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *JoinCtx) anyerror!void {
     if (step_idx == ctx.n_steps) {
         // All join steps satisfied — apply WHERE then project and write.
-        if (ctx.where_expr) |expr| {
-            if (expr == .comparison) {
-                const comp = expr.comparison;
+        if (ctx.where_expr) |*expr| {
+            if (expr.* == .comparison) {
+                const comp = &expr.comparison;
                 const wi = ctx.where_merged_idx orelse return; // col not resolved → skip
                 const fv = merged[wi];
                 const ok = if (comp.numeric_value) |thr| blk: {
@@ -1607,14 +1607,14 @@ fn expandAndEmit(merged: [][]const u8, filled_w: usize, step_idx: usize, ctx: *J
                         .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, v, thr),
                         .like => parser.matchLike(fv, comp.value),
                         .ilike => parser.matchILike(fv, comp.value),
-                        .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
+                        .between, .is_null, .is_not_null => parser.compareValues(comp.*, fv),
                     };
-                } else parser.compareValues(comp, fv);
+                } else parser.compareValues(comp.*, fv);
                 if (!ok) return;
             } else {
                 // Complex WHERE (AND/OR/NOT): on a map of the columns it names.
                 for (ctx.where_cols) |c| try ctx.where_map.put(c.name, merged[c.midx]);
-                if (!parser.evaluate(expr, ctx.where_map)) return;
+                if (!parser.evaluate(expr.*, ctx.where_map)) return;
             }
         }
         if (ctx.computed.len > 0) {
@@ -5466,9 +5466,9 @@ fn gbProcessRecordCore(
     record: []const []const u8,
 ) !void {
     // WHERE filter
-    if (ctx.where_expr) |expr| {
-        if (expr == .comparison) {
-            const comp = expr.comparison;
+    if (ctx.where_expr) |*expr| {
+        if (expr.* == .comparison) {
+            const comp = &expr.comparison;
             const cidx = ctx.where_col_idx orelse return;
             if (cidx >= record.len) return;
             const fv = record[cidx];
@@ -5481,14 +5481,14 @@ fn gbProcessRecordCore(
                     .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                     .like => parser.matchLike(fv, comp.value),
                     .ilike => parser.matchILike(fv, comp.value),
-                    .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
+                    .between, .is_null, .is_not_null => parser.compareValues(comp.*, fv),
                 };
                 if (!matches) return;
             } else {
-                if (!parser.compareValues(comp, fv)) return;
+                if (!parser.compareValues(comp.*, fv)) return;
             }
         } else {
-            if (!parser.evaluateDirect(expr, record, ctx.lower_header)) return;
+            if (!parser.evaluateDirect(expr.*, record, ctx.lower_header)) return;
         }
     }
 
@@ -5861,15 +5861,15 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                 // at all. Skipped for complex (AND/OR/NOT) expressions or
                 // an unresolved WHERE column, which still need the full
                 // record either way; that case is handled unchanged below.
-                if (!wide) if (ctx.where_expr) |expr| {
-                    if (expr == .comparison) {
+                if (!wide) if (ctx.where_expr) |*expr| {
+                    if (expr.* == .comparison) {
                         if (ctx.where_col_idx) |cidx| {
                             const total_fields = fused.comma_count + 1;
                             if (cidx >= total_fields) continue;
                             const fstart = if (cidx == 0) row_start else comma_positions[cidx - 1] + 1;
                             const fend = if (cidx == fused.comma_count) content_end else comma_positions[cidx];
                             const fv = work[fstart..fend];
-                            const comp = expr.comparison;
+                            const comp = &expr.comparison;
                             var matches = false;
                             if (comp.numeric_value) |threshold| {
                                 const val = parseNumericFast(fv) catch {
@@ -5880,10 +5880,10 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                                     .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                     .like => parser.matchLike(fv, comp.value),
                                     .ilike => parser.matchILike(fv, comp.value),
-                                    .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
+                                    .between, .is_null, .is_not_null => parser.compareValues(comp.*, fv),
                                 };
                             } else {
-                                matches = parser.compareValues(comp, fv);
+                                matches = parser.compareValues(comp.*, fv);
                             }
                             if (!matches) continue;
                             where_prechecked = true;
@@ -5913,9 +5913,9 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                 _ = unescape_arena.reset(.retain_capacity);
                 simd.unescapeQuotedFields(unescape_arena.allocator(), work, record);
             }
-            if (!where_prechecked) if (ctx.where_expr) |expr| {
-                if (expr == .comparison) {
-                    const comp = expr.comparison;
+            if (!where_prechecked) if (ctx.where_expr) |*expr| {
+                if (expr.* == .comparison) {
+                    const comp = &expr.comparison;
                     const cidx = ctx.where_col_idx orelse continue;
                     if (cidx >= record.len) continue;
                     const fv = record[cidx];
@@ -5929,14 +5929,14 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
                             .ilike => parser.matchILike(fv, comp.value),
-                            .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
+                            .between, .is_null, .is_not_null => parser.compareValues(comp.*, fv),
                         };
                     } else {
-                        matches = parser.compareValues(comp, fv);
+                        matches = parser.compareValues(comp.*, fv);
                     }
                     if (!matches) continue;
                 } else {
-                    if (!parser.evaluateDirect(expr, record, ctx.lower_header)) continue;
+                    if (!parser.evaluateDirect(expr.*, record, ctx.lower_header)) continue;
                 }
             };
             try scalarAdd(&ctx.partial_accum, aa, ctx.agg_specs, ctx.distinct, ctx.text_opts, record);
@@ -5952,9 +5952,9 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
             const record = try splitter.split(line, ctx.delimiter);
             _ = unescape_arena.reset(.retain_capacity);
             simd.unescapeSplitFields(unescape_arena.allocator(), line, record);
-            if (ctx.where_expr) |expr| {
-                if (expr == .comparison) {
-                    const comp = expr.comparison;
+            if (ctx.where_expr) |*expr| {
+                if (expr.* == .comparison) {
+                    const comp = &expr.comparison;
                     const cidx = ctx.where_col_idx orelse break :row;
                     if (cidx >= record.len) break :row;
                     const fv = record[cidx];
@@ -5967,14 +5967,14 @@ fn scalarAggWorkerScan(ctx: *ScalarAggWorkerCtx) !void {
                             .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(fv, comp.value),
                             .ilike => parser.matchILike(fv, comp.value),
-                            .between, .is_null, .is_not_null => parser.compareValues(comp, fv),
+                            .between, .is_null, .is_not_null => parser.compareValues(comp.*, fv),
                         };
                         if (!matches) break :row;
                     } else {
-                        if (!parser.compareValues(comp, fv)) break :row;
+                        if (!parser.compareValues(comp.*, fv)) break :row;
                     }
                 } else {
-                    if (!parser.evaluateDirect(expr, record, ctx.lower_header)) break :row;
+                    if (!parser.evaluateDirect(expr.*, record, ctx.lower_header)) break :row;
                 }
             }
             try scalarAdd(&ctx.partial_accum, aa, ctx.agg_specs, ctx.distinct, ctx.text_opts, record);

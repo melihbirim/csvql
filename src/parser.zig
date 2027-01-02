@@ -234,6 +234,8 @@ fn compareNums(op: Operator, l: f64, r: f64) bool {
     };
 }
 
+/// Large. Code that runs for every row takes a pointer to it (`|*expr|`):
+/// copying it took filters up to a fifth of their time.
 pub const Expression = union(enum) {
     comparison: Comparison,
     scalar_comparison: ScalarWhereComparison,
