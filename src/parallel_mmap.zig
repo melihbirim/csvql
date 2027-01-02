@@ -1990,9 +1990,9 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
             }
 
             // Fast WHERE evaluation
-            if (ctx.query.where_expr) |expr| {
-                if (expr == .comparison) {
-                    const comp = expr.comparison;
+            if (ctx.query.where_expr) |*expr| {
+                if (expr.* == .comparison) {
+                    const comp = &expr.comparison;
                     if (ctx.where_column_idx) |col_idx| {
                         if (col_idx < field_count) {
                             const field_value = eval_buf[col_idx];
@@ -2006,14 +2006,14 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                                     .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                                     .like => parser.matchLike(field_value, comp.value),
                                     .ilike => parser.matchILike(field_value, comp.value),
-                                    .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
+                                    .between, .is_null, .is_not_null => parser.compareValues(comp.*, field_value),
                                 };
                                 if (!matches) {
                                     line_start += line_end + 1;
                                     continue;
                                 }
                             } else {
-                                if (!parser.compareValues(comp, field_value)) {
+                                if (!parser.compareValues(comp.*, field_value)) {
                                     line_start += line_end + 1;
                                     continue;
                                 }
@@ -2024,14 +2024,14 @@ fn processSortChunk(ctx: *SortWorkerContext) !void {
                         }
                     } else {
                         // Column not found via precomputed index: fall back to direct eval
-                        if (!parser.evaluateDirect(expr, eval_buf, ctx.lower_header)) {
+                        if (!parser.evaluateDirect(expr.*, eval_buf, ctx.lower_header)) {
                             line_start += line_end + 1;
                             continue;
                         }
                     }
                 } else {
                     // Complex expression (AND/OR/NOT): evaluate directly
-                    if (!parser.evaluateDirect(expr, eval_buf, ctx.lower_header)) {
+                    if (!parser.evaluateDirect(expr.*, eval_buf, ctx.lower_header)) {
                         line_start += line_end + 1;
                         continue;
                     }
@@ -2391,9 +2391,9 @@ fn processFields(
     plain: ?[]const u8,
 ) !void {
     // Fast WHERE evaluation using direct index lookup (avoid HashMap!)
-    if (ctx.query.where_expr) |expr| {
-        if (expr == .comparison) {
-            const comp = expr.comparison;
+    if (ctx.query.where_expr) |*expr| {
+        if (expr.* == .comparison) {
+            const comp = &expr.comparison;
             if (ctx.where_column_idx) |col_idx| {
                 if (col_idx < fields.len) {
                     const field_value = fields[col_idx];
@@ -2406,18 +2406,18 @@ fn processFields(
                             .equal, .not_equal, .greater, .greater_equal, .less, .less_equal => parser.numMatch(comp.operator, val, threshold),
                             .like => parser.matchLike(field_value, comp.value),
                             .ilike => parser.matchILike(field_value, comp.value),
-                            .between, .is_null, .is_not_null => parser.compareValues(comp, field_value),
+                            .between, .is_null, .is_not_null => parser.compareValues(comp.*, field_value),
                         };
                         if (!matches) return;
                     } else {
-                        if (!parser.compareValues(comp, field_value)) return;
+                        if (!parser.compareValues(comp.*, field_value)) return;
                     }
                 } else return;
             } else {
-                if (!parser.evaluateDirect(expr, fields, ctx.lower_header)) return;
+                if (!parser.evaluateDirect(expr.*, fields, ctx.lower_header)) return;
             }
         } else {
-            if (!parser.evaluateDirect(expr, fields, ctx.lower_header)) return;
+            if (!parser.evaluateDirect(expr.*, fields, ctx.lower_header)) return;
         }
     }
 
