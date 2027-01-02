@@ -62,6 +62,102 @@ inline fn maskOf(block: *const [BLOCK]u8, needle: u8) u64 {
     return @as(u64, @bitCast(hits));
 }
 
+/// The counting loop comes in two versions on x86-64. The released programs
+/// run on every such chip, so the compiler may use only what the first ones
+/// had: no instruction that counts bits, and 16 bytes at a time. `newer` is for
+/// chips with AVX2, from about 2013 on, and countRecords asks which it runs on.
+/// It is assembly because Zig sets the instructions it may use per build, not
+/// per function.
+const has_newer = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm;
+/// Whether the compiler may use AVX2 by itself, as in a build for this machine.
+const built_newer = has_newer and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+const Cpuid = struct { eax: u32, ebx: u32, ecx: u32 };
+
+fn cpuid(leaf: u32) Cpuid {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+        : [leaf] "{eax}" (leaf),
+          [sub] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
+    return .{ .eax = eax, .ebx = ebx, .ecx = ecx };
+}
+
+/// Whether this machine, chip and system, runs the `newer` version.
+fn newerCpu() bool {
+    if (comptime !has_newer) return false;
+    if (cpuid(0).eax < 7) return false;
+    const needed = (1 << 23) | (1 << 27) | (1 << 28); // popcnt, xgetbv, AVX
+    if (cpuid(1).ecx & needed != needed) return false;
+    // The system must keep the wide registers when it switches threads.
+    const kept = asm volatile ("xgetbv"
+        : [eax] "={eax}" (-> u32),
+        : [reg] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
+    return kept & 6 == 6 and cpuid(7).ebx & (1 << 5) != 0; // AVX2
+}
+
+inline fn countBits(comptime newer: bool, x: u64) u64 {
+    if (!newer) return @popCount(x);
+    return asm ("popcntq %[x], %[n]"
+        : [n] "=r" (-> u64),
+        : [x] "r" (x),
+        : .{ .cc = true });
+}
+
+const Masks = struct { quote: u64, newline: u64, cr: u64 };
+
+/// maskOf for the three bytes every block is searched for.
+inline fn masksOf(comptime newer: bool, block: *const [BLOCK]u8) Masks {
+    if (!newer) return .{ .quote = maskOf(block, '"'), .newline = maskOf(block, '\n'), .cr = maskOf(block, '\r') };
+    const wanted = struct {
+        const bytes: [96]u8 align(32) = ("\"" ** 32 ++ "\n" ** 32 ++ "\r" ** 32).*;
+    };
+    var quote: u64 = undefined;
+    var newline: u64 = undefined;
+    var cr: u64 = undefined;
+    var high: u64 = undefined;
+    asm volatile (
+        \\vmovdqu (%[block]), %%ymm0
+        \\vmovdqu 32(%[block]), %%ymm1
+        \\vpcmpeqb (%[wanted]), %%ymm0, %%ymm2
+        \\vpcmpeqb (%[wanted]), %%ymm1, %%ymm3
+        \\vpmovmskb %%ymm2, %[quote:k]
+        \\vpmovmskb %%ymm3, %[high:k]
+        \\shlq $32, %[high]
+        \\orq %[high], %[quote]
+        \\vpcmpeqb 32(%[wanted]), %%ymm0, %%ymm2
+        \\vpcmpeqb 32(%[wanted]), %%ymm1, %%ymm3
+        \\vpmovmskb %%ymm2, %[newline:k]
+        \\vpmovmskb %%ymm3, %[high:k]
+        \\shlq $32, %[high]
+        \\orq %[high], %[newline]
+        \\vpcmpeqb 64(%[wanted]), %%ymm0, %%ymm2
+        \\vpcmpeqb 64(%[wanted]), %%ymm1, %%ymm3
+        \\vpmovmskb %%ymm2, %[cr:k]
+        \\vpmovmskb %%ymm3, %[high:k]
+        \\shlq $32, %[high]
+        \\orq %[high], %[cr]
+        \\
+    ++
+        // The 16-byte code around this is slow while the high halves are in
+        // use. A compiler that may use them itself can have values there.
+        (if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx)) "" else "vzeroupper")
+    : [quote] "=&r" (quote),
+      [newline] "=&r" (newline),
+      [cr] "=&r" (cr),
+      [high] "=&r" (high),
+    : [block] "r" (block),
+      [wanted] "r" (&wanted.bytes),
+    : .{ .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .cc = true, .memory = true });
+    return .{ .quote = quote, .newline = newline, .cr = cr };
+}
+
 /// What one chunk contributes, under each hypothesis about its start state.
 const ChunkCount = struct {
     /// Newlines outside quotes if the chunk begins outside a quoted field.
@@ -185,7 +281,7 @@ inline fn dropBlankLines(nl: u64, prev_nl: *u64, data: []const u8, at: usize, pr
 /// `after_field_start` says whether the byte before `data` lets a quote at
 /// data[0] open a field (true at the start of the data). `mapped` says
 /// `data` is a mapped file, whose pages are given back once counted.
-fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_start: bool, pre: [2]u8, skip_blank: bool, mapped: bool) ChunkCount {
+fn countChunk(comptime newer: bool, data: []const u8, rest: []const u8, delimiter: u8, after_field_start: bool, pre: [2]u8, skip_blank: bool, mapped: bool) ChunkCount {
     var out = ChunkCount{};
     // Newline mask of the previous block, seeded from the bytes before
     // `data` (bit 63 is the byte just before it).
@@ -214,10 +310,11 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
         release.at(data.ptr + i);
         inline for (0..2) |half| {
             const block: *const [BLOCK]u8 = @ptrCast(data[i + half * BLOCK ..][0..BLOCK]);
-            const q = maskOf(block, '"');
-            const raw_nl = maskOf(block, '\n');
+            const masks = masksOf(newer, block);
+            const q = masks.quote;
+            const raw_nl = masks.newline;
             const nl = dropBlankLines(raw_nl, &prev_nl, data, i + half * BLOCK, pre, skip_blank);
-            const cr = maskOf(block, '\r');
+            const cr = masks.cr;
             const lone_cr = loneCr(cr, raw_nl, data, i + half * BLOCK, tail);
             if (q == 0) {
                 if (lone_cr != 0) {
@@ -228,9 +325,9 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
                 // incoming state says so. This is every block of an unquoted
                 // file, and it skips the six shift/xor pairs below.
                 if (carry == 0) {
-                    if (half == 0) out_a += @popCount(nl) else out_b += @popCount(nl);
+                    if (half == 0) out_a += countBits(newer, nl) else out_b += countBits(newer, nl);
                 } else {
-                    if (half == 0) in_a += @popCount(nl) else in_b += @popCount(nl);
+                    if (half == 0) in_a += countBits(newer, nl) else in_b += countBits(newer, nl);
                 }
             } else {
                 // Quote state after each byte and before it, under "started
@@ -245,12 +342,12 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
                 // wrong one meets its first within a few fields: no more work
                 // for it then.
                 if (stray0 == 0) {
-                    (if (half == 0) &out_a else &out_b).* += @popCount(nl & ~inside);
+                    (if (half == 0) &out_a else &out_b).* += countBits(newer, nl & ~inside);
                     stray0 = strayQuotes(q & ~before & ~ok, data, i + half * BLOCK, pre, delimiter, after_field_start);
                     bad0 = bad0 or (lone_cr & ~inside) != 0 or badClose(q & before, fine, rest, i + half * BLOCK, delimiter);
                 }
                 if (stray1 == 0) {
-                    (if (half == 0) &in_a else &in_b).* += @popCount(nl & inside);
+                    (if (half == 0) &in_a else &in_b).* += countBits(newer, nl & inside);
                     stray1 = strayQuotes(q & before & ~ok, data, i + half * BLOCK, pre, delimiter, after_field_start);
                     bad1 = bad1 or (lone_cr & inside) != 0 or badClose(q & ~before, fine, rest, i + half * BLOCK, delimiter);
                 } else if (stray0 != 0) return .{ .stray_if_outside = true, .stray_if_inside = true };
@@ -260,16 +357,17 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
     }
     while (i + BLOCK <= data.len) : (i += BLOCK) {
         const block: *const [BLOCK]u8 = @ptrCast(data[i..][0..BLOCK]);
-        const q = maskOf(block, '"');
-        const raw_nl = maskOf(block, '\n');
+        const masks = masksOf(newer, block);
+        const q = masks.quote;
+        const raw_nl = masks.newline;
         const nl = dropBlankLines(raw_nl, &prev_nl, data, i, pre, skip_blank);
-        const cr = maskOf(block, '\r');
+        const cr = masks.cr;
         const lone_cr = loneCr(cr, raw_nl, data, i, tail);
         if (q == 0) {
             if (lone_cr != 0) {
                 if (carry == 0) bad0 = true else bad1 = true;
             }
-            if (carry == 0) out_a += @popCount(nl) else in_a += @popCount(nl);
+            if (carry == 0) out_a += countBits(newer, nl) else in_a += countBits(newer, nl);
         } else {
             const inside = prefixXor(q) ^ (@as(u64, 0) -% @as(u64, carry));
             const before = (inside << 1) | carry;
@@ -280,12 +378,12 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
             // wrong one meets its first within a few fields: no more work
             // for it then.
             if (stray0 == 0) {
-                out_a += @popCount(nl & ~inside);
+                out_a += countBits(newer, nl & ~inside);
                 stray0 = strayQuotes(q & ~before & ~ok, data, i, pre, delimiter, after_field_start);
                 bad0 = bad0 or (lone_cr & ~inside) != 0 or badClose(q & before, fine, rest, i, delimiter);
             }
             if (stray1 == 0) {
-                in_a += @popCount(nl & inside);
+                in_a += countBits(newer, nl & inside);
                 stray1 = strayQuotes(q & before & ~ok, data, i, pre, delimiter, after_field_start);
                 bad1 = bad1 or (lone_cr & inside) != 0 or badClose(q & ~before, fine, rest, i, delimiter);
             } else if (stray0 != 0) return .{ .stray_if_outside = true, .stray_if_inside = true };
@@ -332,6 +430,14 @@ fn countChunk(data: []const u8, rest: []const u8, delimiter: u8, after_field_sta
     return out;
 }
 
+/// countChunk in the version `newer` says.
+fn countWith(newer: bool, data: []const u8, rest: []const u8, delimiter: u8, after_field_start: bool, pre: [2]u8, skip_blank: bool, mapped: bool) ChunkCount {
+    if (comptime has_newer) {
+        if (newer) return countChunk(true, data, rest, delimiter, after_field_start, pre, skip_blank, mapped);
+    }
+    return countChunk(false, data, rest, delimiter, after_field_start, pre, skip_blank, mapped);
+}
+
 const Worker = struct {
     data: []const u8,
     rest: []const u8,
@@ -340,10 +446,11 @@ const Worker = struct {
     pre: [2]u8,
     skip_blank: bool,
     mapped: bool,
+    newer: bool,
     result: ChunkCount = .{},
 
     fn run(self: *Worker) void {
-        self.result = countChunk(self.data, self.rest, self.delimiter, self.after_field_start, self.pre, self.skip_blank, self.mapped);
+        self.result = countWith(self.newer, self.data, self.rest, self.delimiter, self.after_field_start, self.pre, self.skip_blank, self.mapped);
     }
 };
 
@@ -376,9 +483,11 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
     var newlines: u64 = 0;
     // The data starts a line, as if a newline came before it.
     const start_pre = [2]u8{ 0, '\n' };
+    // Asking can take longer than counting a small file.
+    const newer = !built_newer and data.len >= 1 << 20 and newerCpu();
 
     if (usable == 1) {
-        const c = countChunk(data, data, delimiter, true, start_pre, skip_blank, mapped);
+        const c = countWith(newer, data, data, delimiter, true, start_pre, skip_blank, mapped);
         if (c.stray_if_outside) return null;
         if (c.bad_if_outside or c.flips_state) return error.MalformedCsv;
         newlines = c.if_outside;
@@ -400,6 +509,7 @@ pub fn countRecords(allocator: Allocator, data: []const u8, has_header: bool, th
                 .pre = if (start == 0) start_pre else .{ if (start >= 2) data[start - 2] else start_pre[1], data[start - 1] },
                 .skip_blank = skip_blank,
                 .mapped = mapped,
+                .newer = newer,
             };
             handles[i] = try @import("platform.zig").spawn(Worker.run, .{w});
         }
@@ -623,8 +733,30 @@ test "countChunk: a blank line at the chunk start sees the bytes before the chun
         .{ .data = &crlf, .pre = .{ '\n', 'y' }, .want = 2 },
     };
     for (cases) |c| {
-        try std.testing.expectEqual(c.want, countChunk(c.data, c.data, ',', true, c.pre, true, false).if_outside);
-        try std.testing.expectEqual(@as(u64, 2), countChunk(c.data, c.data, ',', true, c.pre, false, false).if_outside);
+        try std.testing.expectEqual(c.want, countChunk(false, c.data, c.data, ',', true, c.pre, true, false).if_outside);
+        try std.testing.expectEqual(@as(u64, 2), countChunk(false, c.data, c.data, ',', true, c.pre, false, false).if_outside);
+    }
+}
+
+test "countChunk: the version for newer x86-64 chips finds the same" {
+    // Called directly: a build for this machine may not pick it.
+    if (comptime !has_newer) return error.SkipZigTest;
+    if (!newerCpu()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var buf: [1000]u8 = undefined;
+    const pre = [2]u8{ 0, '\n' };
+    for ([_][]const u8{ "abcdefg,,\n", "ab,\r\n", "a,\"\"\n", "a \",\r\n", "\n\n\r\"" }) |bytes| {
+        for (0..2000) |round| {
+            const all = buf[0..r.intRangeAtMost(usize, 0, buf.len)];
+            for (all) |*b| b.* = bytes[r.uintLessThan(usize, bytes.len)];
+            const data = all[0..r.intRangeAtMost(usize, 0, all.len)];
+            const skip_blank = round % 2 == 0;
+            try std.testing.expectEqual(
+                countChunk(false, data, all, ',', true, pre, skip_blank, false),
+                countChunk(true, data, all, ',', true, pre, skip_blank, false),
+            );
+        }
     }
 }
 
