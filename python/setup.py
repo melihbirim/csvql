@@ -37,11 +37,14 @@ def _lib_src_dir() -> Path:
 
 class BuildZigLib(build_py):
     def run(self):
-        # Build the Zig shared library
-        subprocess.check_call(
-            ["zig", "build", "-Doptimize=ReleaseFast"],
-            cwd=str(REPO_ROOT),
-        )
+        # Build the Zig shared library. Without a target Zig builds for this
+        # computer's own chip and C library. release.yml names one, because a
+        # published wheel has to run on other computers (#429).
+        command = ["zig", "build", "-Doptimize=ReleaseFast"]
+        target = os.environ.get("CSVQL_TARGET")
+        if target:
+            command.append(f"-Dtarget={target}")
+        subprocess.check_call(command, cwd=str(REPO_ROOT))
         # Copy library into package directory so it's included in the wheel
         src = _lib_src_dir() / _lib_name()
         dst = PKG_DIR / _lib_name()

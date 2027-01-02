@@ -122,18 +122,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Every entry names its target. Without one Zig builds for the
+        # runner's own chip and C library, and the addon crashes or does not
+        # load on other computers (#429). ci.yml tests the same targets.
         include:
           - os: macos-15
             name: darwin-arm64
+            zig-target: aarch64-macos.12.0
           - os: macos-15
             name: darwin-x64
-            zig-target: x86_64-macos
+            zig-target: x86_64-macos.12.0
           - os: ubuntu-latest
             name: linux-x64
+            zig-target: x86_64-linux-gnu.2.17
+            old-chip: Nehalem
           - os: ubuntu-24.04-arm
             name: linux-arm64
+            zig-target: aarch64-linux-gnu.2.17
+            old-chip: cortex-a72
           - os: windows-latest
             name: win32-x64
+            zig-target: x86_64-windows
 
     steps:
       - uses: actions/checkout@v4
@@ -162,9 +171,7 @@ jobs:
       - name: Build native addon
         shell: bash
         run: |
-          TARGET="${{ matrix.zig-target }}"
-          EXTRA=""
-          [ -n "$TARGET" ] && EXTRA="-Dtarget=$TARGET"
+          EXTRA="-Dtarget=${{ matrix.zig-target }}"
           [ -n "$NODE_INCLUDE" ] && EXTRA="$EXTRA \"-Dnode-include=$NODE_INCLUDE\""
           [ -n "$NODE_LIB" ] && EXTRA="$EXTRA \"-Dnode-lib=$NODE_LIB\""
           eval zig build node -Doptimize=ReleaseFast $EXTRA 2>&1 | tee build.log
@@ -173,6 +180,12 @@ jobs:
             echo "FAIL: addon linked with undefined N-API symbols — refusing to publish"
             exit 1
           fi
+
+      - name: Test on an emulated old chip (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+          qemu-$(uname -m) -cpu ${{ matrix.old-chip }} "$(which node)" nodejs/test.js
 
       - uses: actions/upload-artifact@v4
         with:
@@ -381,19 +394,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # zig-target has to match what plat promises (#429). ci.yml tests the
+        # same targets.
         include:
           - os: ubuntu-latest
             plat: manylinux_2_17_x86_64
+            zig-target: x86_64-linux-gnu.2.17
+            old-chip: Nehalem
           - os: ubuntu-24.04-arm
             plat: manylinux_2_17_aarch64
+            zig-target: aarch64-linux-gnu.2.17
+            old-chip: cortex-a72
           - os: macos-15
-            arch: x86_64
             plat: macosx_12_0_x86_64
+            zig-target: x86_64-macos.12.0
+            python-arch: x64  # an Intel Python, or the test cannot load the library
           - os: macos-15
-            arch: arm64
             plat: macosx_12_0_arm64
+            zig-target: aarch64-macos.12.0
           - os: windows-latest
             plat: win_amd64
+            zig-target: x86_64-windows
 
     steps:
       - uses: actions/checkout@v4
@@ -407,34 +428,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          architecture: ${{ matrix.python-arch }}
 
-      - name: Build Zig shared library
-        run: zig build -Doptimize=ReleaseFast
-
-      # Zig installs the shared library into zig-out/lib on POSIX, but puts a
-      # Windows DLL in zig-out/bin (only the import library csvql.lib goes to
-      # lib/). _loader.py knows both locations; this staging step has to too.
-      - name: Copy library into package
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            cp zig-out/lib/libcsvql.dylib python/csvql/libcsvql.dylib
-          elif [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp zig-out/bin/csvql.dll python/csvql/csvql.dll
-          else
-            cp zig-out/lib/libcsvql.so python/csvql/libcsvql.so
-          fi
-
-      # Never ship a wheel whose library does not load. This is the PyPI-side
-      # equivalent of the node-addon check — a built artifact proves nothing
-      # about whether it runs (see #149).
-      - name: Smoke-test the staged library
-        shell: bash
-        run: python python/test_csvql.py
-
+      # setup.py builds the library and puts it in python/csvql.
       - name: Build wheel
         working-directory: python
         shell: bash
+        env:
+          CSVQL_TARGET: ${{ matrix.zig-target }}
         run: |
           pip install --upgrade setuptools build wheel
           # Set version from git tag (strips leading 'v')
@@ -446,6 +447,20 @@ jobs:
           for f in *.whl; do
             mv "$f" "${f/py3-none-any/py3-none-${{ matrix.plat }}}" 2>/dev/null || true
           done
+
+      # Never ship a wheel whose library does not load. This is the PyPI-side
+      # equivalent of the node-addon check — a built artifact proves nothing
+      # about whether it runs (see #149). python/csvql holds the library that
+      # went into the wheel.
+      - name: Smoke-test the library in the wheel
+        shell: bash
+        run: python python/test_csvql.py
+
+      - name: Test on an emulated old chip (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+          qemu-$(uname -m) -cpu ${{ matrix.old-chip }} "$(which python)" python/test_csvql.py
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
