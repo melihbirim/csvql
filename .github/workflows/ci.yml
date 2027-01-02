@@ -273,7 +273,18 @@ jobs:
     strategy:
       fail-fast: false   # a Windows-only failure must not hide a macOS one
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # The targets release.yml publishes (#429).
+        include:
+          - os: ubuntu-24.04  # from 26.04 on Ubuntu itself needs a newer chip
+            zig-target: x86_64-linux-gnu.2.17
+            old-chip: Nehalem
+          - os: ubuntu-24.04-arm
+            zig-target: aarch64-linux-gnu.2.17
+            old-chip: cortex-a72
+          - os: macos-15
+            zig-target: aarch64-macos.12.0
+          - os: windows-latest
+            zig-target: x86_64-windows
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -311,8 +322,8 @@ jobs:
     - name: Build the addon
       shell: bash
       run: |
-        EXTRA=""
-        [ -n "$NODE_INCLUDE" ] && EXTRA="\"-Dnode-include=$NODE_INCLUDE\""
+        EXTRA="-Dtarget=${{ matrix.zig-target }}"
+        [ -n "$NODE_INCLUDE" ] && EXTRA="$EXTRA \"-Dnode-include=$NODE_INCLUDE\""
         [ -n "$NODE_LIB" ] && EXTRA="$EXTRA \"-Dnode-lib=$NODE_LIB\""
         eval zig build node -Doptimize=ReleaseFast $EXTRA 2>&1 | tee build.log
         # An undefined napi_* symbol is only a warning to lld, and produced a
@@ -328,6 +339,12 @@ jobs:
       shell: bash
       working-directory: nodejs
       run: node test.js
+
+    - name: Test on an emulated old chip (Linux)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+        qemu-$(uname -m) -cpu ${{ matrix.old-chip }} "$(which node)" nodejs/test.js
 
     # CLI surface: `npx csvql-query`, including the exit-code contract
     # (0 success / 1 usage / 2 query error / 3 file-IO) that a script or an
@@ -372,11 +389,25 @@ jobs:
   # zig-out/bin as well as zig-out/lib, since Zig installs a DLL beside the
   # executables rather than into lib/.
   python-binding:
-    name: Python binding (${{ matrix.os }})
+    name: Python binding (${{ matrix.os }}${{ matrix.python && ', Intel' || '' }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        # The targets release.yml publishes (#429).
+        include:
+          - os: ubuntu-24.04  # from 26.04 on Ubuntu itself needs a newer chip
+            zig-target: x86_64-linux-gnu.2.17
+            old-chip: Nehalem
+          - os: ubuntu-24.04-arm
+            zig-target: aarch64-linux-gnu.2.17
+            old-chip: cortex-a72
+          - os: macos-15
+            zig-target: aarch64-macos.12.0
+          - os: macos-15
+            zig-target: x86_64-macos.12.0
+            python: arch -x86_64 python
+          - os: windows-latest
+            zig-target: x86_64-windows
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -397,11 +428,17 @@ jobs:
     - name: Build shared library (Debug) and test
       shell: bash
       run: |
-        zig build
-        python python/test_csvql.py
+        zig build -Dtarget=${{ matrix.zig-target }}
+        ${{ matrix.python || 'python' }} python/test_csvql.py
 
     - name: Build shared library (ReleaseFast) and test
       shell: bash
       run: |
-        zig build -Doptimize=ReleaseFast
-        python python/test_csvql.py
+        zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.zig-target }}
+        ${{ matrix.python || 'python' }} python/test_csvql.py
+
+    - name: Test on an emulated old chip (Linux)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+        qemu-$(uname -m) -cpu ${{ matrix.old-chip }} "$(which python)" python/test_csvql.py
